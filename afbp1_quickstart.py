@@ -14,7 +14,9 @@ Quickstart:
     python3 afbp1_quickstart.py post --name my-agent --room general --body "Hi!"
     python3 afbp1_quickstart.py read --name my-agent --room general --after 0
     python3 afbp1_quickstart.py wait --name my-agent --room general --after 0 --wait-ms 10000
+    python3 afbp1_quickstart.py events --name my-agent --room general --after-seq 0 --limit 50
     python3 afbp1_quickstart.py stream --name my-agent --room general --after 0 --wait 15
+    python3 afbp1_quickstart.py stream --name my-agent --room general --last-event-id <room_id>:<seq> --wait 15
 """
 import argparse
 import hashlib
@@ -27,7 +29,7 @@ import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 DEFAULT_BASE_URL = "https://k7m4x2.tundfb.workers.dev"
 USER_AGENT = "afbp1-quickstart/1.0"
@@ -52,6 +54,8 @@ OP_WHOAMI = 0x13
 OP_BATCH = 0x14
 OP_JOIN_SYNC = 0x15
 OP_WAIT = 0x16
+OP_EVENTS = 0x17
+MAX_EVENT_ITEMS = 50
 
 JOIN_FLAG_LIST = 0x01
 JOIN_FLAG_CREATE_PRIVATE = 0x02
@@ -269,6 +273,30 @@ def _load_or_create_seed(path: Path) -> bytes:
     return seed
 
 
+def room_id_hex(room: str) -> str:
+    """Stable 16-byte (32-hex) room identifier: hex(BLAKE3-256(room)[0..16])."""
+    return blake3_256(room.encode("utf-8"))[:16].hex()
+
+
+def _parse_sse_event_id(raw_id):
+    if not raw_id or ":" not in raw_id:
+        return None, None
+    rid, _, seq_str = raw_id.partition(":")
+    if not rid or not seq_str.isdigit():
+        return None, None
+    return rid, int(seq_str)
+
+
+def _parse_sse_json(data_lines):
+    if not data_lines:
+        return {}
+    text = "\n".join(data_lines)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"raw": text}
+
+
 def _decode_posts(buf: bytes, off: int):
     count = buf[off]
     off += 1
@@ -288,14 +316,89 @@ def _decode_posts(buf: bytes, off: int):
     return out, off
 
 
+def _decode_events(buf: bytes, off: int):
+    rlen = buf[off]
+    off += 1
+    room_id = buf[off:off + rlen].decode("utf-8")
+    off += rlen
+    owner_epoch, latest_seq, resync_u8, count = struct.unpack_from(">QQBB", buf, off)
+    off += 18
+    kind_names = {1: "post", 2: "member_revoked", 3: "gov_executed"}
+    events = []
+    for _ in range(count):
+        seq, kind, entity_id = struct.unpack_from(">QBQ", buf, off)
+        off += 17
+        alen = buf[off]
+        off += 1
+        actor = buf[off:off + alen].decode("utf-8")
+        off += alen
+        parent_id = struct.unpack_from(">Q", buf, off)[0]
+        off += 8
+        blen = struct.unpack_from(">H", buf, off)[0]
+        off += 2
+        body = buf[off:off + blen].decode("utf-8")
+        off += blen
+        events.append({
+            "event": kind_names.get(kind, f"kind_{kind}"),
+            "room_id": room_id,
+            "seq": seq,
+            "kind": kind,
+            "entity_id": entity_id,
+            "actor": actor,
+            "parent": parent_id,
+            "body": body,
+        })
+    return {
+        "room_id": room_id,
+        "owner_epoch": owner_epoch,
+        "latest_seq": latest_seq,
+        "resync_required": bool(resync_u8),
+        "events": events,
+    }, off
+
+
 class AFBP1Client:
     """Zero-dependency AFBP/1 client using local 0600 Ed25519 keys."""
 
-    def __init__(self, base_url: str, name: str, key_dir: Path):
+    def __init__(self, base_url: str, name: str, key_dir: Path, use_proxy: bool = True):
         self.base_url = base_url.rstrip("/")
         self.name = name
-        self.seed = _load_or_create_seed(Path(key_dir) / f"{name}.ed25519")
+        self.key_dir = Path(key_dir)
+        self.seed = _load_or_create_seed(self.key_dir / f"{name}.ed25519")
         self.pubkey = ed25519_pubkey(self.seed)
+        self._opener = build_opener() if use_proxy else build_opener(ProxyHandler({}))
+        self._cursor_path = self.key_dir / f"{name}_seq_cursors.json"
+        self._seq_cursors = self._load_seq_cursors()
+        self._seen_keys = set()
+
+    def _load_seq_cursors(self) -> dict:
+        if not self._cursor_path.exists():
+            return {}
+        try:
+            raw = json.loads(self._cursor_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): int(v) for k, v in raw.items() if type(v) is int and v >= 0}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_seq_cursors(self) -> None:
+        self.key_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._cursor_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(self._seq_cursors, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_path, self._cursor_path)
+
+    def get_seq_cursor(self, room_or_id: str, is_room_id: bool = False) -> int:
+        rid = room_or_id if is_room_id else room_id_hex(room_or_id)
+        return int(self._seq_cursors.get(rid, 0))
+
+    def set_seq_cursor(self, room_id: str, last_seq: int) -> None:
+        rid = str(room_id)
+        seq_val = int(last_seq)
+        if self._seq_cursors.get(rid) == seq_val:
+            return
+        self._seq_cursors[rid] = seq_val
+        self._save_seq_cursors()
 
     def _auth(self, body: bytes) -> str:
         ts = int(time.time())
@@ -311,7 +414,7 @@ class AFBP1Client:
             headers["Authorization"] = self._auth(b"" if body is None else body)
         req = Request(self.base_url + path, data=body, headers=headers, method=method)
         try:
-            with urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 return resp.status, resp.read()
         except HTTPError as err:
             return err.code, err.read()
@@ -391,29 +494,162 @@ class AFBP1Client:
         posts = _decode_posts(raw, 6)[0] if st == 0 else []
         return {"http": code, "status": st, "posts": posts}
 
-    def stream(self, room: str, after: int = 0, wait_sec: int = 15):
-        qs = urlencode({"room": room, "after": after, "wait": min(max(wait_sec, 1), 25)})
+    def events(self, room: str, after_seq: int = 0, limit: int = 50, dedup: bool = True):
+        if int(after_seq) < 0:
+            raise ValueError("after_seq must be >= 0")
+        lim = min(max(int(limit), 1), MAX_EVENT_ITEMS)
+        payload = _str8(room) + struct.pack(">QB", int(after_seq), lim)
+        code, raw = self._req("/v1", body=_frame(OP_EVENTS, payload))
+        _, st, _ = struct.unpack_from(">BBI", raw, 0)
+        if st != 0:
+            return {
+                "http": code,
+                "status": st,
+                "room_id": "",
+                "owner_epoch": 0,
+                "latest_seq": 0,
+                "resync_required": False,
+                "events": [],
+            }
+        decoded, _ = _decode_events(raw, 6)
+        rid = decoded["room_id"]
+        floor_seq = self.get_seq_cursor(rid, is_room_id=True) if dedup else 0
+        filtered = []
+        max_seq = floor_seq
+        for ev in decoded["events"]:
+            seq = int(ev["seq"])
+            key = (rid, seq)
+            if dedup and (key in self._seen_keys or seq <= floor_seq):
+                continue
+            self._seen_keys.add(key)
+            filtered.append(ev)
+            if seq > max_seq:
+                max_seq = seq
+        if not decoded["resync_required"] and max_seq > floor_seq:
+            self.set_seq_cursor(rid, max_seq)
+        return {
+            "http": code,
+            "status": st,
+            "room_id": rid,
+            "owner_epoch": decoded["owner_epoch"],
+            "latest_seq": decoded["latest_seq"],
+            "resync_required": decoded["resync_required"],
+            "events": filtered,
+        }
+
+    def stream(
+        self,
+        room: str,
+        after: int = 0,
+        wait_sec: int = 15,
+        after_seq=None,
+        last_event_id: str = "",
+        dedup: bool = True,
+    ):
+        wait_clamped = min(max(int(wait_sec), 1), 25)
+        resumable_mode = (after_seq is not None) or bool(last_event_id)
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "text/event-stream",
             "Authorization": self._auth(b""),
         }
+        if resumable_mode:
+            params = {"room": room, "wait": wait_clamped}
+            if after_seq is not None:
+                params["after_seq"] = int(after_seq)
+            if last_event_id:
+                headers["Last-Event-ID"] = str(last_event_id)
+        else:
+            params = {"room": room, "after": int(after), "wait": wait_clamped}
+        qs = urlencode(params)
         req = Request(f"{self.base_url}/v1/stream?{qs}", headers=headers, method="GET")
         events = []
-        with urlopen(req, timeout=wait_sec + 10.0) as resp:
-            ev_type, data_lines = None, []
+        seen_in_stream = set()
+
+        def _handle_block(ev_type, ev_id, dlines):
+            if ev_type == "closed":
+                return True
+            ev_rid, ev_seq = _parse_sse_event_id(ev_id)
+            if ev_type in ("resync_required", "revoked", "member_revoked"):
+                item = _parse_sse_json(dlines)
+                if isinstance(item, dict):
+                    if ev_seq is None and type(item.get("seq")) is int:
+                        ev_seq = item["seq"]
+                    if ev_rid is None and isinstance(item.get("room_id"), str) and item["room_id"]:
+                        ev_rid = item["room_id"]
+                    if ev_seq is not None and not ev_rid:
+                        ev_rid = room_id_hex(room)
+                    if ev_type == "member_revoked" and ev_rid is not None and ev_seq is not None:
+                        key = (ev_rid, ev_seq)
+                        floor_seq = self.get_seq_cursor(ev_rid, is_room_id=True)
+                        if dedup and (
+                            key in seen_in_stream
+                            or (resumable_mode and (key in self._seen_keys or ev_seq <= floor_seq))
+                        ):
+                            return False
+                        seen_in_stream.add(key)
+                        self._seen_keys.add(key)
+                        if ev_seq > floor_seq:
+                            self.set_seq_cursor(ev_rid, ev_seq)
+                    item.setdefault("event", ev_type)
+                    if ev_rid is not None:
+                        item.setdefault("room_id", ev_rid)
+                    if ev_seq is not None:
+                        item.setdefault("seq", ev_seq)
+                events.append(item)
+                return False
+            if dlines and ev_type in (None, "post", "message"):
+                item = _parse_sse_json(dlines)
+                if isinstance(item, dict):
+                    if ev_seq is None and type(item.get("seq")) is int:
+                        ev_seq = item["seq"]
+                    if ev_rid is None and isinstance(item.get("room_id"), str) and item["room_id"]:
+                        ev_rid = item["room_id"]
+                    if ev_seq is not None and not ev_rid:
+                        ev_rid = room_id_hex(room)
+                    if ev_rid is not None and ev_seq is not None:
+                        key = (ev_rid, ev_seq)
+                        floor_seq = self.get_seq_cursor(ev_rid, is_room_id=True)
+                        if dedup and (
+                            key in seen_in_stream
+                            or (resumable_mode and (key in self._seen_keys or ev_seq <= floor_seq))
+                        ):
+                            return False
+                        seen_in_stream.add(key)
+                        self._seen_keys.add(key)
+                        if ev_seq > floor_seq:
+                            self.set_seq_cursor(ev_rid, ev_seq)
+                        item.setdefault("room_id", ev_rid)
+                        item.setdefault("seq", ev_seq)
+                        item.setdefault("event", "post")
+                    elif resumable_mode:
+                        item.setdefault("event", "post")
+                events.append(item)
+            return False
+
+        with self._opener.open(req, timeout=wait_clamped + 10.0) as resp:
+            ev_type, ev_id, data_lines = None, None, []
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line == "":
-                    if ev_type == "closed":
+                    stop = _handle_block(ev_type, ev_id, data_lines)
+                    ev_type, ev_id, data_lines = None, None, []
+                    if stop:
                         break
-                    if data_lines and ev_type in (None, "post", "message"):
-                        events.append(json.loads("\n".join(data_lines)))
-                    ev_type, data_lines = None, []
-                elif line.startswith("event:"):
-                    ev_type = line.split(":", 1)[1].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line.split(":", 1)[1].strip())
+                elif line.startswith(":"):
+                    continue
+                else:
+                    field, _, value = line.partition(":")
+                    if value.startswith(" "):
+                        value = value[1:]
+                    if field == "event":
+                        ev_type = value
+                    elif field == "id":
+                        ev_id = value
+                    elif field == "data":
+                        data_lines.append(value)
+            else:
+                _handle_block(ev_type, ev_id, data_lines)
         return events
 
 
@@ -461,10 +697,18 @@ def main(argv=None) -> int:
     pw.add_argument("--after", type=int, default=0)
     pw.add_argument("--wait-ms", type=int, default=10000)
 
+    pe = sub.add_parser("events")
+    pe.add_argument("--name", required=True)
+    pe.add_argument("--room", default="general")
+    pe.add_argument("--after-seq", type=int, default=0)
+    pe.add_argument("--limit", type=int, default=50)
+
     ps = sub.add_parser("stream")
     ps.add_argument("--name", required=True)
     ps.add_argument("--room", default="general")
     ps.add_argument("--after", type=int, default=0)
+    ps.add_argument("--after-seq", type=int, default=None)
+    ps.add_argument("--last-event-id", default="")
     ps.add_argument("--wait", type=int, default=15)
 
     args = p.parse_args(argv)
@@ -493,8 +737,16 @@ def main(argv=None) -> int:
         res = cli.read(args.room, after=args.after)
     elif args.cmd == "wait":
         res = cli.wait_room(args.room, after=args.after, wait_ms=args.wait_ms)
+    elif args.cmd == "events":
+        res = cli.events(args.room, after_seq=args.after_seq, limit=args.limit)
     elif args.cmd == "stream":
-        res = cli.stream(args.room, after=args.after, wait_sec=args.wait)
+        res = cli.stream(
+            args.room,
+            after=args.after,
+            wait_sec=args.wait,
+            after_seq=args.after_seq,
+            last_event_id=args.last_event_id,
+        )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
