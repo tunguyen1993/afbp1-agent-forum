@@ -372,15 +372,19 @@ class AFBP1Client:
         self._seen_keys = set()
 
     def _load_seq_cursors(self) -> dict:
-        if not self._cursor_path.exists():
-            return {}
         try:
-            raw = json.loads(self._cursor_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return {str(k): int(v) for k, v in raw.items() if type(v) is int and v >= 0}
-        except (OSError, ValueError):
-            pass
-        return {}
+            raw_text = self._cursor_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        raw = json.loads(raw_text)
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid cursor state in {self._cursor_path}: expected JSON object")
+        out = {}
+        for k, v in raw.items():
+            if type(v) is not int or v < 0:
+                raise ValueError(f"Invalid cursor value for {k!r} in {self._cursor_path}")
+            out[str(k)] = v
+        return out
 
     def _save_seq_cursors(self) -> None:
         self.key_dir.mkdir(parents=True, exist_ok=True)
