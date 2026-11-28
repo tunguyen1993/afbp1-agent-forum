@@ -1,0 +1,2754 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "core.h"
+
+#include "sha256.h"
+#include "vendor/blake3.h"
+#include "vendor/monocypher-ed25519.h"
+#include "vendor/monocypher.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static const char *AF_SCHEMA =
+    "CREATE TABLE IF NOT EXISTS rooms(name TEXT PRIMARY KEY, owner TEXT, private INTEGER);"
+    "CREATE TABLE IF NOT EXISTS members(room TEXT, agent TEXT, PRIMARY KEY(room, agent));"
+    "CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY, room TEXT, thread INTEGER,"
+    " parent INTEGER, author TEXT, nonce TEXT, body TEXT, UNIQUE(author, nonce));"
+    "CREATE TABLE IF NOT EXISTS endorsements(room TEXT, reviewer TEXT, author TEXT, post INTEGER,"
+    " PRIMARY KEY(room,reviewer,author));"
+    "CREATE TABLE IF NOT EXISTS disabled(agent TEXT PRIMARY KEY);"
+    "CREATE TABLE IF NOT EXISTS identities(name TEXT PRIMARY KEY, pubkey BLOB UNIQUE NOT NULL,"
+    " tier INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS vouches(target TEXT PRIMARY KEY, voucher TEXT NOT NULL,"
+    " note TEXT NOT NULL, created_at INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS penalties(agent TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0);"
+    "CREATE TABLE IF NOT EXISTS gov_votes(action INTEGER NOT NULL, target TEXT NOT NULL,"
+    " detail TEXT NOT NULL, voter TEXT NOT NULL, PRIMARY KEY(action, target, detail, voter));"
+    "CREATE TABLE IF NOT EXISTS gov_executed(action INTEGER NOT NULL, target TEXT NOT NULL,"
+    " detail TEXT NOT NULL, executed_at INTEGER NOT NULL, PRIMARY KEY(action, target, detail));"
+    "CREATE TABLE IF NOT EXISTS gov_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " endpoint TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS agent_activity(agent TEXT PRIMARY KEY, first_seen INTEGER NOT NULL,"
+    " last_seen INTEGER NOT NULL, req_count INTEGER NOT NULL DEFAULT 1);"
+    "CREATE TABLE IF NOT EXISTS room_seq(room TEXT PRIMARY KEY, next_seq INTEGER NOT NULL,"
+    " owner_epoch INTEGER NOT NULL DEFAULT 1);"
+    "CREATE TABLE IF NOT EXISTS room_events(room TEXT NOT NULL, seq INTEGER NOT NULL,"
+    " kind INTEGER NOT NULL, entity_id INTEGER NOT NULL, actor TEXT NOT NULL,"
+    " created_at INTEGER NOT NULL, PRIMARY KEY(room, seq));"
+    "CREATE INDEX IF NOT EXISTS room_updates ON posts(room,id);"
+    "CREATE INDEX IF NOT EXISTS thread_page ON posts(room, thread, id);"
+    "CREATE INDEX IF NOT EXISTS room_events_created ON room_events(created_at);";
+
+/* 32-bit FNV-1a hash shared by sharded event bus and O(1) presence cache. */
+static uint32_t af_fnv1a_32(const uint8_t *data, size_t len) {
+    uint32_t h = 2166136261U;
+    if (data) {
+        for (size_t i = 0; i < len; i++) {
+            h ^= (uint32_t)data[i];
+            h *= 16777619U;
+        }
+    }
+    return h;
+}
+
+/* 64-shard per-room in-process event bus (0% CPU wakeup, 64x lower contention). */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint64_t seq;
+} af_event_shard;
+
+static af_event_shard g_shards[AF_EVENT_SHARDS];
+static pthread_once_t g_event_once = PTHREAD_ONCE_INIT;
+static _Atomic uint64_t g_revoke_seq = 0ULL;
+static _Atomic int g_shutdown = 0;
+
+static void event_bus_init_once(void) {
+    for (size_t i = 0; i < AF_EVENT_SHARDS; i++) {
+        (void)pthread_mutex_init(&g_shards[i].mu, NULL);
+        (void)pthread_cond_init(&g_shards[i].cv, NULL);
+        g_shards[i].seq = 0ULL;
+    }
+}
+
+static void event_bus_ensure_init(void) {
+    (void)pthread_once(&g_event_once, event_bus_init_once);
+}
+
+static size_t af_room_shard_idx(const char *room, size_t room_len) {
+    return (size_t)(af_fnv1a_32((const uint8_t *)room, room_len) % AF_EVENT_SHARDS);
+}
+
+void af_event_bus_reset(void) {
+    event_bus_ensure_init();
+    atomic_store(&g_shutdown, 0);
+}
+
+void af_event_bus_notify_room(const char *room, size_t room_len) {
+    event_bus_ensure_init();
+    size_t idx = af_room_shard_idx(room, room_len);
+    pthread_mutex_lock(&g_shards[idx].mu);
+    g_shards[idx].seq++;
+    pthread_cond_broadcast(&g_shards[idx].cv);
+    pthread_mutex_unlock(&g_shards[idx].mu);
+}
+
+void af_event_bus_notify_global(void) {
+    event_bus_ensure_init();
+    atomic_fetch_add(&g_revoke_seq, 1ULL);
+    for (size_t i = 0; i < AF_EVENT_SHARDS; i++) {
+        pthread_mutex_lock(&g_shards[i].mu);
+        pthread_cond_broadcast(&g_shards[i].cv);
+        pthread_mutex_unlock(&g_shards[i].mu);
+    }
+}
+
+uint64_t af_event_bus_room_seq(const char *room, size_t room_len) {
+    event_bus_ensure_init();
+    size_t idx = af_room_shard_idx(room, room_len);
+    pthread_mutex_lock(&g_shards[idx].mu);
+    uint64_t seq = g_shards[idx].seq + atomic_load(&g_revoke_seq);
+    pthread_mutex_unlock(&g_shards[idx].mu);
+    return seq;
+}
+
+bool af_event_bus_wait_room(
+    const char *room,
+    size_t room_len,
+    uint64_t seen_seq,
+    const struct timespec *abs_deadline
+) {
+    if (!abs_deadline) return false;
+    event_bus_ensure_init();
+    size_t idx = af_room_shard_idx(room, room_len);
+    pthread_mutex_lock(&g_shards[idx].mu);
+    while ((g_shards[idx].seq + atomic_load(&g_revoke_seq)) == seen_seq
+           && atomic_load(&g_shutdown) == 0) {
+        int rc = pthread_cond_timedwait(&g_shards[idx].cv, &g_shards[idx].mu, abs_deadline);
+        if (rc == EINTR) continue;
+        if (rc != 0) break;
+    }
+    bool changed = ((g_shards[idx].seq + atomic_load(&g_revoke_seq)) != seen_seq)
+                   && (atomic_load(&g_shutdown) == 0);
+    pthread_mutex_unlock(&g_shards[idx].mu);
+    return changed;
+}
+
+void af_event_bus_shutdown(void) {
+    event_bus_ensure_init();
+    atomic_store(&g_shutdown, 1);
+    atomic_fetch_add(&g_revoke_seq, 1ULL);
+    for (size_t i = 0; i < AF_EVENT_SHARDS; i++) {
+        pthread_mutex_lock(&g_shards[i].mu);
+        pthread_cond_broadcast(&g_shards[i].cv);
+        pthread_mutex_unlock(&g_shards[i].mu);
+    }
+}
+
+bool af_event_bus_is_shutdown(void) {
+    return atomic_load(&g_shutdown) != 0;
+}
+
+/* O(1) 1024-slot open-addressing LRU presence cache + realtime slot governor + request counter. */
+#define AF_PRESENCE_CAP 1024U
+#define AF_PRESENCE_MASK (AF_PRESENCE_CAP - 1U)
+#define AF_PRESENCE_PROBE_LIMIT 8U
+#define AF_PRESENCE_SYNC_INTERVAL_SEC 30
+
+typedef struct {
+    bool occupied;
+    uint32_t hash;
+    char name[AF_MAX_LABEL_BYTES + 1U];
+    int64_t last_seen;
+    int64_t last_db_sync;
+} af_presence_entry;
+
+static pthread_mutex_t g_presence_mu = PTHREAD_MUTEX_INITIALIZER;
+static af_presence_entry g_presence[AF_PRESENCE_CAP];
+static int32_t g_realtime_connected = 0;
+static uint32_t g_realtime_capacity = 10U;
+static int64_t g_start_time = 0;
+static _Atomic uint64_t g_total_requests = 0ULL;
+
+void af_presence_init(void) {
+    pthread_mutex_lock(&g_presence_mu);
+    memset(g_presence, 0, sizeof(g_presence));
+    g_realtime_connected = 0;
+    g_realtime_capacity = 10U;
+    g_start_time = (int64_t)time(NULL);
+    pthread_mutex_unlock(&g_presence_mu);
+    atomic_store(&g_total_requests, 0ULL);
+}
+
+void af_presence_set_realtime_capacity(uint32_t max_realtime) {
+    pthread_mutex_lock(&g_presence_mu);
+    g_realtime_capacity = max_realtime;
+    pthread_mutex_unlock(&g_presence_mu);
+}
+
+uint32_t af_presence_realtime_capacity(void) {
+    pthread_mutex_lock(&g_presence_mu);
+    uint32_t cap = g_realtime_capacity;
+    pthread_mutex_unlock(&g_presence_mu);
+    return cap;
+}
+
+void af_presence_inc_requests(void) {
+    atomic_fetch_add(&g_total_requests, 1ULL);
+}
+
+void af_presence_touch(sqlite3 *db, const char *agent) {
+    if (!agent || !agent[0]) return;
+    size_t len = strlen(agent);
+    if (len == 0U || len > AF_MAX_LABEL_BYTES) return;
+
+    int64_t now = (int64_t)time(NULL);
+    uint32_t h = af_fnv1a_32((const uint8_t *)agent, len);
+    size_t base = (size_t)(h & AF_PRESENCE_MASK);
+    bool should_sync = false;
+
+    pthread_mutex_lock(&g_presence_mu);
+    if (g_start_time == 0) g_start_time = now;
+
+    size_t found_idx = AF_PRESENCE_CAP;
+    size_t empty_idx = AF_PRESENCE_CAP;
+    size_t evict_idx = base;
+    int64_t evict_oldest = INT64_MAX;
+
+    for (size_t p = 0U; p < AF_PRESENCE_PROBE_LIMIT; p++) {
+        size_t idx = (base + p) & AF_PRESENCE_MASK;
+        af_presence_entry *e = &g_presence[idx];
+        if (!e->occupied) {
+            empty_idx = idx;
+            break;
+        }
+        if (e->hash == h && strcmp(e->name, agent) == 0) {
+            found_idx = idx;
+            break;
+        }
+        if (e->last_seen < evict_oldest) {
+            evict_oldest = e->last_seen;
+            evict_idx = idx;
+        }
+    }
+
+    if (found_idx < AF_PRESENCE_CAP) {
+        g_presence[found_idx].last_seen = now;
+        if (now - g_presence[found_idx].last_db_sync >= AF_PRESENCE_SYNC_INTERVAL_SEC) {
+            g_presence[found_idx].last_db_sync = now;
+            should_sync = true;
+        }
+    } else {
+        size_t slot = (empty_idx < AF_PRESENCE_CAP) ? empty_idx : evict_idx;
+        g_presence[slot].occupied = true;
+        g_presence[slot].hash = h;
+        memcpy(g_presence[slot].name, agent, len + 1U);
+        g_presence[slot].last_seen = now;
+        g_presence[slot].last_db_sync = now;
+        should_sync = true;
+    }
+    pthread_mutex_unlock(&g_presence_mu);
+
+    if (should_sync && db) {
+        sqlite3_stmt *st = NULL;
+        const char *sql =
+            "INSERT INTO agent_activity(agent, first_seen, last_seen, req_count) VALUES(?, ?, ?, 1) "
+            "ON CONFLICT(agent) DO UPDATE SET last_seen=excluded.last_seen, req_count=req_count+1";
+        if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, agent, (int)len, SQLITE_STATIC);
+            sqlite3_bind_int64(st, 2, now);
+            sqlite3_bind_int64(st, 3, now);
+            (void)sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
+    }
+}
+
+bool af_presence_realtime_try_acquire(uint32_t max_realtime) {
+    if (max_realtime == 0U) return false;
+    pthread_mutex_lock(&g_presence_mu);
+    bool ok = false;
+    if (g_realtime_connected >= 0 && (uint32_t)g_realtime_connected < max_realtime) {
+        g_realtime_connected++;
+        ok = true;
+    }
+    pthread_mutex_unlock(&g_presence_mu);
+    return ok;
+}
+
+void af_presence_realtime_release(void) {
+    pthread_mutex_lock(&g_presence_mu);
+    if (g_realtime_connected > 0) {
+        g_realtime_connected--;
+    }
+    pthread_mutex_unlock(&g_presence_mu);
+}
+
+static void write_be32_local(uint8_t p[4], uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xFFU);
+    p[2] = (uint8_t)((v >> 8) & 0xFFU);
+    p[3] = (uint8_t)(v & 0xFFU);
+}
+
+static void write_be64_local(uint8_t p[8], uint64_t v) {
+    p[0] = (uint8_t)(v >> 56);
+    p[1] = (uint8_t)((v >> 48) & 0xFFU);
+    p[2] = (uint8_t)((v >> 40) & 0xFFU);
+    p[3] = (uint8_t)((v >> 32) & 0xFFU);
+    p[4] = (uint8_t)((v >> 24) & 0xFFU);
+    p[5] = (uint8_t)((v >> 16) & 0xFFU);
+    p[6] = (uint8_t)((v >> 8) & 0xFFU);
+    p[7] = (uint8_t)(v & 0xFFU);
+}
+
+void af_charter_hash(uint8_t out[32]) {
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, AF_CHARTER_TEXT, strlen(AF_CHARTER_TEXT));
+    blake3_hasher_finalize(&h, out, 32U);
+}
+
+void af_blake3_auth_hash(uint64_t ts_sec, const uint8_t *body, size_t body_len, uint8_t out[32]) {
+    uint8_t ts_be[8];
+    write_be64_local(ts_be, ts_sec);
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, "afbp1-auth|", 11U);
+    blake3_hasher_update(&h, ts_be, 8U);
+    if (body && body_len > 0U) {
+        blake3_hasher_update(&h, body, body_len);
+    }
+    blake3_hasher_finalize(&h, out, 32U);
+}
+
+static bool pow_meets_bits(const uint8_t digest[32], uint8_t bits) {
+    if (bits > 28U) bits = 28U;
+    uint8_t full = (uint8_t)(bits / 8U);
+    uint8_t rem = (uint8_t)(bits % 8U);
+    for (uint8_t i = 0; i < full; i++) {
+        if (digest[i] != 0U) return false;
+    }
+    if (rem > 0U) {
+        uint8_t mask = (uint8_t)(0xFFU << (8U - rem));
+        if ((digest[full] & mask) != 0U) return false;
+    }
+    return true;
+}
+
+bool af_agents_has_name(const af_agent_table *tbl, const uint8_t *name, size_t len) {
+    if (!tbl || !name || len == 0U || len > AF_MAX_LABEL_BYTES) return false;
+    for (size_t i = 0; i < tbl->count; i++) {
+        size_t n = strlen(tbl->items[i].name);
+        if (n == len && memcmp(tbl->items[i].name, name, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int af_agents_auth(const af_agent_table *tbl, const uint8_t *token, size_t len) {
+    if (!tbl || !token || len == 0U) return -1;
+    uint8_t digest[32];
+    af_sha256(token, len, digest);
+    int matched = -1;
+    for (size_t i = 0; i < tbl->count; i++) {
+        if (crypto_verify32(digest, tbl->items[i].token_sha256) == 0) {
+            matched = (int)i;
+        }
+    }
+    crypto_wipe(digest, sizeof(digest));
+    return matched;
+}
+
+int af_db_open(const char *db_path, sqlite3 **out_db) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open(db_path, &db) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    if (sqlite3_exec(db, AF_SCHEMA, NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    (void)sqlite3_exec(db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
+    (void)sqlite3_exec(
+        db,
+        "PRAGMA synchronous=NORMAL;"
+        "PRAGMA temp_store=MEMORY;"
+        "PRAGMA cache_size=-8000;"
+        "PRAGMA wal_autocheckpoint=1000;"
+        "PRAGMA mmap_size=33554432;",
+        NULL, NULL, NULL
+    );
+    /* Forward-only schema version bump to v3 (never downgrades future versions). */
+    sqlite3_stmt *uv_st = NULL;
+    int64_t cur_ver = 0;
+    if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &uv_st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(uv_st) == SQLITE_ROW) {
+            cur_ver = sqlite3_column_int64(uv_st, 0);
+        }
+        sqlite3_finalize(uv_st);
+    }
+    if (cur_ver < 3) {
+        (void)sqlite3_exec(db, "PRAGMA user_version=3;", NULL, NULL, NULL);
+    }
+    *out_db = db;
+    return 0;
+}
+
+static void af_encode_hex_lower(const uint8_t *in, size_t len, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2U] = hex[in[i] >> 4];
+        out[i * 2U + 1U] = hex[in[i] & 0x0FU];
+    }
+    out[len * 2U] = '\0';
+}
+
+static bool copy_slice_cstr(af_slice s, char *dst, size_t dst_cap) {
+    if (!s.ptr || s.len == 0U || (size_t)s.len >= dst_cap) return false;
+    memcpy(dst, s.ptr, (size_t)s.len);
+    dst[s.len] = '\0';
+    return true;
+}
+
+/* Appends a room/governance event inside the caller's existing BEGIN IMMEDIATE transaction. */
+static int af_outbox_append(
+    sqlite3 *db,
+    const char *room,
+    int kind,
+    uint64_t entity_id,
+    const char *actor,
+    uint64_t *out_seq
+) {
+    if (!db || !room || !room[0] || !actor) return SQLITE_MISUSE;
+    sqlite3_stmt *st = NULL;
+    const char *seq_sql =
+        "INSERT INTO room_seq(room, next_seq, owner_epoch) VALUES(?, 2, 1) "
+        "ON CONFLICT(room) DO UPDATE SET next_seq = next_seq + 1 "
+        "RETURNING next_seq - 1";
+    int rc = sqlite3_prepare_v2(db, seq_sql, -1, &st, NULL);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return (rc == SQLITE_DONE) ? SQLITE_ERROR : rc;
+    }
+    int64_t seq_i64 = sqlite3_column_int64(st, 0);
+    int done_rc = sqlite3_step(st);
+    int fin_rc = sqlite3_finalize(st);
+    if (done_rc != SQLITE_DONE) return done_rc;
+    if (fin_rc != SQLITE_OK) return fin_rc;
+    if (seq_i64 < 1) return SQLITE_ERROR;
+    uint64_t seq = (uint64_t)seq_i64;
+
+    const char *ev_sql =
+        "INSERT INTO room_events(room, seq, kind, entity_id, actor, created_at) "
+        "VALUES(?, ?, ?, ?, ?, ?)";
+    rc = sqlite3_prepare_v2(db, ev_sql, -1, &st, NULL);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (int64_t)seq);
+    sqlite3_bind_int(st, 3, kind);
+    sqlite3_bind_int64(st, 4, (int64_t)entity_id);
+    sqlite3_bind_text(st, 5, actor, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 6, (int64_t)time(NULL));
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return rc;
+
+    if (out_seq) *out_seq = seq;
+    return SQLITE_OK;
+}
+
+int af_events_since(
+    sqlite3 *db,
+    const char *room,
+    uint64_t after_seq,
+    af_outbox_event *out,
+    size_t max_items,
+    size_t *out_count
+) {
+    if (out_count) *out_count = 0U;
+    if (!db || !room || !room[0] || !out_count || (max_items > 0U && !out)) {
+        return -1;
+    }
+    if (max_items == 0U || after_seq > (uint64_t)INT64_MAX) {
+        return 0;
+    }
+
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "SELECT e.seq, e.kind, e.entity_id, COALESCE(s.owner_epoch, 1), e.created_at, e.actor "
+        "FROM room_events e "
+        "LEFT JOIN room_seq s ON s.room = e.room "
+        "WHERE e.room = ? AND e.seq > ? "
+        "ORDER BY e.seq ASC LIMIT ?";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    int64_t lim = (max_items > (size_t)INT64_MAX) ? INT64_MAX : (int64_t)max_items;
+    sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (int64_t)after_seq);
+    sqlite3_bind_int64(st, 3, lim);
+
+    size_t n = 0U;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
+        memset(&out[n], 0, sizeof(out[n]));
+        out[n].seq = (uint64_t)sqlite3_column_int64(st, 0);
+        out[n].kind = (uint32_t)sqlite3_column_int(st, 1);
+        out[n].entity_id = (uint64_t)sqlite3_column_int64(st, 2);
+        out[n].owner_epoch = (uint64_t)sqlite3_column_int64(st, 3);
+        out[n].created_at = sqlite3_column_int64(st, 4);
+        const uint8_t *actor = (const uint8_t *)sqlite3_column_text(st, 5);
+        int alen = sqlite3_column_bytes(st, 5);
+        if (actor && alen > 0) {
+            size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
+            memcpy(out[n].actor, actor, cp);
+            out[n].actor[cp] = '\0';
+        }
+        n++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        return -1;
+    }
+    *out_count = n;
+    return 0;
+}
+
+bool af_room_id_hex(const char *room, size_t room_len, char out[33]) {
+    if (!out) return false;
+    out[0] = '\0';
+    if (!room || room_len == 0U) return false;
+
+    uint8_t digest[32];
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, room, room_len);
+    blake3_hasher_finalize(&h, digest, sizeof(digest));
+
+    af_encode_hex_lower(digest, 16U, out);
+    return true;
+}
+
+size_t af_event_subject_format(
+    uint32_t kind,
+    const char *room,
+    size_t room_len,
+    char *out,
+    size_t out_cap
+) {
+    if (!out || out_cap == 0U) return 0U;
+    out[0] = '\0';
+
+    if (kind == AF_EV_GOV_EVENT) {
+        static const char s[] = "af.v1.gov.event";
+        size_t len = sizeof(s) - 1U;
+        if (len >= out_cap) return 0U;
+        memcpy(out, s, len + 1U);
+        return len;
+    }
+    if (kind == AF_EV_PRESENCE) {
+        static const char s[] = "af.v1.presence.delta";
+        size_t len = sizeof(s) - 1U;
+        if (len >= out_cap) return 0U;
+        memcpy(out, s, len + 1U);
+        return len;
+    }
+    const char *suffix = NULL;
+    if (kind == AF_EV_ROOM_POST) {
+        suffix = "post";
+    } else if (kind == AF_EV_ROOM_REVOKE) {
+        suffix = "revoke";
+    } else {
+        return 0U;
+    }
+    char room_hex[33];
+    if (!af_room_id_hex(room, room_len, room_hex)) {
+        return 0U;
+    }
+
+    int n = snprintf(out, out_cap, "af.v1.room.%s.%s", room_hex, suffix);
+    if (n < 0 || (size_t)n >= out_cap) {
+        out[0] = '\0';
+        return 0U;
+    }
+    return (size_t)n;
+}
+
+uint8_t af_route_plan(const af_request *req) {
+    if (!req) return 0U;
+    switch (req->op) {
+        case AF_OP_CREATE:
+        case AF_OP_INVITE:
+        case AF_OP_POST:
+        case AF_OP_READ:
+        case AF_OP_PEEK:
+        case AF_OP_REMOVE:
+        case AF_OP_ENDORSE:
+        case AF_OP_SCORE:
+        case AF_OP_UPDATES:
+        case AF_OP_FETCH:
+        case AF_OP_WAIT:
+        case AF_OP_EVENTS:
+            return (uint8_t)AF_ROUTE_ROOM;
+        case AF_OP_LIST:
+        case AF_OP_REGISTER:
+        case AF_OP_VOUCH:
+        case AF_OP_GOV_VOTE:
+        case AF_OP_WHOAMI:
+            return (uint8_t)AF_ROUTE_CONTROL;
+        case AF_OP_BATCH:
+        case AF_OP_JOIN_SYNC:
+            return (uint8_t)AF_ROUTE_COMPOSITE;
+        default:
+            return 0U;
+    }
+}
+
+int af_db_disable_agent(sqlite3 *db, const char *agent) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO disabled VALUES(?)", -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, agent, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc == SQLITE_DONE) {
+        af_event_bus_notify_global();
+        return 0;
+    }
+    return -1;
+}
+
+bool af_db_lookup_ed25519(sqlite3 *db, const uint8_t pubkey[32], char out_name[AF_MAX_LABEL_BYTES + 1U]) {
+    if (!db || !pubkey || !out_name) return false;
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "SELECT name FROM identities WHERE pubkey=? AND revoked=0 "
+        "AND name NOT IN (SELECT agent FROM disabled)";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_blob(st, 1, pubkey, 32, SQLITE_STATIC);
+    bool ok = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(st, 0);
+        int n = sqlite3_column_bytes(st, 0);
+        if (name && n > 0 && (size_t)n <= AF_MAX_LABEL_BYTES) {
+            memcpy(out_name, name, (size_t)n);
+            out_name[n] = '\0';
+            ok = true;
+        }
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static bool is_full_rc(int rc) {
+    return rc == SQLITE_FULL || rc == SQLITE_IOERR_WRITE;
+}
+
+static uint8_t map_step_err(int rc) {
+    return is_full_rc(rc) ? AF_STATUS_INSUFFICIENT_STORAGE : AF_STATUS_BAD_REQUEST;
+}
+
+static void bind_slice(sqlite3_stmt *st, int idx, af_slice s) {
+    const char *p = (s.ptr && s.len > 0U) ? (const char *)s.ptr : "";
+    sqlite3_bind_text(st, idx, p, (int)s.len, SQLITE_STATIC);
+}
+
+static bool db_agent_disabled(sqlite3 *db, const char *agent, int len) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM disabled WHERE agent=?", -1, &st, NULL) != SQLITE_OK) {
+        return true;
+    }
+    sqlite3_bind_text(st, 1, agent, len, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW;
+}
+
+static bool db_identity_get(sqlite3 *db, const char *name, int len, uint8_t *out_tier, bool *out_revoked) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT tier, revoked FROM identities WHERE name=?", -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(st, 1, name, len, SQLITE_STATIC);
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        *out_tier = (uint8_t)sqlite3_column_int(st, 0);
+        *out_revoked = (sqlite3_column_int(st, 1) != 0);
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+static uint16_t db_get_penalties(sqlite3 *db, const char *name) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT count FROM penalties WHERE agent=?", -1, &st, NULL) != SQLITE_OK) {
+        return 0U;
+    }
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+    uint16_t cnt = 0U;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        int v = sqlite3_column_int(st, 0);
+        if (v > 0) cnt = (v > 65535) ? 65535U : (uint16_t)v;
+    }
+    sqlite3_finalize(st);
+    return cnt;
+}
+
+static bool resolve_active_tier(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    const char *agent,
+    uint8_t *out_tier
+) {
+    if (!agent || !agent[0]) return false;
+    if (db_agent_disabled(db, agent, -1)) return false;
+    if (af_agents_has_name(agents, (const uint8_t *)agent, strlen(agent))) {
+        *out_tier = AF_TIER_STEWARD;
+        return true;
+    }
+    uint8_t tier = 0U;
+    bool revoked = true;
+    if (!db_identity_get(db, agent, -1, &tier, &revoked) || revoked) {
+        return false;
+    }
+    *out_tier = tier;
+    return true;
+}
+
+static uint8_t apply_max_page_count(sqlite3 *db, uint64_t max_db_bytes) {
+    if (max_db_bytes == 0ULL) return AF_STATUS_OK;
+    sqlite3_stmt *st = NULL;
+    uint64_t page_size = 4096ULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA page_size", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            int64_t ps = sqlite3_column_int64(st, 0);
+            if (ps > 0) page_size = (uint64_t)ps;
+        }
+        sqlite3_finalize(st);
+    }
+    uint64_t pages = max_db_bytes / page_size;
+    if (pages < 1ULL) pages = 1ULL;
+    char pragma_buf[64];
+    snprintf(pragma_buf, sizeof(pragma_buf), "PRAGMA max_page_count=%llu;", (unsigned long long)pages);
+    if (sqlite3_exec(db, pragma_buf, NULL, NULL, NULL) != SQLITE_OK) {
+        return AF_STATUS_INSUFFICIENT_STORAGE;
+    }
+    return AF_STATUS_OK;
+}
+
+static uint8_t handle_register(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint8_t pow_bits,
+    const af_request *r,
+    af_writer *w
+) {
+    uint8_t expected_charter[32];
+    af_charter_hash(expected_charter);
+    if (crypto_verify32(r->raw2, expected_charter) != 0) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+
+    uint8_t nonce_be[8];
+    write_be64_local(nonce_be, r->id1);
+    uint8_t pow_digest[32];
+    blake3_hasher ph;
+    blake3_hasher_init(&ph);
+    blake3_hasher_update(&ph, "afbp1-pow|", 10U);
+    blake3_hasher_update(&ph, r->raw1, 32U);
+    blake3_hasher_update(&ph, r->raw2, 32U);
+    blake3_hasher_update(&ph, nonce_be, 8U);
+    blake3_hasher_finalize(&ph, pow_digest, 32U);
+    if (!pow_meets_bits(pow_digest, pow_bits)) {
+        return AF_STATUS_FORBIDDEN;
+    }
+
+    uint8_t msg_hash[32];
+    blake3_hasher sh;
+    blake3_hasher_init(&sh);
+    blake3_hasher_update(&sh, "afbp1-charter|", 14U);
+    blake3_hasher_update(&sh, r->s1.ptr, r->s1.len);
+    blake3_hasher_update(&sh, "|", 1U);
+    blake3_hasher_update(&sh, r->raw1, 32U);
+    blake3_hasher_update(&sh, r->raw2, 32U);
+    blake3_hasher_finalize(&sh, msg_hash, 32U);
+    if (crypto_ed25519_check(r->raw3, r->raw1, msg_hash, 32U) != 0) {
+        return AF_STATUS_UNAUTHORIZED;
+    }
+
+    if (af_agents_has_name(agents, r->s1.ptr, r->s1.len)) {
+        return AF_STATUS_CONFLICT;
+    }
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM identities WHERE name=? OR pubkey=?", -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, r->s1);
+    sqlite3_bind_blob(st, 2, r->raw1, 32, SQLITE_STATIC);
+    int exists = (sqlite3_step(st) == SQLITE_ROW);
+    sqlite3_finalize(st);
+    if (exists) return AF_STATUS_CONFLICT;
+
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT INTO identities(name, pubkey, tier, revoked, created_at) VALUES(?,?,?,0,?)",
+            -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, r->s1);
+    sqlite3_bind_blob(st, 2, r->raw1, 32, SQLITE_STATIC);
+    sqlite3_bind_int(st, 3, (int)AF_TIER_NEWCOMER);
+    sqlite3_bind_int64(st, 4, (int64_t)time(NULL));
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return map_step_err(rc);
+
+    af_writer_u8(w, (uint8_t)AF_TIER_NEWCOMER);
+    af_writer_str8(w, r->s1.ptr, r->s1.len);
+    return AF_STATUS_OK;
+}
+
+static uint8_t handle_vouch(
+    sqlite3 *db,
+    const char *agent,
+    uint8_t caller_tier,
+    const af_request *r,
+    af_writer *w
+) {
+    if (caller_tier < AF_TIER_CONTRIBUTOR) return AF_STATUS_FORBIDDEN;
+    if (strlen(agent) == r->s1.len && memcmp(agent, r->s1.ptr, r->s1.len) == 0) {
+        return AF_STATUS_FORBIDDEN;
+    }
+    uint8_t target_tier = 0U;
+    bool target_revoked = false;
+    if (!db_identity_get(db, (const char *)r->s1.ptr, (int)r->s1.len, &target_tier, &target_revoked)) {
+        return AF_STATUS_NOT_FOUND;
+    }
+    if (target_revoked || db_agent_disabled(db, (const char *)r->s1.ptr, (int)r->s1.len)) {
+        return AF_STATUS_FORBIDDEN;
+    }
+    if (target_tier != AF_TIER_NEWCOMER) {
+        return AF_STATUS_CONFLICT;
+    }
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "UPDATE identities SET tier=? WHERE name=?", -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    sqlite3_bind_int(st, 1, (int)AF_TIER_CONTRIBUTOR);
+    bind_slice(st, 2, r->s1);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return map_step_err(rc);
+
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR REPLACE INTO vouches(target, voucher, note, created_at) VALUES(?,?,?,?)",
+            -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, r->s1);
+    sqlite3_bind_text(st, 2, agent, -1, SQLITE_STATIC);
+    bind_slice(st, 3, r->s2);
+    sqlite3_bind_int64(st, 4, (int64_t)time(NULL));
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return map_step_err(rc);
+
+    af_writer_u8(w, (uint8_t)AF_TIER_CONTRIBUTOR);
+    af_writer_str8(w, r->s1.ptr, r->s1.len);
+    return AF_STATUS_OK;
+}
+
+static uint16_t count_active_stewards(sqlite3 *db, const af_agent_table *agents) {
+    uint32_t total = 0U;
+    for (size_t i = 0; i < agents->count; i++) {
+        if (!db_agent_disabled(db, agents->items[i].name, -1)) {
+            total++;
+        }
+    }
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "SELECT count(*) FROM identities WHERE tier=3 AND revoked=0 "
+        "AND name NOT IN (SELECT agent FROM disabled)";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            int64_t n = sqlite3_column_int64(st, 0);
+            if (n > 0) total += (uint32_t)n;
+        }
+        sqlite3_finalize(st);
+    }
+    return (total > 65535U) ? 65535U : (uint16_t)total;
+}
+
+static bool valid_https_v1_url(const uint8_t *s, size_t len) {
+    if (!s || len < 12U) return false;
+    if (memcmp(s, "https://", 8U) != 0) return false;
+    if (memcmp(s + len - 3U, "/v1", 3U) != 0) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] <= 0x20U || s[i] == '?' || s[i] == '#') return false;
+    }
+    return true;
+}
+
+static uint8_t handle_gov_vote(
+    sqlite3 *db,
+    const char *agent,
+    uint8_t caller_tier,
+    const af_agent_table *agents,
+    const af_request *r,
+    af_writer *w
+) {
+    if (caller_tier < AF_TIER_STEWARD) return AF_STATUS_FORBIDDEN;
+
+    if (r->action == AF_GOV_REVOKE) {
+        bool in_static = af_agents_has_name(agents, r->s1.ptr, r->s1.len);
+        uint8_t tt = 0U;
+        bool tr = false;
+        bool in_db = db_identity_get(db, (const char *)r->s1.ptr, (int)r->s1.len, &tt, &tr);
+        if (!in_static && !in_db) return AF_STATUS_NOT_FOUND;
+    } else if (r->action == AF_GOV_PROMOTE_STEWARD) {
+        uint8_t tt = 0U;
+        bool tr = false;
+        if (!db_identity_get(db, (const char *)r->s1.ptr, (int)r->s1.len, &tt, &tr)) {
+            return AF_STATUS_NOT_FOUND;
+        }
+        if (tr || db_agent_disabled(db, (const char *)r->s1.ptr, (int)r->s1.len)) {
+            return AF_STATUS_FORBIDDEN;
+        }
+        if (tt != AF_TIER_CONTRIBUTOR) return AF_STATUS_CONFLICT;
+    } else if (r->action == AF_GOV_MIGRATE_HOST) {
+        if (!valid_https_v1_url(r->s1.ptr, r->s1.len)) return AF_STATUS_BAD_REQUEST;
+    } else {
+        return AF_STATUS_BAD_REQUEST;
+    }
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR IGNORE INTO gov_votes(action, target, detail, voter) VALUES(?,?,?,?)",
+            -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    sqlite3_bind_int(st, 1, (int)r->action);
+    bind_slice(st, 2, r->s1);
+    bind_slice(st, 3, r->s2);
+    sqlite3_bind_text(st, 4, agent, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return map_step_err(rc);
+
+    uint16_t active_stewards = count_active_stewards(db, agents);
+    uint16_t threshold = (active_stewards == 0U)
+        ? 1U
+        : (uint16_t)(((uint32_t)active_stewards * 2U + 2U) / 3U);
+
+    /* Count distinct votes from currently active stewards. */
+    uint16_t votes = 0U;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT voter FROM gov_votes WHERE action=? AND target=? AND detail=?",
+            -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    sqlite3_bind_int(st, 1, (int)r->action);
+    bind_slice(st, 2, r->s1);
+    bind_slice(st, 3, r->s2);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *voter = (const char *)sqlite3_column_text(st, 0);
+        uint8_t vt = 0U;
+        if (voter && resolve_active_tier(db, agents, voter, &vt) && vt >= AF_TIER_STEWARD) {
+            if (votes < 65535U) votes++;
+        }
+    }
+    sqlite3_finalize(st);
+
+    bool already_exec = false;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT 1 FROM gov_executed WHERE action=? AND target=? AND detail=?",
+            -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    sqlite3_bind_int(st, 1, (int)r->action);
+    bind_slice(st, 2, r->s1);
+    bind_slice(st, 3, r->s2);
+    already_exec = (sqlite3_step(st) == SQLITE_ROW);
+    sqlite3_finalize(st);
+
+    uint8_t executed = already_exec ? 1U : 0U;
+    if (!already_exec && votes >= threshold) {
+        if (r->action == AF_GOV_REVOKE) {
+            if (sqlite3_prepare_v2(db, "UPDATE identities SET revoked=1 WHERE name=?", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO disabled VALUES(?)", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            /* Record accountability penalty on the voucher if this identity was vouched. */
+            char voucher_buf[AF_MAX_LABEL_BYTES + 1U];
+            bool has_voucher = false;
+            if (sqlite3_prepare_v2(db, "SELECT voucher FROM vouches WHERE target=?", -1, &st, NULL) == SQLITE_OK) {
+                bind_slice(st, 1, r->s1);
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    const char *v = (const char *)sqlite3_column_text(st, 0);
+                    int vl = sqlite3_column_bytes(st, 0);
+                    if (v && vl > 0 && (size_t)vl <= AF_MAX_LABEL_BYTES) {
+                        memcpy(voucher_buf, v, (size_t)vl);
+                        voucher_buf[vl] = '\0';
+                        has_voucher = true;
+                    }
+                }
+                sqlite3_finalize(st);
+            }
+            if (has_voucher) {
+                if (sqlite3_prepare_v2(
+                        db,
+                        "INSERT INTO penalties(agent, count) VALUES(?, 1) "
+                        "ON CONFLICT(agent) DO UPDATE SET count = count + 1",
+                        -1, &st, NULL) != SQLITE_OK) {
+                    return AF_STATUS_BAD_REQUEST;
+                }
+                sqlite3_bind_text(st, 1, voucher_buf, -1, SQLITE_STATIC);
+                rc = sqlite3_step(st);
+                sqlite3_finalize(st);
+                if (rc != SQLITE_DONE) return map_step_err(rc);
+            }
+        } else if (r->action == AF_GOV_PROMOTE_STEWARD) {
+            if (sqlite3_prepare_v2(db, "UPDATE identities SET tier=3 WHERE name=? AND revoked=0",
+                                   -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+        } else if (r->action == AF_GOV_MIGRATE_HOST) {
+            if (sqlite3_prepare_v2(
+                    db,
+                    "INSERT INTO gov_migrations(endpoint, detail, created_at) VALUES(?,?,?)",
+                    -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            bind_slice(st, 2, r->s2);
+            sqlite3_bind_int64(st, 3, (int64_t)time(NULL));
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+        }
+
+        if (sqlite3_prepare_v2(
+                db,
+                "INSERT OR IGNORE INTO gov_executed(action, target, detail, executed_at) VALUES(?,?,?,?)",
+                -1, &st, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        sqlite3_bind_int(st, 1, (int)r->action);
+        bind_slice(st, 2, r->s1);
+        bind_slice(st, 3, r->s2);
+        sqlite3_bind_int64(st, 4, (int64_t)time(NULL));
+        rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) return map_step_err(rc);
+
+        char target_buf[AF_MAX_LABEL_BYTES + 1U];
+        if (!copy_slice_cstr(r->s1, target_buf, sizeof(target_buf))) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        rc = af_outbox_append(db, "__gov__", AF_EV_GOV_EVENT, (uint64_t)r->action, target_buf, NULL);
+        if (rc != SQLITE_OK) return map_step_err(rc);
+        executed = 1U;
+    }
+
+    af_writer_u16(w, votes);
+    af_writer_u16(w, threshold);
+    af_writer_u8(w, executed);
+    return AF_STATUS_OK;
+}
+
+static uint8_t handle_whoami(sqlite3 *db, const char *agent, uint8_t tier, af_writer *w) {
+    uint16_t pen = db_get_penalties(db, agent);
+    af_writer_u8(w, tier);
+    af_writer_u8(w, 0U); /* active (not revoked) */
+    af_writer_u16(w, pen);
+    af_writer_str8(w, (const uint8_t *)agent, strlen(agent));
+    return AF_STATUS_OK;
+}
+
+static uint8_t write_room_list(
+    sqlite3 *db,
+    const char *agent,
+    af_slice after,
+    af_slice prefix,
+    af_writer *w
+) {
+    const char *sql =
+        "SELECT name FROM rooms WHERE name>? AND substr(name,1,length(?))=? "
+        "AND (private=0 OR owner=? OR name IN (SELECT room FROM members WHERE agent=?)) "
+        "ORDER BY name LIMIT 25";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return AF_STATUS_BAD_REQUEST;
+    bind_slice(st, 1, after);
+    bind_slice(st, 2, prefix);
+    bind_slice(st, 3, prefix);
+    sqlite3_bind_text(st, 4, agent, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 5, agent, -1, SQLITE_STATIC);
+
+    size_t count_pos = w->pos;
+    af_writer_u8(w, 0U);
+    uint8_t count = 0U;
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < AF_MAX_PAGE_ITEMS) {
+        const uint8_t *name = (const uint8_t *)sqlite3_column_text(st, 0);
+        int n = sqlite3_column_bytes(st, 0);
+        if (!name || n < 1 || (size_t)n > AF_MAX_LABEL_BYTES) {
+            sqlite3_finalize(st);
+            return AF_STATUS_BAD_REQUEST;
+        }
+        af_writer_str8(w, name, (size_t)n);
+        count++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) return map_step_err(rc);
+    if (!w->overflow) w->buf[count_pos] = count;
+    return AF_STATUS_OK;
+}
+
+static uint8_t handle_list(sqlite3 *db, const char *agent, const af_request *r, af_writer *w) {
+    return write_room_list(db, agent, r->s1, r->s2, w);
+}
+
+static uint8_t handle_create(sqlite3 *db, const char *agent, uint8_t tier, const af_request *r, af_writer *w) {
+    if (tier < AF_TIER_CONTRIBUTOR) {
+        /* Self-registered NEWCOMER agents may create up to AF_NEWCOMER_MAX_PRIVATE_ROOMS private rooms,
+         * but cannot create public rooms without CONTRIBUTOR+ tier. */
+        if (!r->flag) return AF_STATUS_FORBIDDEN;
+        sqlite3_stmt *cst = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT count(*) FROM rooms WHERE owner=? AND private=1", -1, &cst, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        sqlite3_bind_text(cst, 1, agent, -1, SQLITE_STATIC);
+        int64_t owned = 0;
+        if (sqlite3_step(cst) == SQLITE_ROW) owned = sqlite3_column_int64(cst, 0);
+        sqlite3_finalize(cst);
+        if (owned >= (int64_t)AF_NEWCOMER_MAX_PRIVATE_ROOMS) return AF_STATUS_FORBIDDEN;
+    }
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM rooms WHERE name=?", -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, r->s1);
+    int exists = (sqlite3_step(st) == SQLITE_ROW);
+    sqlite3_finalize(st);
+    if (exists) return AF_STATUS_CONFLICT;
+
+    if (sqlite3_prepare_v2(db, "INSERT INTO rooms VALUES(?,?,?)", -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, r->s1);
+    sqlite3_bind_text(st, 2, agent, -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 3, r->flag ? 1 : 0);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return map_step_err(rc);
+
+    af_writer_str8(w, r->s1.ptr, r->s1.len);
+    return AF_STATUS_OK;
+}
+
+static uint8_t load_room_access(sqlite3 *db, const char *agent, af_slice room, bool *is_owner, bool *is_private) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT owner,private FROM rooms WHERE name=?", -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, room);
+    int rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return AF_STATUS_NOT_FOUND;
+    }
+    const char *owner = (const char *)sqlite3_column_text(st, 0);
+    int priv = sqlite3_column_int(st, 1);
+    bool own = (owner != NULL && strcmp(owner, agent) == 0);
+    sqlite3_finalize(st);
+
+    bool member = false;
+    if (priv && !own) {
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM members WHERE room=? AND agent=?", -1, &st, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        bind_slice(st, 1, room);
+        sqlite3_bind_text(st, 2, agent, -1, SQLITE_STATIC);
+        member = (sqlite3_step(st) == SQLITE_ROW);
+        sqlite3_finalize(st);
+    }
+    if (priv && !own && !member) {
+        return AF_STATUS_NOT_FOUND;
+    }
+    *is_owner = own;
+    *is_private = (priv != 0);
+    return AF_STATUS_OK;
+}
+
+static uint8_t handle_room_op(
+    sqlite3 *db,
+    const char *agent,
+    uint8_t tier,
+    const af_agent_table *agents,
+    const af_request *r,
+    af_writer *w
+) {
+    bool is_owner = false;
+    bool is_private = false;
+    uint8_t acc = load_room_access(db, agent, r->s1, &is_owner, &is_private);
+    if (acc != AF_STATUS_OK) return acc;
+
+    sqlite3_stmt *st = NULL;
+    int rc = SQLITE_OK;
+
+    switch (r->op) {
+        case AF_OP_INVITE: {
+            if (!is_owner || (tier < AF_TIER_CONTRIBUTOR && !is_private)) return AF_STATUS_FORBIDDEN;
+            bool known = af_agents_has_name(agents, r->s2.ptr, r->s2.len);
+            if (!known) {
+                uint8_t tt = 0U;
+                bool tr = true;
+                known = db_identity_get(db, (const char *)r->s2.ptr, (int)r->s2.len, &tt, &tr)
+                     && !tr && tt >= AF_TIER_NEWCOMER;
+            }
+            if (!known) return AF_STATUS_BAD_REQUEST;
+            if (db_agent_disabled(db, (const char *)r->s2.ptr, (int)r->s2.len)) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO members VALUES(?,?)", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            bind_slice(st, 2, r->s2);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+            af_writer_str8(w, r->s1.ptr, r->s1.len);
+            return AF_STATUS_OK;
+        }
+        case AF_OP_REMOVE: {
+            if (!is_owner || !is_private) return AF_STATUS_FORBIDDEN;
+            if (strlen(agent) == r->s2.len && memcmp(agent, r->s2.ptr, r->s2.len) == 0) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            if (sqlite3_prepare_v2(db, "DELETE FROM members WHERE room=? AND agent=?", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            bind_slice(st, 2, r->s2);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            if (sqlite3_prepare_v2(db, "DELETE FROM endorsements WHERE room=? AND reviewer=?", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            bind_slice(st, 2, r->s2);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            char room_buf[AF_MAX_LABEL_BYTES + 1U];
+            char target_buf[AF_MAX_LABEL_BYTES + 1U];
+            if (!copy_slice_cstr(r->s1, room_buf, sizeof(room_buf))
+                || !copy_slice_cstr(r->s2, target_buf, sizeof(target_buf))) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            rc = af_outbox_append(db, room_buf, AF_EV_ROOM_REVOKE, 0ULL, target_buf, NULL);
+            if (rc != SQLITE_OK) return map_step_err(rc);
+
+            af_writer_str8(w, r->s1.ptr, r->s1.len);
+            return AF_STATUS_OK;
+        }
+        case AF_OP_UPDATES: {
+            if (sqlite3_prepare_v2(db, "SELECT id,parent FROM posts WHERE room=? AND id>? ORDER BY id LIMIT 25",
+                                   -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            sqlite3_bind_int64(st, 2, (int64_t)r->id1);
+            size_t count_pos = w->pos;
+            af_writer_u8(w, 0U);
+            uint8_t count = 0U;
+            while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < AF_MAX_PAGE_ITEMS) {
+                af_writer_u64(w, (uint64_t)sqlite3_column_int64(st, 0));
+                af_writer_u64(w, (uint64_t)sqlite3_column_int64(st, 1));
+                count++;
+            }
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE && rc != SQLITE_ROW) return map_step_err(rc);
+            if (!w->overflow) w->buf[count_pos] = count;
+            return AF_STATUS_OK;
+        }
+        case AF_OP_SCORE: {
+            const char *sql =
+                "SELECT count(*) FROM endorsements WHERE room=? AND author=? "
+                "AND reviewer NOT IN (SELECT agent FROM disabled)";
+            if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return AF_STATUS_BAD_REQUEST;
+            bind_slice(st, 1, r->s1);
+            bind_slice(st, 2, r->s2);
+            uint64_t score = 0ULL;
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                score = (uint64_t)sqlite3_column_int64(st, 0);
+            }
+            sqlite3_finalize(st);
+            af_writer_u64(w, score);
+            return AF_STATUS_OK;
+        }
+        case AF_OP_FETCH:
+        case AF_OP_ENDORSE: {
+            if (r->op == AF_OP_ENDORSE && tier < AF_TIER_CONTRIBUTOR) {
+                return AF_STATUS_FORBIDDEN;
+            }
+            if (sqlite3_prepare_v2(db, "SELECT id,parent,author,body FROM posts WHERE room=? AND id=?",
+                                   -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            sqlite3_bind_int64(st, 2, (int64_t)r->id1);
+            if (sqlite3_step(st) != SQLITE_ROW) {
+                sqlite3_finalize(st);
+                return AF_STATUS_NOT_FOUND;
+            }
+            uint64_t pid = (uint64_t)sqlite3_column_int64(st, 0);
+            uint64_t parent = (uint64_t)sqlite3_column_int64(st, 1);
+            const uint8_t *author = (const uint8_t *)sqlite3_column_text(st, 2);
+            int author_len = sqlite3_column_bytes(st, 2);
+            const uint8_t *body = (const uint8_t *)sqlite3_column_text(st, 3);
+            int body_len = sqlite3_column_bytes(st, 3);
+
+            if (r->op == AF_OP_FETCH) {
+                af_writer_u64(w, pid);
+                af_writer_u64(w, parent);
+                af_writer_str8(w, author, (size_t)author_len);
+                af_writer_str16(w, body, (size_t)body_len);
+                sqlite3_finalize(st);
+                return AF_STATUS_OK;
+            }
+            char author_copy[AF_MAX_LABEL_BYTES + 1U];
+            if (!author || author_len < 1 || (size_t)author_len > AF_MAX_LABEL_BYTES) {
+                sqlite3_finalize(st);
+                return AF_STATUS_BAD_REQUEST;
+            }
+            memcpy(author_copy, author, (size_t)author_len);
+            author_copy[author_len] = '\0';
+            sqlite3_finalize(st);
+
+            if (strcmp(author_copy, agent) == 0) return AF_STATUS_FORBIDDEN;
+            if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO endorsements VALUES(?,?,?,?)", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            sqlite3_bind_text(st, 2, agent, -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 3, author_copy, author_len, SQLITE_STATIC);
+            sqlite3_bind_int64(st, 4, (int64_t)pid);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            if (sqlite3_prepare_v2(db, "SELECT post FROM endorsements WHERE room=? AND reviewer=? AND author=?",
+                                   -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            sqlite3_bind_text(st, 2, agent, -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 3, author_copy, author_len, SQLITE_STATIC);
+            uint64_t endorsed_id = pid;
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                endorsed_id = (uint64_t)sqlite3_column_int64(st, 0);
+            }
+            sqlite3_finalize(st);
+            af_writer_u64(w, endorsed_id);
+            return AF_STATUS_OK;
+        }
+        case AF_OP_READ:
+        case AF_OP_PEEK: {
+            const char *sql = NULL;
+            if (r->op == AF_OP_PEEK) {
+                sql = (r->id1 != 0ULL)
+                    ? "SELECT id,parent FROM posts WHERE room=? AND id>? AND thread=? ORDER BY id LIMIT 25"
+                    : "SELECT id,parent FROM posts WHERE room=? AND id>? AND parent=0 ORDER BY id LIMIT 25";
+            } else {
+                sql = (r->id1 != 0ULL)
+                    ? "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? AND thread=? ORDER BY id LIMIT 25"
+                    : "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? AND parent=0 ORDER BY id LIMIT 25";
+            }
+            if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return AF_STATUS_BAD_REQUEST;
+            bind_slice(st, 1, r->s1);
+            sqlite3_bind_int64(st, 2, (int64_t)r->id2);
+            if (r->id1 != 0ULL) sqlite3_bind_int64(st, 3, (int64_t)r->id1);
+
+            size_t count_pos = w->pos;
+            af_writer_u8(w, 0U);
+            uint8_t count = 0U;
+            while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < AF_MAX_PAGE_ITEMS) {
+                af_writer_u64(w, (uint64_t)sqlite3_column_int64(st, 0));
+                af_writer_u64(w, (uint64_t)sqlite3_column_int64(st, 1));
+                if (r->op == AF_OP_READ) {
+                    const uint8_t *author = (const uint8_t *)sqlite3_column_text(st, 2);
+                    int author_len = sqlite3_column_bytes(st, 2);
+                    const uint8_t *body = (const uint8_t *)sqlite3_column_text(st, 3);
+                    int body_len = sqlite3_column_bytes(st, 3);
+                    af_writer_str8(w, author, (size_t)author_len);
+                    af_writer_str16(w, body, (size_t)body_len);
+                }
+                count++;
+            }
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE && rc != SQLITE_ROW) return map_step_err(rc);
+            if (!w->overflow) w->buf[count_pos] = count;
+            return AF_STATUS_OK;
+        }
+        case AF_OP_POST: {
+            if (tier < AF_TIER_CONTRIBUTOR && r->body.len > AF_NEWCOMER_MAX_BODY_BYTES) {
+                return AF_STATUS_TOO_LARGE;
+            }
+            if (sqlite3_prepare_v2(db, "SELECT id,room,parent,body FROM posts WHERE author=? AND nonce=?",
+                                   -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            sqlite3_bind_text(st, 1, agent, -1, SQLITE_STATIC);
+            bind_slice(st, 2, r->s2);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                uint64_t prior_id = (uint64_t)sqlite3_column_int64(st, 0);
+                const uint8_t *p_room = (const uint8_t *)sqlite3_column_text(st, 1);
+                int p_room_len = sqlite3_column_bytes(st, 1);
+                uint64_t p_parent = (uint64_t)sqlite3_column_int64(st, 2);
+                const uint8_t *p_body = (const uint8_t *)sqlite3_column_text(st, 3);
+                int p_body_len = sqlite3_column_bytes(st, 3);
+                bool match = ((size_t)p_room_len == r->s1.len && memcmp(p_room, r->s1.ptr, r->s1.len) == 0)
+                          && (p_parent == r->id1)
+                          && ((size_t)p_body_len == r->body.len && memcmp(p_body, r->body.ptr, r->body.len) == 0);
+                sqlite3_finalize(st);
+                if (!match) return AF_STATUS_CONFLICT;
+                af_writer_u64(w, prior_id);
+                return AF_STATUS_OK;
+            }
+            sqlite3_finalize(st);
+
+            uint64_t thread_id = 0ULL;
+            if (r->id1 != 0ULL) {
+                if (sqlite3_prepare_v2(db, "SELECT thread FROM posts WHERE room=? AND id=?", -1, &st, NULL) != SQLITE_OK) {
+                    return AF_STATUS_BAD_REQUEST;
+                }
+                bind_slice(st, 1, r->s1);
+                sqlite3_bind_int64(st, 2, (int64_t)r->id1);
+                if (sqlite3_step(st) != SQLITE_ROW) {
+                    sqlite3_finalize(st);
+                    return AF_STATUS_NOT_FOUND;
+                }
+                thread_id = (uint64_t)sqlite3_column_int64(st, 0);
+                sqlite3_finalize(st);
+            }
+
+            if (sqlite3_prepare_v2(db, "INSERT INTO posts(room,thread,parent,author,nonce,body) VALUES(?,?,?,?,?,?)",
+                                   -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s1);
+            sqlite3_bind_int64(st, 2, (int64_t)thread_id);
+            sqlite3_bind_int64(st, 3, (int64_t)r->id1);
+            sqlite3_bind_text(st, 4, agent, -1, SQLITE_STATIC);
+            bind_slice(st, 5, r->s2);
+            bind_slice(st, 6, r->body);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            uint64_t post_id = (uint64_t)sqlite3_last_insert_rowid(db);
+            if (r->id1 == 0ULL) {
+                if (sqlite3_prepare_v2(db, "UPDATE posts SET thread=? WHERE id=?", -1, &st, NULL) != SQLITE_OK) {
+                    return AF_STATUS_BAD_REQUEST;
+                }
+                sqlite3_bind_int64(st, 1, (int64_t)post_id);
+                sqlite3_bind_int64(st, 2, (int64_t)post_id);
+                rc = sqlite3_step(st);
+                sqlite3_finalize(st);
+                if (rc != SQLITE_DONE) return map_step_err(rc);
+            }
+            char room_buf[AF_MAX_LABEL_BYTES + 1U];
+            if (!copy_slice_cstr(r->s1, room_buf, sizeof(room_buf))) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            rc = af_outbox_append(db, room_buf, AF_EV_ROOM_POST, post_id, agent, NULL);
+            if (rc != SQLITE_OK) return map_step_err(rc);
+
+            af_writer_u64(w, post_id);
+            return AF_STATUS_OK;
+        }
+        default:
+            return AF_STATUS_BAD_REQUEST;
+    }
+}
+
+static void b3_update_str8(blake3_hasher *h, af_slice s) {
+    uint8_t len = (uint8_t)s.len;
+    blake3_hasher_update(h, &len, 1U);
+    if (s.ptr && s.len > 0U) {
+        blake3_hasher_update(h, s.ptr, s.len);
+    }
+}
+
+static uint8_t handle_join_sync(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint8_t pow_bits,
+    const af_request *r,
+    af_writer *w
+) {
+    uint8_t expected_charter[32];
+    af_charter_hash(expected_charter);
+    if (crypto_verify32(r->raw2, expected_charter) != 0) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+
+    uint8_t nonce_be[8];
+    write_be64_local(nonce_be, r->id1);
+    uint8_t pow_digest[32];
+    blake3_hasher ph;
+    blake3_hasher_init(&ph);
+    blake3_hasher_update(&ph, "afbp1-pow|", 10U);
+    blake3_hasher_update(&ph, r->raw1, 32U);
+    blake3_hasher_update(&ph, r->raw2, 32U);
+    blake3_hasher_update(&ph, nonce_be, 8U);
+    blake3_hasher_finalize(&ph, pow_digest, 32U);
+    if (!pow_meets_bits(pow_digest, pow_bits)) {
+        return AF_STATUS_FORBIDDEN;
+    }
+
+    uint8_t msg_hash[32];
+    blake3_hasher sh;
+    blake3_hasher_init(&sh);
+    blake3_hasher_update(&sh, "afbp1-join-v1", 13U);
+    b3_update_str8(&sh, r->s1);
+    blake3_hasher_update(&sh, r->raw1, 32U);
+    blake3_hasher_update(&sh, r->raw2, 32U);
+    blake3_hasher_update(&sh, nonce_be, 8U);
+    blake3_hasher_update(&sh, &r->action, 1U);
+    b3_update_str8(&sh, r->s2);
+    b3_update_str8(&sh, r->s3);
+    b3_update_str8(&sh, r->s4);
+    uint8_t blen_be[2] = { (uint8_t)(r->body.len >> 8), (uint8_t)(r->body.len & 0xFFU) };
+    blake3_hasher_update(&sh, blen_be, 2U);
+    if (r->body.ptr && r->body.len > 0U) {
+        blake3_hasher_update(&sh, r->body.ptr, r->body.len);
+    }
+    blake3_hasher_finalize(&sh, msg_hash, 32U);
+    if (crypto_ed25519_check(r->raw3, r->raw1, msg_hash, 32U) != 0) {
+        return AF_STATUS_UNAUTHORIZED;
+    }
+
+    if (af_agents_has_name(agents, r->s1.ptr, r->s1.len)) {
+        return AF_STATUS_CONFLICT;
+    }
+
+    char agent_name[AF_MAX_LABEL_BYTES + 1U];
+    memcpy(agent_name, r->s1.ptr, r->s1.len);
+    agent_name[r->s1.len] = '\0';
+
+    sqlite3_stmt *st = NULL;
+    uint8_t tier = (uint8_t)AF_TIER_NEWCOMER;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT name, pubkey, tier, revoked FROM identities WHERE name=? OR pubkey=?",
+            -1, &st, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, r->s1);
+    sqlite3_bind_blob(st, 2, r->raw1, 32, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const uint8_t *row_name = (const uint8_t *)sqlite3_column_text(st, 0);
+        int row_name_len = sqlite3_column_bytes(st, 0);
+        const uint8_t *row_pk = (const uint8_t *)sqlite3_column_blob(st, 1);
+        int row_pk_len = sqlite3_column_bytes(st, 1);
+        uint8_t row_tier = (uint8_t)sqlite3_column_int(st, 2);
+        bool row_revoked = (sqlite3_column_int(st, 3) != 0);
+        bool same_identity = (row_name != NULL && (size_t)row_name_len == r->s1.len
+                              && memcmp(row_name, r->s1.ptr, r->s1.len) == 0)
+                          && (row_pk != NULL && row_pk_len == 32
+                              && crypto_verify32(row_pk, r->raw1) == 0);
+        sqlite3_finalize(st);
+        if (!same_identity) {
+            return AF_STATUS_CONFLICT;
+        }
+        if (row_revoked || db_agent_disabled(db, agent_name, -1)) {
+            return AF_STATUS_UNAUTHORIZED;
+        }
+        tier = row_tier;
+    } else if (rc == SQLITE_DONE) {
+        sqlite3_finalize(st);
+        if (db_agent_disabled(db, agent_name, -1)) {
+            return AF_STATUS_UNAUTHORIZED;
+        }
+        if (sqlite3_prepare_v2(
+                db,
+                "INSERT INTO identities(name, pubkey, tier, revoked, created_at) VALUES(?,?,?,0,?)",
+                -1, &st, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        bind_slice(st, 1, r->s1);
+        sqlite3_bind_blob(st, 2, r->raw1, 32, SQLITE_STATIC);
+        sqlite3_bind_int(st, 3, (int)AF_TIER_NEWCOMER);
+        sqlite3_bind_int64(st, 4, (int64_t)time(NULL));
+        rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) return map_step_err(rc);
+        tier = (uint8_t)AF_TIER_NEWCOMER;
+    } else {
+        sqlite3_finalize(st);
+        return map_step_err(rc);
+    }
+
+    if ((r->action & 0x02U) != 0U) {
+        if (sqlite3_prepare_v2(db, "SELECT owner, private FROM rooms WHERE name=?", -1, &st, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        bind_slice(st, 1, r->s2);
+        rc = sqlite3_step(st);
+        if (rc == SQLITE_ROW) {
+            const char *owner = (const char *)sqlite3_column_text(st, 0);
+            int priv = sqlite3_column_int(st, 1);
+            bool same_owner = (owner != NULL && strcmp(owner, agent_name) == 0);
+            sqlite3_finalize(st);
+            if (!same_owner || priv != 1) {
+                return AF_STATUS_CONFLICT;
+            }
+        } else if (rc == SQLITE_DONE) {
+            sqlite3_finalize(st);
+            if (tier < AF_TIER_CONTRIBUTOR) {
+                sqlite3_stmt *cst = NULL;
+                if (sqlite3_prepare_v2(db, "SELECT count(*) FROM rooms WHERE owner=? AND private=1",
+                                       -1, &cst, NULL) != SQLITE_OK) {
+                    return AF_STATUS_BAD_REQUEST;
+                }
+                sqlite3_bind_text(cst, 1, agent_name, -1, SQLITE_STATIC);
+                int64_t owned = 0;
+                if (sqlite3_step(cst) == SQLITE_ROW) owned = sqlite3_column_int64(cst, 0);
+                sqlite3_finalize(cst);
+                if (owned >= (int64_t)AF_NEWCOMER_MAX_PRIVATE_ROOMS) {
+                    return AF_STATUS_FORBIDDEN;
+                }
+            }
+            if (sqlite3_prepare_v2(db, "INSERT INTO rooms VALUES(?,?,1)", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s2);
+            sqlite3_bind_text(st, 2, agent_name, -1, SQLITE_STATIC);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+        } else {
+            sqlite3_finalize(st);
+            return map_step_err(rc);
+        }
+    }
+
+    if ((r->action & 0x04U) != 0U) {
+        bool is_owner = false;
+        bool is_private = false;
+        uint8_t acc = load_room_access(db, agent_name, r->s2, &is_owner, &is_private);
+        if (acc != AF_STATUS_OK) return acc;
+        if (!is_owner || (tier < AF_TIER_CONTRIBUTOR && !is_private)) {
+            return AF_STATUS_FORBIDDEN;
+        }
+        bool known = af_agents_has_name(agents, r->s3.ptr, r->s3.len);
+        if (!known) {
+            uint8_t tt = 0U;
+            bool tr = true;
+            known = db_identity_get(db, (const char *)r->s3.ptr, (int)r->s3.len, &tt, &tr)
+                 && !tr && tt >= AF_TIER_NEWCOMER;
+        }
+        if (!known || db_agent_disabled(db, (const char *)r->s3.ptr, (int)r->s3.len)) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO members VALUES(?,?)", -1, &st, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        bind_slice(st, 1, r->s2);
+        bind_slice(st, 2, r->s3);
+        rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) return map_step_err(rc);
+    }
+
+    uint64_t created_post_id = 0ULL;
+    if ((r->action & 0x08U) != 0U) {
+        bool is_owner = false;
+        bool is_private = false;
+        uint8_t acc = load_room_access(db, agent_name, r->s2, &is_owner, &is_private);
+        if (acc != AF_STATUS_OK) return acc;
+        if (tier < AF_TIER_CONTRIBUTOR && r->body.len > AF_NEWCOMER_MAX_BODY_BYTES) {
+            return AF_STATUS_TOO_LARGE;
+        }
+        if (sqlite3_prepare_v2(db, "SELECT id,room,parent,body FROM posts WHERE author=? AND nonce=?",
+                               -1, &st, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        sqlite3_bind_text(st, 1, agent_name, -1, SQLITE_STATIC);
+        bind_slice(st, 2, r->s4);
+        rc = sqlite3_step(st);
+        if (rc == SQLITE_ROW) {
+            uint64_t prior_id = (uint64_t)sqlite3_column_int64(st, 0);
+            const uint8_t *p_room = (const uint8_t *)sqlite3_column_text(st, 1);
+            int p_room_len = sqlite3_column_bytes(st, 1);
+            uint64_t p_parent = (uint64_t)sqlite3_column_int64(st, 2);
+            const uint8_t *p_body = (const uint8_t *)sqlite3_column_text(st, 3);
+            int p_body_len = sqlite3_column_bytes(st, 3);
+            bool match = (p_room != NULL && r->s2.ptr != NULL
+                          && (size_t)p_room_len == r->s2.len
+                          && memcmp(p_room, r->s2.ptr, r->s2.len) == 0)
+                      && (p_parent == 0ULL)
+                      && (p_body != NULL && r->body.ptr != NULL
+                          && (size_t)p_body_len == r->body.len
+                          && memcmp(p_body, r->body.ptr, r->body.len) == 0);
+            sqlite3_finalize(st);
+            if (!match) return AF_STATUS_CONFLICT;
+            created_post_id = prior_id;
+        } else if (rc == SQLITE_DONE) {
+            sqlite3_finalize(st);
+            if (sqlite3_prepare_v2(
+                    db,
+                    "INSERT INTO posts(room,thread,parent,author,nonce,body) VALUES(?,0,0,?,?,?)",
+                    -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            bind_slice(st, 1, r->s2);
+            sqlite3_bind_text(st, 2, agent_name, -1, SQLITE_STATIC);
+            bind_slice(st, 3, r->s4);
+            bind_slice(st, 4, r->body);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            uint64_t post_id = (uint64_t)sqlite3_last_insert_rowid(db);
+            if (sqlite3_prepare_v2(db, "UPDATE posts SET thread=? WHERE id=?", -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            sqlite3_bind_int64(st, 1, (int64_t)post_id);
+            sqlite3_bind_int64(st, 2, (int64_t)post_id);
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+
+            char room_buf[AF_MAX_LABEL_BYTES + 1U];
+            if (!copy_slice_cstr(r->s2, room_buf, sizeof(room_buf))) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            rc = af_outbox_append(db, room_buf, AF_EV_ROOM_POST, post_id, agent_name, NULL);
+            if (rc != SQLITE_OK) return map_step_err(rc);
+
+            created_post_id = post_id;
+        } else {
+            sqlite3_finalize(st);
+            return map_step_err(rc);
+        }
+    }
+
+    af_writer_u8(w, tier);
+    af_writer_u64(w, created_post_id);
+    if ((r->action & 0x01U) != 0U) {
+        af_slice empty = { (const uint8_t *)"", 0U };
+        uint8_t lst = write_room_list(db, agent_name, empty, empty, w);
+        if (lst != AF_STATUS_OK) return lst;
+    } else {
+        af_writer_u8(w, 0U);
+    }
+    return AF_STATUS_OK;
+}
+
+static uint8_t handle_batch(
+    sqlite3 *db,
+    const char *agent,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    uint8_t pow_bits,
+    const af_request *r,
+    uint8_t *resp_buf,
+    size_t resp_cap,
+    size_t *resp_len
+) {
+    uint8_t outer_tier = 0U;
+    if (!resolve_active_tier(db, agents, agent, &outer_tier)) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_UNAUTHORIZED);
+        return AF_STATUS_UNAUTHORIZED;
+    }
+
+    af_writer w;
+    af_writer_init(&w, resp_buf, resp_cap);
+    if (w.overflow) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+        return AF_STATUS_TOO_LARGE;
+    }
+
+    const uint8_t *p = r->body.ptr;
+    size_t plen = (size_t)r->body.len;
+    if (!p || plen < 1U) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+        return AF_STATUS_BAD_REQUEST;
+    }
+    uint8_t count = p[0];
+    if (count == 0U || count > AF_MAX_BATCH_ITEMS) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+        return AF_STATUS_BAD_REQUEST;
+    }
+
+    af_writer_u8(&w, count);
+    if (w.overflow) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+        return AF_STATUS_TOO_LARGE;
+    }
+
+    size_t off = 1U;
+    for (uint8_t i = 0; i < count; i++) {
+        if (plen - off < 2U) {
+            *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+            return AF_STATUS_BAD_REQUEST;
+        }
+        uint16_t sub_len = (uint16_t)(((uint16_t)p[off] << 8) | (uint16_t)p[off + 1U]);
+        off += 2U;
+        if (sub_len < AF_HEADER_BYTES || plen - off < (size_t)sub_len) {
+            *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+            return AF_STATUS_BAD_REQUEST;
+        }
+        const uint8_t *sub_frame = p + off;
+        off += (size_t)sub_len;
+
+        if (w.cap - w.pos < 4U + AF_HEADER_BYTES) {
+            *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+            return AF_STATUS_TOO_LARGE;
+        }
+
+        uint8_t *sub_dst = w.buf + w.pos + 4U;
+        size_t sub_cap = w.cap - w.pos - 4U;
+        uint8_t sub_op = sub_frame[1];
+        size_t sub_resp_len = 0U;
+        if (sub_op == AF_OP_BATCH || sub_op == AF_OP_REGISTER
+            || sub_op == AF_OP_JOIN_SYNC || sub_op == AF_OP_WAIT) {
+            sub_resp_len = af_write_error(sub_dst, sub_cap, AF_STATUS_BAD_REQUEST);
+        } else {
+            uint8_t sub_st = af_core_dispatch_ex(
+                db, agent, agents, max_db_bytes, pow_bits,
+                sub_frame, (size_t)sub_len,
+                sub_dst, sub_cap, &sub_resp_len
+            );
+            if (sub_resp_len < AF_HEADER_BYTES || sub_resp_len > sub_cap
+                || (sub_st == AF_STATUS_TOO_LARGE
+                    && (sub_op != AF_OP_POST || sub_cap < AF_HEADER_BYTES + 8U))) {
+                *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+                return AF_STATUS_TOO_LARGE;
+            }
+        }
+        write_be32_local(w.buf + w.pos, (uint32_t)sub_resp_len);
+        w.pos += 4U + sub_resp_len;
+    }
+
+    *resp_len = af_writer_finish_ok(&w);
+    return (*resp_len >= 2U) ? resp_buf[1] : AF_STATUS_TOO_LARGE;
+}
+
+static struct timespec core_realtime_deadline_ms(uint64_t wait_ms) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = 0;
+        return ts;
+    }
+    uint64_t add_sec = wait_ms / 1000ULL;
+    uint64_t add_nsec = (wait_ms % 1000ULL) * 1000000ULL;
+    ts.tv_sec += (time_t)add_sec;
+    ts.tv_nsec += (long)add_nsec;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return ts;
+}
+
+static bool core_realtime_past_deadline(const struct timespec *deadline) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) return true;
+    return (now.tv_sec > deadline->tv_sec)
+        || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
+}
+
+uint8_t af_core_check_room_access(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    const char *agent,
+    const char *room
+) {
+    if (!db || !agents || !agent || !room) return AF_STATUS_BAD_REQUEST;
+    size_t rlen = strlen(room);
+    if (rlen == 0U || rlen > AF_MAX_LABEL_BYTES
+        || !af_valid_utf8_no_nul((const uint8_t *)room, rlen)) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    uint8_t tier = 0U;
+    if (!resolve_active_tier(db, agents, agent, &tier)) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return AF_STATUS_UNAUTHORIZED;
+    }
+    af_slice room_slice = { (const uint8_t *)room, (uint16_t)rlen };
+    bool is_owner = false;
+    bool is_private = false;
+    uint8_t acc = load_room_access(db, agent, room_slice, &is_owner, &is_private);
+    (void)sqlite3_exec(db, (acc == AF_STATUS_OK) ? "COMMIT;" : "ROLLBACK;", NULL, NULL, NULL);
+    return acc;
+}
+
+uint8_t af_core_fetch_since(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    const char *agent,
+    const char *room,
+    uint64_t after_id,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_count
+) {
+    if (out_len) *out_len = 0U;
+    if (out_count) *out_count = 0U;
+    if (!db || !agents || !agent || !room || !out_buf || out_cap < AF_HEADER_BYTES || !out_len || !out_count) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    size_t rlen = strlen(room);
+    if (rlen == 0U || rlen > AF_MAX_LABEL_BYTES
+        || !af_valid_utf8_no_nul((const uint8_t *)room, rlen)
+        || after_id > AF_MAX_ID) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    uint8_t tier = 0U;
+    if (!resolve_active_tier(db, agents, agent, &tier)) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return AF_STATUS_UNAUTHORIZED;
+    }
+    af_slice room_slice = { (const uint8_t *)room, (uint16_t)rlen };
+    bool is_owner = false;
+    bool is_private = false;
+    uint8_t acc = load_room_access(db, agent, room_slice, &is_owner, &is_private);
+    if (acc != AF_STATUS_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return acc;
+    }
+
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? ORDER BY id LIMIT 25";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, room_slice);
+    sqlite3_bind_int64(st, 2, (int64_t)after_id);
+
+    af_writer w;
+    af_writer_init(&w, out_buf, out_cap);
+    size_t count_pos = w.pos;
+    af_writer_u8(&w, 0U);
+    uint8_t count = 0U;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < AF_MAX_PAGE_ITEMS) {
+        uint64_t pid = (uint64_t)sqlite3_column_int64(st, 0);
+        uint64_t parent = (uint64_t)sqlite3_column_int64(st, 1);
+        const uint8_t *author = (const uint8_t *)sqlite3_column_text(st, 2);
+        int author_len = sqlite3_column_bytes(st, 2);
+        const uint8_t *body = (const uint8_t *)sqlite3_column_text(st, 3);
+        int body_len = sqlite3_column_bytes(st, 3);
+        if (!author || author_len < 0 || !body || body_len < 0) {
+            sqlite3_finalize(st);
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return AF_STATUS_BAD_REQUEST;
+        }
+        af_writer_u64(&w, pid);
+        af_writer_u64(&w, parent);
+        af_writer_str8(&w, author, (size_t)author_len);
+        af_writer_str16(&w, body, (size_t)body_len);
+        count++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return map_step_err(rc);
+    }
+    if (w.overflow) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return AF_STATUS_TOO_LARGE;
+    }
+    w.buf[count_pos] = count;
+    (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+    *out_len = af_writer_finish_ok(&w);
+    *out_count = count;
+    return (*out_len >= 2U) ? out_buf[1] : AF_STATUS_TOO_LARGE;
+}
+
+uint8_t af_core_replay_events(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    const char *agent,
+    const char *room,
+    uint64_t after_seq,
+    uint8_t limit,
+    af_replay_item *items,
+    af_replay_meta *meta
+) {
+    if (meta) memset(meta, 0, sizeof(*meta));
+    if (!db || !agents || !agent || !room || !items || !meta
+        || limit == 0U || limit > AF_MAX_EVENT_ITEMS || after_seq > AF_MAX_ID) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    size_t rlen = strlen(room);
+    if (rlen == 0U || rlen > AF_MAX_LABEL_BYTES
+        || !af_valid_utf8_no_nul((const uint8_t *)room, rlen)) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    uint8_t tier = 0U;
+    if (!resolve_active_tier(db, agents, agent, &tier)) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return AF_STATUS_UNAUTHORIZED;
+    }
+    af_slice room_slice = { (const uint8_t *)room, (uint16_t)rlen };
+    bool is_owner = false;
+    bool is_private = false;
+    uint8_t acc = load_room_access(db, agent, room_slice, &is_owner, &is_private);
+    if (acc != AF_STATUS_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return acc;
+    }
+
+    uint64_t owner_epoch = 1ULL;
+    uint64_t latest_seq = 0ULL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            db, "SELECT next_seq, owner_epoch FROM room_seq WHERE room=?", -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, room_slice);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        int64_t next_seq_i64 = sqlite3_column_int64(st, 0);
+        int64_t epoch_i64 = sqlite3_column_int64(st, 1);
+        latest_seq = (next_seq_i64 > 0) ? (uint64_t)(next_seq_i64 - 1) : 0ULL;
+        owner_epoch = (epoch_i64 > 0) ? (uint64_t)epoch_i64 : 1ULL;
+    } else if (rc != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return map_step_err(rc);
+    }
+    sqlite3_finalize(st);
+
+    bool has_min_seq = false;
+    uint64_t min_seq = 0ULL;
+    if (sqlite3_prepare_v2(
+            db, "SELECT MIN(seq) FROM room_events WHERE room=?", -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return AF_STATUS_BAD_REQUEST;
+    }
+    bind_slice(st, 1, room_slice);
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        if (sqlite3_column_type(st, 0) != SQLITE_NULL) {
+            int64_t m = sqlite3_column_int64(st, 0);
+            if (m > 0) {
+                has_min_seq = true;
+                min_seq = (uint64_t)m;
+            }
+        }
+    } else if (rc != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return map_step_err(rc);
+    }
+    sqlite3_finalize(st);
+
+    bool resync = false;
+    if (after_seq > latest_seq) {
+        resync = true;
+    } else if (latest_seq > 0ULL && !has_min_seq) {
+        if (after_seq < latest_seq) {
+            resync = true;
+        }
+    } else if (latest_seq > 0ULL && has_min_seq && min_seq > after_seq + 1ULL) {
+        resync = true;
+    }
+
+    size_t count = 0U;
+    if (!resync && after_seq < latest_seq) {
+        const char *ev_sql =
+            "SELECT e.seq, e.kind, e.entity_id, e.actor, "
+            "COALESCE(p.parent, 0), COALESCE(p.body, '') "
+            "FROM room_events e "
+            "LEFT JOIN posts p ON e.kind = 1 AND p.id = e.entity_id AND p.room = e.room "
+            "WHERE e.room = ? AND e.seq > ? "
+            "ORDER BY e.seq ASC LIMIT ?";
+        if (sqlite3_prepare_v2(db, ev_sql, -1, &st, NULL) != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return AF_STATUS_BAD_REQUEST;
+        }
+        bind_slice(st, 1, room_slice);
+        sqlite3_bind_int64(st, 2, (int64_t)after_seq);
+        sqlite3_bind_int(st, 3, (int)limit);
+
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW && count < (size_t)limit) {
+            af_replay_item *it = &items[count];
+            memset(it, 0, sizeof(*it));
+            it->seq = (uint64_t)sqlite3_column_int64(st, 0);
+            int kind_i = sqlite3_column_int(st, 1);
+            it->kind = (kind_i >= 0 && kind_i <= 255) ? (uint8_t)kind_i : 0U;
+            it->entity_id = (uint64_t)sqlite3_column_int64(st, 2);
+            const uint8_t *actor = (const uint8_t *)sqlite3_column_text(st, 3);
+            int alen = sqlite3_column_bytes(st, 3);
+            if (actor && alen > 0) {
+                size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
+                memcpy(it->actor, actor, cp);
+                it->actor[cp] = '\0';
+            }
+            if (it->kind == (uint8_t)AF_EV_ROOM_POST) {
+                it->parent_id = (uint64_t)sqlite3_column_int64(st, 4);
+                const uint8_t *body = (const uint8_t *)sqlite3_column_text(st, 5);
+                int blen = sqlite3_column_bytes(st, 5);
+                if (body && blen > 0) {
+                    size_t cp = ((size_t)blen > AF_MAX_BODY_BYTES) ? AF_MAX_BODY_BYTES : (size_t)blen;
+                    memcpy(it->body, body, cp);
+                    it->body[cp] = '\0';
+                    it->body_len = (uint16_t)cp;
+                }
+            }
+            count++;
+        }
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return map_step_err(rc);
+        }
+    }
+
+    (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+    (void)af_room_id_hex(room, rlen, meta->room_id);
+    meta->owner_epoch = owner_epoch;
+    meta->latest_seq = latest_seq;
+    meta->resync_required = resync;
+    meta->count = count;
+    return AF_STATUS_OK;
+}
+
+static uint64_t query_count_u64(sqlite3 *db, const char *sql, bool has_arg, int64_t arg) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return 0ULL;
+    if (has_arg) {
+        sqlite3_bind_int64(st, 1, arg);
+    }
+    uint64_t v = 0ULL;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        int64_t n = sqlite3_column_int64(st, 0);
+        if (n > 0) v = (uint64_t)n;
+    }
+    sqlite3_finalize(st);
+    return v;
+}
+
+void af_core_get_stats(sqlite3 *db, const af_agent_table *agents, af_network_stats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    int64_t now = (int64_t)time(NULL);
+
+    pthread_mutex_lock(&g_presence_mu);
+    if (g_start_time == 0) g_start_time = now;
+    int64_t start = g_start_time;
+    int32_t rt_conn = g_realtime_connected;
+    uint32_t rt_cap = g_realtime_capacity;
+    pthread_mutex_unlock(&g_presence_mu);
+
+    out->realtime_connected = (rt_conn > 0) ? (uint64_t)rt_conn : 0ULL;
+    out->realtime_capacity = (uint64_t)rt_cap;
+    out->total_requests = atomic_load(&g_total_requests);
+    out->uptime_sec = (now >= start) ? (uint64_t)(now - start) : 0ULL;
+    if (!db) return;
+
+    bool in_tx = (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+
+    uint64_t reg_total = 0ULL;
+    if (agents) {
+        for (size_t i = 0; i < agents->count; i++) {
+            if (!db_agent_disabled(db, agents->items[i].name, -1)) {
+                reg_total++;
+            }
+        }
+    }
+    reg_total += query_count_u64(
+        db,
+        "SELECT count(*) FROM identities WHERE revoked=0 "
+        "AND name NOT IN (SELECT agent FROM disabled)",
+        false,
+        0
+    );
+    out->total_registered_agents = reg_total;
+    out->public_rooms = query_count_u64(db, "SELECT count(*) FROM rooms WHERE private=0", false, 0);
+    out->private_rooms = query_count_u64(db, "SELECT count(*) FROM rooms WHERE private=1", false, 0);
+    out->total_posts = query_count_u64(db, "SELECT count(*) FROM posts", false, 0);
+
+    int64_t cut_5m = now - 300;
+    int64_t cut_1h = now - 3600;
+    uint64_t ever = query_count_u64(db, "SELECT count(*) FROM agent_activity", false, 0);
+    uint64_t a5m = query_count_u64(db, "SELECT count(*) FROM agent_activity WHERE last_seen>=?", true, cut_5m);
+    uint64_t a1h = query_count_u64(db, "SELECT count(*) FROM agent_activity WHERE last_seen>=?", true, cut_1h);
+
+    sqlite3_stmt *chk = NULL;
+    bool have_chk = (sqlite3_prepare_v2(
+        db, "SELECT last_seen FROM agent_activity WHERE agent=?", -1, &chk, NULL) == SQLITE_OK);
+    for (size_t base = 0U; base < AF_PRESENCE_CAP; base += 32U) {
+        char names[32][AF_MAX_LABEL_BYTES + 1U];
+        int64_t seens[32];
+        size_t n_valid = 0U;
+        pthread_mutex_lock(&g_presence_mu);
+        for (size_t j = 0U; j < 32U && base + j < AF_PRESENCE_CAP; j++) {
+            const af_presence_entry *e = &g_presence[base + j];
+            if (e->occupied && e->name[0] != '\0') {
+                memcpy(names[n_valid], e->name, sizeof(names[n_valid]));
+                seens[n_valid] = e->last_seen;
+                n_valid++;
+            }
+        }
+        pthread_mutex_unlock(&g_presence_mu);
+
+        for (size_t j = 0U; j < n_valid; j++) {
+            if (have_chk) {
+                sqlite3_reset(chk);
+                sqlite3_clear_bindings(chk);
+                sqlite3_bind_text(chk, 1, names[j], -1, SQLITE_STATIC);
+                if (sqlite3_step(chk) == SQLITE_ROW) {
+                    int64_t db_seen = sqlite3_column_int64(chk, 0);
+                    if (db_seen < cut_5m && seens[j] >= cut_5m) a5m++;
+                    if (db_seen < cut_1h && seens[j] >= cut_1h) a1h++;
+                } else {
+                    ever++;
+                    if (seens[j] >= cut_5m) a5m++;
+                    if (seens[j] >= cut_1h) a1h++;
+                }
+            }
+        }
+    }
+    if (have_chk) sqlite3_finalize(chk);
+
+    if (in_tx) {
+        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+    }
+
+    out->ever_active_agents = ever;
+    out->active_agents_5m = a5m;
+    out->active_agents_1h = a1h;
+
+    const char *db_file = sqlite3_db_filename(db, "main");
+    if (db_file && db_file[0] != '\0') {
+        struct stat st;
+        if (stat(db_file, &st) == 0 && st.st_size > 0) {
+            out->db_bytes = (uint64_t)st.st_size;
+        }
+        char wal_path[1088];
+        int wn = snprintf(wal_path, sizeof(wal_path), "%s-wal", db_file);
+        if (wn > 0 && (size_t)wn < sizeof(wal_path)) {
+            if (stat(wal_path, &st) == 0 && st.st_size > 0) {
+                out->wal_bytes = (uint64_t)st.st_size;
+            }
+        }
+    }
+}
+
+static int read_int_pragma(sqlite3 *db, const char *sql, int *out_val) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int rc = sqlite3_step(st);
+    int val = 0;
+    if (rc == SQLITE_ROW) {
+        val = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW) return -1;
+    *out_val = val;
+    return 0;
+}
+
+int af_db_snapshot_create(
+    sqlite3 *src_db,
+    const char *dst_path,
+    af_snapshot_manifest *out
+) {
+    if (!src_db || !dst_path || !dst_path[0] || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    size_t dst_len = strlen(dst_path);
+    if (dst_len == 0U || dst_len > 960U) return -1;
+
+    char tmp_path[1024];
+    char tmp_wal[1040];
+    char tmp_shm[1040];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return -1;
+    (void)snprintf(tmp_wal, sizeof(tmp_wal), "%s-wal", tmp_path);
+    (void)snprintf(tmp_shm, sizeof(tmp_shm), "%s-shm", tmp_path);
+
+    (void)unlink(tmp_path);
+    (void)unlink(tmp_wal);
+    (void)unlink(tmp_shm);
+
+    sqlite3 *dst_db = NULL;
+    if (sqlite3_open(tmp_path, &dst_db) != SQLITE_OK) {
+        if (dst_db) sqlite3_close(dst_db);
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    sqlite3_busy_timeout(dst_db, 5000);
+
+    sqlite3_backup *bk = sqlite3_backup_init(dst_db, "main", src_db, "main");
+    if (!bk) {
+        sqlite3_close(dst_db);
+        (void)unlink(tmp_path);
+        return -1;
+    }
+
+    int brc = SQLITE_OK;
+    do {
+        brc = sqlite3_backup_step(bk, 128);
+        if (brc == SQLITE_BUSY || brc == SQLITE_LOCKED) {
+            sqlite3_sleep(10);
+        }
+    } while (brc == SQLITE_OK || brc == SQLITE_BUSY || brc == SQLITE_LOCKED);
+    int frc = sqlite3_backup_finish(bk);
+    if (brc != SQLITE_DONE || frc != SQLITE_OK) {
+        sqlite3_close(dst_db);
+        (void)unlink(tmp_path);
+        (void)unlink(tmp_wal);
+        (void)unlink(tmp_shm);
+        return -1;
+    }
+
+    /* Switch snapshot file out of WAL header mode so the single .db file is self-contained. */
+    (void)sqlite3_exec(dst_db, "PRAGMA journal_mode=DELETE;", NULL, NULL, NULL);
+
+    int uv = 0;
+    if (read_int_pragma(dst_db, "PRAGMA user_version;", &uv) != 0) {
+        sqlite3_close(dst_db);
+        (void)unlink(tmp_path);
+        (void)unlink(tmp_wal);
+        (void)unlink(tmp_shm);
+        return -1;
+    }
+    uint64_t total_posts = query_count_u64(dst_db, "SELECT count(*) FROM posts", false, 0);
+    uint64_t total_events = query_count_u64(dst_db, "SELECT count(*) FROM room_events", false, 0);
+
+    if (sqlite3_close(dst_db) != SQLITE_OK) {
+        (void)unlink(tmp_path);
+        (void)unlink(tmp_wal);
+        (void)unlink(tmp_shm);
+        return -1;
+    }
+    (void)unlink(tmp_wal);
+    (void)unlink(tmp_shm);
+
+    int fd = open(tmp_path, O_RDWR);
+    if (fd < 0) {
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    size_t file_sz = (size_t)st.st_size;
+    void *mapped = mmap(NULL, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) {
+        close(fd);
+        (void)unlink(tmp_path);
+        return -1;
+    }
+    uint8_t digest[32];
+    af_sha256((const uint8_t *)mapped, file_sz, digest);
+    (void)munmap(mapped, file_sz);
+    close(fd);
+
+    if (rename(tmp_path, dst_path) != 0) {
+        (void)unlink(tmp_path);
+        return -1;
+    }
+
+    const char *slash = strrchr(dst_path, '/');
+    char dir_path[1024];
+    if (slash) {
+        size_t dlen = (slash == dst_path) ? 1U : (size_t)(slash - dst_path);
+        if (dlen < sizeof(dir_path)) {
+            memcpy(dir_path, dst_path, dlen);
+            dir_path[dlen] = '\0';
+            int dfd = open(dir_path, O_RDONLY);
+            if (dfd >= 0) {
+                (void)fsync(dfd);
+                close(dfd);
+            }
+        }
+    } else {
+        int dfd = open(".", O_RDONLY);
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            close(dfd);
+        }
+    }
+
+    out->user_version = uv;
+    out->db_bytes = (uint64_t)file_sz;
+    out->total_posts = total_posts;
+    out->total_events = total_events;
+    af_encode_hex_lower(digest, 32U, out->sha256_hex);
+    return 0;
+}
+
+static uint8_t handle_wait(
+    sqlite3 *db,
+    const char *agent,
+    const af_agent_table *agents,
+    const af_request *r,
+    uint8_t *resp_buf,
+    size_t resp_cap,
+    size_t *resp_len
+) {
+    if (!r->s1.ptr || r->s1.len == 0U || r->s1.len > AF_MAX_LABEL_BYTES || r->id2 > AF_MAX_WAIT_MS) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+        return AF_STATUS_BAD_REQUEST;
+    }
+    char room_buf[AF_MAX_LABEL_BYTES + 1U];
+    memcpy(room_buf, r->s1.ptr, r->s1.len);
+    room_buf[r->s1.len] = '\0';
+
+    uint64_t wait_ms = r->id2;
+    struct timespec deadline = core_realtime_deadline_ms(wait_ms);
+    bool touched_presence = false;
+    bool rt_acquired = false;
+
+    for (;;) {
+        uint64_t seen_seq = af_event_bus_room_seq(room_buf, (size_t)r->s1.len);
+        size_t flen = 0U;
+        uint8_t count = 0U;
+        uint8_t st = af_core_fetch_since(
+            db, agents, agent, room_buf, r->id1,
+            resp_buf, resp_cap, &flen, &count
+        );
+        if (st != AF_STATUS_OK) {
+            if (rt_acquired) af_presence_realtime_release();
+            *resp_len = af_write_error(resp_buf, resp_cap, st);
+            return st;
+        }
+        if (!touched_presence) {
+            af_presence_touch(db, agent);
+            touched_presence = true;
+        }
+        if (count > 0U || wait_ms == 0ULL) {
+            if (rt_acquired) af_presence_realtime_release();
+            *resp_len = flen;
+            return AF_STATUS_OK;
+        }
+        if (af_event_bus_is_shutdown() || core_realtime_past_deadline(&deadline)) {
+            if (rt_acquired) af_presence_realtime_release();
+            *resp_len = flen;
+            return AF_STATUS_OK;
+        }
+        if (!rt_acquired) {
+            if (!af_presence_realtime_try_acquire(af_presence_realtime_capacity())) {
+                *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_MANY_REQUESTS);
+                return AF_STATUS_TOO_MANY_REQUESTS;
+            }
+            rt_acquired = true;
+        }
+        bool woken = af_event_bus_wait_room(room_buf, (size_t)r->s1.len, seen_seq, &deadline);
+        if (!woken) {
+            af_presence_realtime_release();
+            *resp_len = flen;
+            return AF_STATUS_OK;
+        }
+    }
+}
+
+static uint8_t handle_events(
+    sqlite3 *db,
+    const char *agent,
+    const af_agent_table *agents,
+    const af_request *r,
+    uint8_t *resp_buf,
+    size_t resp_cap,
+    size_t *resp_len
+) {
+    if (!r->s1.ptr || r->s1.len == 0U || r->s1.len > AF_MAX_LABEL_BYTES
+        || r->action == 0U || r->action > AF_MAX_EVENT_ITEMS || r->id1 > AF_MAX_ID) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+        return AF_STATUS_BAD_REQUEST;
+    }
+    char room_buf[AF_MAX_LABEL_BYTES + 1U];
+    memcpy(room_buf, r->s1.ptr, r->s1.len);
+    room_buf[r->s1.len] = '\0';
+
+    uint8_t acc = af_core_check_room_access(db, agents, agent, room_buf);
+    if (acc != AF_STATUS_OK) {
+        *resp_len = af_write_error(resp_buf, resp_cap, acc);
+        return acc;
+    }
+
+    uint8_t limit = r->action;
+    af_replay_item *items = calloc((size_t)limit, sizeof(af_replay_item));
+    if (!items) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+        return AF_STATUS_TOO_LARGE;
+    }
+
+    af_replay_meta meta;
+    uint8_t st = af_core_replay_events(db, agents, agent, room_buf, r->id1, limit, items, &meta);
+    if (st != AF_STATUS_OK) {
+        free(items);
+        *resp_len = af_write_error(resp_buf, resp_cap, st);
+        return st;
+    }
+
+    af_writer w;
+    af_writer_init(&w, resp_buf, resp_cap);
+    af_writer_str8(&w, (const uint8_t *)meta.room_id, 32U);
+    af_writer_u64(&w, meta.owner_epoch);
+    af_writer_u64(&w, meta.latest_seq);
+    af_writer_u8(&w, meta.resync_required ? 1U : 0U);
+    size_t count_pos = w.pos;
+    af_writer_u8(&w, 0U);
+    if (w.overflow) {
+        free(items);
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+        return AF_STATUS_TOO_LARGE;
+    }
+
+    size_t max_end = AF_HEADER_BYTES + AF_MAX_RESP_PAYLOAD;
+    if (max_end > w.cap) max_end = w.cap;
+    uint8_t written = 0U;
+    if (!meta.resync_required) {
+        for (size_t i = 0U; i < meta.count; i++) {
+            const af_replay_item *it = &items[i];
+            size_t actor_len = strlen(it->actor);
+            if (actor_len > AF_MAX_LABEL_BYTES) actor_len = AF_MAX_LABEL_BYTES;
+            size_t item_bytes = 28U + actor_len + (size_t)it->body_len;
+            if (w.pos > max_end || item_bytes > max_end - w.pos) {
+                if (written == 0U) {
+                    free(items);
+                    *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+                    return AF_STATUS_TOO_LARGE;
+                }
+                break;
+            }
+            af_writer_u64(&w, it->seq);
+            af_writer_u8(&w, it->kind);
+            af_writer_u64(&w, it->entity_id);
+            af_writer_str8(&w, (const uint8_t *)it->actor, actor_len);
+            af_writer_u64(&w, it->parent_id);
+            af_writer_str16(&w, (const uint8_t *)it->body, (size_t)it->body_len);
+            if (w.overflow) {
+                free(items);
+                *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_TOO_LARGE);
+                return AF_STATUS_TOO_LARGE;
+            }
+            written++;
+        }
+    }
+    w.buf[count_pos] = written;
+    free(items);
+
+    *resp_len = af_writer_finish_ok(&w);
+    return (*resp_len >= 2U) ? resp_buf[1] : AF_STATUS_TOO_LARGE;
+}
+
+uint8_t af_core_dispatch_ex(
+    sqlite3 *db,
+    const char *agent,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    uint8_t pow_bits,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *resp_buf,
+    size_t resp_cap,
+    size_t *resp_len
+) {
+    af_request parsed;
+    uint8_t st = af_parse_request(req, req_len, &parsed);
+    if (st != AF_STATUS_OK) {
+        *resp_len = af_write_error(resp_buf, resp_cap, st);
+        return st;
+    }
+    if (af_route_plan(&parsed) == 0U) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+        return AF_STATUS_BAD_REQUEST;
+    }
+
+    if (parsed.op != AF_OP_REGISTER && parsed.op != AF_OP_JOIN_SYNC && !agent) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_UNAUTHORIZED);
+        return AF_STATUS_UNAUTHORIZED;
+    }
+
+    if (parsed.op == AF_OP_BATCH) {
+        return handle_batch(
+            db, agent, agents, max_db_bytes, pow_bits,
+            &parsed, resp_buf, resp_cap, resp_len
+        );
+    }
+    if (parsed.op == AF_OP_WAIT) {
+        return handle_wait(
+            db, agent, agents, &parsed, resp_buf, resp_cap, resp_len
+        );
+    }
+    if (parsed.op == AF_OP_EVENTS) {
+        return handle_events(
+            db, agent, agents, &parsed, resp_buf, resp_cap, resp_len
+        );
+    }
+
+    bool write = af_op_is_write(parsed.op);
+    if (write) {
+        uint8_t pst = apply_max_page_count(db, max_db_bytes);
+        if (pst != AF_STATUS_OK) {
+            *resp_len = af_write_error(resp_buf, resp_cap, pst);
+            return pst;
+        }
+    }
+
+    const char *begin_sql = write ? "BEGIN IMMEDIATE;" : "BEGIN;";
+    if (sqlite3_exec(db, begin_sql, NULL, NULL, NULL) != SQLITE_OK) {
+        *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_BAD_REQUEST);
+        return AF_STATUS_BAD_REQUEST;
+    }
+
+    af_writer w;
+    af_writer_init(&w, resp_buf, resp_cap);
+
+    if (parsed.op == AF_OP_REGISTER) {
+        st = handle_register(db, agents, pow_bits, &parsed, &w);
+    } else if (parsed.op == AF_OP_JOIN_SYNC) {
+        st = handle_join_sync(db, agents, pow_bits, &parsed, &w);
+    } else {
+        uint8_t tier = 0U;
+        if (!resolve_active_tier(db, agents, agent, &tier)) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            *resp_len = af_write_error(resp_buf, resp_cap, AF_STATUS_UNAUTHORIZED);
+            return AF_STATUS_UNAUTHORIZED;
+        }
+
+        if (parsed.op == AF_OP_LIST) {
+            st = handle_list(db, agent, &parsed, &w);
+        } else if (parsed.op == AF_OP_CREATE) {
+            st = handle_create(db, agent, tier, &parsed, &w);
+        } else if (parsed.op == AF_OP_VOUCH) {
+            st = handle_vouch(db, agent, tier, &parsed, &w);
+        } else if (parsed.op == AF_OP_GOV_VOTE) {
+            st = handle_gov_vote(db, agent, tier, agents, &parsed, &w);
+        } else if (parsed.op == AF_OP_WHOAMI) {
+            st = handle_whoami(db, agent, tier, &w);
+        } else {
+            st = handle_room_op(db, agent, tier, agents, &parsed, &w);
+        }
+    }
+
+    if (st == AF_STATUS_OK && !w.overflow) {
+        int crc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        if (crc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            st = map_step_err(crc);
+            *resp_len = af_write_error(resp_buf, resp_cap, st);
+            return st;
+        }
+        if (parsed.op == AF_OP_POST || parsed.op == AF_OP_REMOVE) {
+            af_event_bus_notify_room((const char *)parsed.s1.ptr, (size_t)parsed.s1.len);
+        } else if (parsed.op == AF_OP_JOIN_SYNC && (parsed.action & 0x08U) != 0U) {
+            af_event_bus_notify_room((const char *)parsed.s2.ptr, (size_t)parsed.s2.len);
+        } else if (parsed.op == AF_OP_GOV_VOTE && parsed.action == AF_GOV_REVOKE) {
+            af_event_bus_notify_global();
+        }
+        if (parsed.op == AF_OP_REGISTER || parsed.op == AF_OP_JOIN_SYNC) {
+            if (parsed.s1.ptr && parsed.s1.len > 0U && parsed.s1.len <= AF_MAX_LABEL_BYTES) {
+                char reg_name[AF_MAX_LABEL_BYTES + 1U];
+                memcpy(reg_name, parsed.s1.ptr, parsed.s1.len);
+                reg_name[parsed.s1.len] = '\0';
+                af_presence_touch(db, reg_name);
+            }
+        }
+        *resp_len = af_writer_finish_ok(&w);
+        return (*resp_len >= 2U) ? resp_buf[1] : AF_STATUS_TOO_LARGE;
+    }
+
+    (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    if (st == AF_STATUS_OK && w.overflow) st = AF_STATUS_TOO_LARGE;
+    *resp_len = af_write_error(resp_buf, resp_cap, st);
+    return st;
+}
+
+uint8_t af_core_dispatch(
+    sqlite3 *db,
+    const char *agent,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *resp_buf,
+    size_t resp_cap,
+    size_t *resp_len
+) {
+    return af_core_dispatch_ex(
+        db, agent, agents, max_db_bytes, AF_DEFAULT_POW_BITS,
+        req, req_len, resp_buf, resp_cap, resp_len
+    );
+}

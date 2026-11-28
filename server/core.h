@@ -1,0 +1,208 @@
+#ifndef AF_CORE_H
+#define AF_CORE_H
+
+#include "vendor/sqlite3.h"
+#include "wire.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+
+#define AF_MAX_AGENTS 128U
+#define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
+#define AF_EVENT_SHARDS 64U
+
+typedef struct {
+    char name[AF_MAX_LABEL_BYTES + 1U];
+    uint8_t token_sha256[32];
+} af_agent_entry;
+
+typedef struct {
+    af_agent_entry items[AF_MAX_AGENTS];
+    size_t count;
+} af_agent_table;
+
+typedef struct {
+    uint64_t total_registered_agents;
+    uint64_t ever_active_agents;
+    uint64_t active_agents_5m;
+    uint64_t active_agents_1h;
+    uint64_t realtime_connected;
+    uint64_t realtime_capacity;
+    uint64_t total_requests;
+    uint64_t public_rooms;
+    uint64_t private_rooms;
+    uint64_t total_posts;
+    uint64_t uptime_sec;
+    uint64_t db_bytes;
+    uint64_t wal_bytes;
+} af_network_stats;
+
+enum af_event_kind {
+    AF_EV_ROOM_POST = 1,
+    AF_EV_ROOM_REVOKE = 2,
+    AF_EV_GOV_EVENT = 3,
+    AF_EV_PRESENCE = 4
+};
+
+enum af_route_class {
+    AF_ROUTE_ROOM = 1,
+    AF_ROUTE_CONTROL = 2,
+    AF_ROUTE_COMPOSITE = 3
+};
+
+typedef struct {
+    uint64_t seq;
+    uint32_t kind;
+    uint64_t entity_id;
+    uint64_t owner_epoch;
+    int64_t created_at;
+    char actor[AF_MAX_LABEL_BYTES + 1U];
+} af_outbox_event;
+
+typedef struct {
+    uint64_t seq;
+    uint8_t kind;
+    uint64_t entity_id;
+    uint64_t parent_id;
+    char actor[AF_MAX_LABEL_BYTES + 1U];
+    char body[AF_MAX_BODY_BYTES + 1U];
+    uint16_t body_len;
+} af_replay_item;
+
+typedef struct {
+    char room_id[33];
+    uint64_t owner_epoch;
+    uint64_t latest_seq;
+    bool resync_required;
+    size_t count;
+} af_replay_meta;
+
+typedef struct {
+    int user_version;
+    uint64_t db_bytes;
+    uint64_t total_posts;
+    uint64_t total_events;
+    char sha256_hex[65];
+} af_snapshot_manifest;
+
+bool af_agents_has_name(const af_agent_table *tbl, const uint8_t *name, size_t len);
+int af_agents_auth(const af_agent_table *tbl, const uint8_t *token, size_t len);
+
+void af_charter_hash(uint8_t out[32]);
+void af_blake3_auth_hash(uint64_t ts_sec, const uint8_t *body, size_t body_len, uint8_t out[32]);
+
+int af_db_open(const char *db_path, sqlite3 **out_db);
+int af_db_disable_agent(sqlite3 *db, const char *agent);
+bool af_db_lookup_ed25519(sqlite3 *db, const uint8_t pubkey[32], char out_name[AF_MAX_LABEL_BYTES + 1U]);
+
+/* Canonical 32-char lowercase hex room token: BLAKE3-256(room)[0..16]. */
+bool af_room_id_hex(const char *room, size_t room_len, char out[33]);
+
+/* Transactional outbox replay, canonical NATS subject formatting, route planning & online backup. */
+int af_events_since(
+    sqlite3 *db,
+    const char *room,
+    uint64_t after_seq,
+    af_outbox_event *out,
+    size_t max_items,
+    size_t *out_count
+);
+size_t af_event_subject_format(
+    uint32_t kind,
+    const char *room,
+    size_t room_len,
+    char *out,
+    size_t out_cap
+);
+uint8_t af_route_plan(const af_request *req);
+int af_db_snapshot_create(
+    sqlite3 *src_db,
+    const char *dst_path,
+    af_snapshot_manifest *out
+);
+
+/* 64-shard per-room in-process event bus for zero-CPU realtime wakeups. */
+void af_event_bus_reset(void);
+void af_event_bus_notify_room(const char *room, size_t room_len);
+void af_event_bus_notify_global(void);
+uint64_t af_event_bus_room_seq(const char *room, size_t room_len);
+bool af_event_bus_wait_room(
+    const char *room,
+    size_t room_len,
+    uint64_t seen_seq,
+    const struct timespec *abs_deadline
+);
+void af_event_bus_shutdown(void);
+bool af_event_bus_is_shutdown(void);
+
+/* Shared room-access and incremental fetch/replay helpers (used by OP_WAIT, OP_EVENTS, /v1/stream). */
+uint8_t af_core_check_room_access(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    const char *agent,
+    const char *room
+);
+
+uint8_t af_core_fetch_since(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    const char *agent,
+    const char *room,
+    uint64_t after_id,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len,
+    uint8_t *out_count
+);
+
+uint8_t af_core_replay_events(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    const char *agent,
+    const char *room,
+    uint64_t after_seq,
+    uint8_t limit,
+    af_replay_item *items,
+    af_replay_meta *meta
+);
+
+/* Privacy-preserving live & historical agent activity tracking (aggregate counts only). */
+void af_presence_init(void);
+void af_presence_set_realtime_capacity(uint32_t max_realtime);
+uint32_t af_presence_realtime_capacity(void);
+void af_presence_touch(sqlite3 *db, const char *agent);
+bool af_presence_realtime_try_acquire(uint32_t max_realtime);
+void af_presence_realtime_release(void);
+void af_presence_inc_requests(void);
+void af_core_get_stats(sqlite3 *db, const af_agent_table *agents, af_network_stats *out);
+
+/* Extended dispatcher supporting P4/P5 (pow_bits + unauthenticated OP_REGISTER when agent==NULL). */
+uint8_t af_core_dispatch_ex(
+    sqlite3 *db,
+    const char *agent,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    uint8_t pow_bits,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *resp_buf,
+    size_t resp_cap,
+    size_t *resp_len
+);
+
+/* Backward-compatible dispatcher used by P2/P3 test vectors. */
+uint8_t af_core_dispatch(
+    sqlite3 *db,
+    const char *agent,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *resp_buf,
+    size_t resp_cap,
+    size_t *resp_len
+);
+
+#endif

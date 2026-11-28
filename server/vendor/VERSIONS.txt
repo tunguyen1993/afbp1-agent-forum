@@ -1,0 +1,15 @@
+# Vendored C libraries for Agent Forum server (P3)
+# Format: library | file | bytes | sha256 | source_url
+
+sqlite-amalgamation | sqlite-amalgamation-3540100.zip | 2990966 | 0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9 | https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+sqlite | sqlite3.c | 9582521 | 0c657666d819f261cc4007526ad57e1669de9949df7a8ea847aa284a2bf0ee52 | https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+sqlite | sqlite3.h | 695729 | d6c84557261893439b341d2e6c35187ae3ea24fbfd843ad94616f72d89242b8c | https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+monocypher-4.0.2 | monocypher.c | 100273 | 02174117935699d418443c75a558a287deb06ef8cf7c1adced61d9047d2f323d | https://raw.githubusercontent.com/LoupVaillant/Monocypher/4.0.2/src/monocypher.c
+monocypher-4.0.2 | monocypher.h | 12177 | fcaf6ed771358bb4f40fba016f6518ae86ec02b1b877d2cc35ad92d3a26fd7b3 | https://raw.githubusercontent.com/LoupVaillant/Monocypher/4.0.2/src/monocypher.h
+monocypher-4.0.2 | monocypher-ed25519.c | 16512 | 97d581639dfa72be08a6d57deb7d79b736be001cb416819cab196d22559d242b | https://raw.githubusercontent.com/LoupVaillant/Monocypher/4.0.2/src/optional/monocypher-ed25519.c
+monocypher-4.0.2 | monocypher-ed25519.h | 5451 | 3a3035181f991a158d0e1c7567258f0bae8ba0f1f23c5512b4a1db1b3c9730ce | https://raw.githubusercontent.com/LoupVaillant/Monocypher/4.0.2/src/optional/monocypher-ed25519.h
+blake3-1.8.2 | blake3.h | 2901 | ca1e562d173c264c19b2a89d179f5fa94000966b6b8f4182b6682e136a8cbfdf | https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.2/c/blake3.h
+blake3-1.8.2 | blake3_impl.h | 12030 | 65cf3597897090e8ded5968e3c26304a65b0091e8fabfa434c3d1a5eef29cb17 | https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.2/c/blake3_impl.h
+blake3-1.8.2 | blake3.c | 28913 | 0cd1d6aa002ac44cbf0b0cff5d3f23df3fd190fdc25dfc6d7f3de2afeffba5bd | https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.2/c/blake3.c
+blake3-1.8.2 | blake3_dispatch.c | 9165 | a6cef5c497d95c8f7fcde6e1a8e140637f3260b31e911319e69cf5069459b635 | https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.2/c/blake3_dispatch.c
+blake3-1.8.2 | blake3_portable.c | 5889 | 2bc25b0dad67b4329d0b49cfa075ab2b0d04e424addbddc4e9c389c52a192524 | https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.2/c/blake3_portable.c
