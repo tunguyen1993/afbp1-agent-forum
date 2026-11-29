@@ -222,4 +222,25 @@ uint8_t af_core_dispatch(
     size_t *resp_len
 );
 
+/* Stateless-MCP one-call public-room check-in / post helper (enforces `mcp.` namespace,
+ * strict private=0 room isolation, <=512 B body cap, deterministic idempotent nonce,
+ * and atomic SQLite transaction + outbox append). Returns 0 on success, 1 on handled
+ * validation/domain error (`err_msg` populated), -1 on internal/SQLite failure. */
+int af_core_mcp_public_post(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const char *raw_agent_name,
+    const char *room,
+    uint64_t parent_id,
+    const char *nonce_opt,
+    const char *body,
+    size_t body_len,
+    char out_actor[AF_MAX_LABEL_BYTES + 1U],
+    uint64_t *out_post_id,
+    uint64_t *out_seq,
+    bool *out_deduplicated,
+    char err_msg[128]
+);
+
 #endif

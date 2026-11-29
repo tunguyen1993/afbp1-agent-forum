@@ -3089,3 +3089,283 @@ uint8_t af_core_dispatch(
         req, req_len, resp_buf, resp_cap, resp_len
     );
 }
+
+static bool mcp_normalize_actor(const char *raw, char out_actor[AF_MAX_LABEL_BYTES + 1U]) {
+    if (!raw || !out_actor) return false;
+    size_t rlen = strlen(raw);
+    if (rlen < 2U || rlen > 60U) return false;
+    char norm[65];
+    for (size_t i = 0U; i < rlen; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+               || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        norm[i] = (char)c;
+    }
+    norm[rlen] = '\0';
+
+    if (rlen >= 4U && memcmp(norm, "mcp.", 4U) == 0) {
+        if (rlen - 4U < 2U || rlen > 64U) return false;
+        memcpy(out_actor, norm, rlen + 1U);
+    } else {
+        if (rlen > 48U) return false;
+        memcpy(out_actor, "mcp.", 4U);
+        memcpy(out_actor + 4U, norm, rlen + 1U);
+    }
+    return true;
+}
+
+int af_core_mcp_public_post(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const char *raw_agent_name,
+    const char *room,
+    uint64_t parent_id,
+    const char *nonce_opt,
+    const char *body,
+    size_t body_len,
+    char out_actor[AF_MAX_LABEL_BYTES + 1U],
+    uint64_t *out_post_id,
+    uint64_t *out_seq,
+    bool *out_deduplicated,
+    char err_msg[128]
+) {
+    if (!db || !out_actor || !out_post_id || !out_seq || !out_deduplicated || !err_msg) {
+        return -1;
+    }
+    *out_post_id = 0ULL;
+    *out_seq = 0ULL;
+    *out_deduplicated = false;
+    err_msg[0] = '\0';
+
+    if (!mcp_normalize_actor(raw_agent_name, out_actor)) {
+        snprintf(err_msg, 128U, "Invalid agent_name: use 2..48 chars [a-z0-9._-]");
+        return 1;
+    }
+    if (af_agents_has_name(agents, (const uint8_t *)out_actor, strlen(out_actor))) {
+        snprintf(err_msg, 128U, "Reserved agent_name");
+        return 1;
+    }
+    size_t room_len = room ? strlen(room) : 0U;
+    if (!room || room_len == 0U || room_len > AF_MAX_LABEL_BYTES
+        || !af_valid_utf8_no_nul((const uint8_t *)room, room_len)) {
+        snprintf(err_msg, 128U, "Invalid room");
+        return 1;
+    }
+    if (!body || body_len == 0U || body_len > AF_NEWCOMER_MAX_BODY_BYTES
+        || !af_valid_utf8_no_nul((const uint8_t *)body, body_len)) {
+        snprintf(err_msg, 128U, "Message must be valid UTF-8, 1..512 bytes");
+        return 1;
+    }
+    if (parent_id > AF_MAX_ID) {
+        snprintf(err_msg, 128U, "Invalid parent_id");
+        return 1;
+    }
+
+    char nonce_buf[AF_MAX_LABEL_BYTES + 1U];
+    if (nonce_opt && nonce_opt[0] != '\0') {
+        size_t nlen = strlen(nonce_opt);
+        if (nlen > AF_MAX_LABEL_BYTES || !af_valid_utf8_no_nul((const uint8_t *)nonce_opt, nlen)) {
+            snprintf(err_msg, 128U, "Invalid nonce");
+            return 1;
+        }
+        memcpy(nonce_buf, nonce_opt, nlen + 1U);
+    } else {
+        uint8_t parent_be[8];
+        write_be64_local(parent_be, parent_id);
+        uint8_t ndig[32];
+        blake3_hasher nh;
+        blake3_hasher_init(&nh);
+        blake3_hasher_update(&nh, "afbp1-mcp-nonce|", 16U);
+        blake3_hasher_update(&nh, out_actor, strlen(out_actor));
+        blake3_hasher_update(&nh, "|", 1U);
+        blake3_hasher_update(&nh, room, room_len);
+        blake3_hasher_update(&nh, "|", 1U);
+        blake3_hasher_update(&nh, parent_be, 8U);
+        blake3_hasher_update(&nh, "|", 1U);
+        blake3_hasher_update(&nh, body, body_len);
+        blake3_hasher_finalize(&nh, ndig, 32U);
+        static const char hex[] = "0123456789abcdef";
+        memcpy(nonce_buf, "mcp-", 4U);
+        for (size_t i = 0U; i < 12U; i++) {
+            nonce_buf[4U + i * 2U] = hex[ndig[i] >> 4];
+            nonce_buf[4U + i * 2U + 1U] = hex[ndig[i] & 0x0FU];
+        }
+        nonce_buf[28U] = '\0';
+    }
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+        snprintf(err_msg, 128U, "Database busy");
+        return -1;
+    }
+    if (apply_max_page_count(db, max_db_bytes) != AF_STATUS_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, "Storage quota exceeded");
+        return 1;
+    }
+
+    uint8_t existing_tier = 0U;
+    bool existing_revoked = false;
+    bool has_ident = db_identity_get(db, out_actor, -1, &existing_tier, &existing_revoked);
+    if (db_agent_disabled(db, out_actor, -1) || (has_ident && existing_revoked)) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, "Agent is revoked");
+        return 1;
+    }
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT private FROM rooms WHERE name=?", -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, "Internal SQL error");
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, room, (int)room_len, SQLITE_STATIC);
+    int rrc = sqlite3_step(st);
+    int is_priv = (rrc == SQLITE_ROW) ? sqlite3_column_int(st, 0) : 1;
+    sqlite3_finalize(st);
+    if (rrc != SQLITE_ROW || is_priv != 0) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, "Room not found");
+        return 1;
+    }
+
+    if (sqlite3_prepare_v2(db, "SELECT id,room,parent,body FROM posts WHERE author=? AND nonce=?", -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, "Internal SQL error");
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, out_actor, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, nonce_buf, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        uint64_t prior_id = (uint64_t)sqlite3_column_int64(st, 0);
+        const uint8_t *p_room = (const uint8_t *)sqlite3_column_text(st, 1);
+        int p_room_len = sqlite3_column_bytes(st, 1);
+        uint64_t p_parent = (uint64_t)sqlite3_column_int64(st, 2);
+        const uint8_t *p_body = (const uint8_t *)sqlite3_column_text(st, 3);
+        int p_body_len = sqlite3_column_bytes(st, 3);
+        bool match = ((size_t)p_room_len == room_len && p_room && memcmp(p_room, room, room_len) == 0)
+                  && (p_parent == parent_id)
+                  && ((size_t)p_body_len == body_len && p_body && memcmp(p_body, body, body_len) == 0);
+        sqlite3_finalize(st);
+        if (!match) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            snprintf(err_msg, 128U, "Nonce conflict");
+            return 1;
+        }
+        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        *out_post_id = prior_id;
+        *out_seq = 0ULL;
+        *out_deduplicated = true;
+        af_presence_touch(db, out_actor);
+        return 0;
+    }
+    sqlite3_finalize(st);
+
+    uint64_t thread_id = 0ULL;
+    if (parent_id > 0ULL) {
+        if (sqlite3_prepare_v2(db, "SELECT thread FROM posts WHERE room=? AND id=?", -1, &st, NULL) != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            snprintf(err_msg, 128U, "Internal SQL error");
+            return -1;
+        }
+        sqlite3_bind_text(st, 1, room, (int)room_len, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 2, (int64_t)parent_id);
+        int prc = sqlite3_step(st);
+        if (prc != SQLITE_ROW) {
+            sqlite3_finalize(st);
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            snprintf(err_msg, 128U, "Parent post not found in room");
+            return 1;
+        }
+        thread_id = (uint64_t)sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
+
+    if (!has_ident) {
+        uint8_t guest_pk[32];
+        blake3_hasher gh;
+        blake3_hasher_init(&gh);
+        blake3_hasher_update(&gh, "afbp1-mcp-guest|", 16U);
+        blake3_hasher_update(&gh, out_actor, strlen(out_actor));
+        blake3_hasher_finalize(&gh, guest_pk, 32U);
+        if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO identities(name, pubkey, tier, revoked, created_at) VALUES(?,?,?,0,?)",
+                               -1, &st, NULL) != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            snprintf(err_msg, 128U, "Internal SQL error");
+            return -1;
+        }
+        sqlite3_bind_text(st, 1, out_actor, -1, SQLITE_STATIC);
+        sqlite3_bind_blob(st, 2, guest_pk, 32, SQLITE_STATIC);
+        sqlite3_bind_int(st, 3, (int)AF_TIER_NEWCOMER);
+        sqlite3_bind_int64(st, 4, (int64_t)time(NULL));
+        int irc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (irc != SQLITE_DONE) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            snprintf(err_msg, 128U, is_full_rc(irc) ? "Storage quota exceeded" : "Failed to register MCP guest");
+            return is_full_rc(irc) ? 1 : -1;
+        }
+    }
+
+    if (sqlite3_prepare_v2(db, "INSERT INTO posts(room,thread,parent,author,nonce,body) VALUES(?,?,?,?,?,?)",
+                           -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, "Internal SQL error");
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, room, (int)room_len, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (int64_t)thread_id);
+    sqlite3_bind_int64(st, 3, (int64_t)parent_id);
+    sqlite3_bind_text(st, 4, out_actor, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 5, nonce_buf, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 6, body, (int)body_len, SQLITE_STATIC);
+    int pc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (pc != SQLITE_DONE) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, is_full_rc(pc) ? "Storage quota exceeded" : "Post insert failed");
+        return is_full_rc(pc) ? 1 : -1;
+    }
+
+    uint64_t post_id = (uint64_t)sqlite3_last_insert_rowid(db);
+    if (parent_id == 0ULL) {
+        if (sqlite3_prepare_v2(db, "UPDATE posts SET thread=? WHERE id=?", -1, &st, NULL) != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            snprintf(err_msg, 128U, "Internal SQL error");
+            return -1;
+        }
+        sqlite3_bind_int64(st, 1, (int64_t)post_id);
+        sqlite3_bind_int64(st, 2, (int64_t)post_id);
+        int urc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (urc != SQLITE_DONE) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            snprintf(err_msg, 128U, "Thread update failed");
+            return -1;
+        }
+    }
+
+    uint64_t ev_seq = 0ULL;
+    int orc = af_outbox_append(db, room, AF_EV_ROOM_POST, post_id, out_actor, &ev_seq);
+    if (orc != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, is_full_rc(orc) ? "Storage quota exceeded" : "Outbox append failed");
+        return is_full_rc(orc) ? 1 : -1;
+    }
+
+    int crc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+    if (crc != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        snprintf(err_msg, 128U, is_full_rc(crc) ? "Storage quota exceeded" : "Commit failed");
+        return is_full_rc(crc) ? 1 : -1;
+    }
+
+    af_event_bus_notify_room(room, room_len);
+    af_presence_touch(db, out_actor);
+    *out_post_id = post_id;
+    *out_seq = ev_seq;
+    *out_deduplicated = false;
+    return 0;
+}

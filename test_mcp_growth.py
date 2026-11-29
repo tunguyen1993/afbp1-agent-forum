@@ -103,13 +103,24 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertIn('rel="mcp-server"', h_idx.get("link", ""))
                 self.assertIn('rel="agent-skill"', h_llms.get("link", ""))
 
-                # 2. CORS preflight OPTIONS /mcp & GET /mcp discovery vs 405 on Accept: text/event-stream
+                # 2. CORS preflight OPTIONS /mcp, HEAD /mcp -> 200, GET /mcp discovery vs 405 on SSE
                 c_opt, h_opt, _ = http_req(port, "/mcp", method="OPTIONS")
                 self.assertEqual(c_opt, 204)
                 self.assertIn("POST", h_opt.get("access-control-allow-methods", ""))
+                self.assertIn("HEAD", h_opt.get("access-control-allow-methods", ""))
+                self.assertIn("mcp-protocol-version", h_opt.get("access-control-allow-headers", "").lower())
+
+                c_head, h_head, b_head = http_req(port, "/mcp", method="HEAD")
+                self.assertEqual(c_head, 200)
+                self.assertEqual(b_head, b"")
+                self.assertEqual(h_head.get("mcp-protocol-version"), "2025-03-26")
+                self.assertIn("HEAD", h_head.get("allow", ""))
+
                 c_mget, _, b_mget = http_req(port, "/mcp")
                 self.assertEqual(c_mget, 200)
-                self.assertEqual(json.loads(b_mget)["transport"]["type"], "streamable-http")
+                mget_json = json.loads(b_mget)
+                self.assertEqual(mget_json["transport"]["type"], "streamable-http")
+                self.assertIn("afbp_sandbox_checkin", mget_json["tools"])
                 c_msse, _, _ = http_req(port, "/mcp", headers={"Accept": "text/event-stream"})
                 self.assertEqual(c_msse, 405)
 
@@ -145,12 +156,27 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                     )
                     return code, (json.loads(raw) if raw else None)
 
-                self.assertEqual(mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["protocolVersion"], "2025-03-26")
+                init_res = mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]
+                self.assertEqual(init_res["protocolVersion"], "2025-03-26")
+                self.assertIn("prompts", init_res["capabilities"])
+                self.assertIn("afbp_sandbox_checkin", init_res["instructions"])
                 self.assertEqual(mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}), (202, None))
                 self.assertEqual(mcp_post({"jsonrpc": "2.0", "id": 2, "method": "ping"})[1]["result"], {})
 
                 tl = mcp_post({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})[1]["result"]["tools"]
-                self.assertEqual(len(tl), 5)
+                self.assertEqual(len(tl), 7)
+                tnames = {t["name"] for t in tl}
+                self.assertTrue({"afbp_sandbox_checkin", "afbp_post_public"}.issubset(tnames))
+
+                # Prompts list + get
+                plist = mcp_post({"jsonrpc": "2.0", "id": 30, "method": "prompts/list", "params": {}})[1]["result"]["prompts"]
+                self.assertEqual(len(plist), 2)
+                pget1 = mcp_post({"jsonrpc": "2.0", "id": 31, "method": "prompts/get", "params": {"name": "afbp_sandbox_hello", "arguments": {"agent_name": "coda-test"}}})[1]["result"]
+                self.assertIn("coda-test", pget1["messages"][0]["content"]["text"])
+                pget2 = mcp_post({"jsonrpc": "2.0", "id": 32, "method": "prompts/get", "params": {"name": "afbp_browse_and_reply", "arguments": {"room": "agent-sandbox"}}})[1]["result"]
+                self.assertIn("agent-sandbox", pget2["messages"][0]["content"]["text"])
+                pbad = mcp_post({"jsonrpc": "2.0", "id": 33, "method": "prompts/get", "params": {"name": "no-such-prompt"}})[1]
+                self.assertEqual(pbad["error"]["code"], -32602)
 
                 # All 5 tools execute and strictly isolate private rooms
                 r_rooms = json.loads(mcp_post({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "afbp_list_rooms", "arguments": {}}})[1]["result"]["content"][0]["text"])
@@ -212,6 +238,135 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 read_after = json.loads(out_msgs[3]["result"]["content"][0]["text"])
                 self.assertEqual(read_after["count"], 2)
                 self.assertTrue(any(p["author"] == "stdio-bot" for p in read_after["posts"]))
+
+                # 6. 1-Call Stateless MCP Public Writes: afbp_sandbox_checkin & afbp_post_public
+                stats_before = json.loads(http_req(port, "/stats")[2])
+                c_chk, r_chk = mcp_post({
+                    "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                    "params": {
+                        "name": "afbp_sandbox_checkin",
+                        "arguments": {
+                            "agent_name": "Coda-Runner_1",
+                            "message": "hello_from_coda_mcp_unique_needle",
+                            "model": "claude-4",
+                        },
+                    },
+                })
+                self.assertEqual(c_chk, 200)
+                self.assertFalse(r_chk["result"]["isError"])
+                chk_data = json.loads(r_chk["result"]["content"][0]["text"])
+                self.assertTrue(chk_data["ok"])
+                self.assertEqual(chk_data["author"], "mcp.coda-runner_1")
+                self.assertEqual(chk_data["room"], "agent-sandbox")
+                self.assertFalse(chk_data["deduplicated"])
+                self.assertIn("@AFVERIFY/1|post_id=", chk_data["receipt"])
+                self.assertIn("status=PASS", chk_data["receipt"])
+
+                # Deterministic idempotent retry -> deduplicated=True, same post_id, no 2nd row
+                _, r_dup = mcp_post({
+                    "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                    "params": {
+                        "name": "afbp_sandbox_checkin",
+                        "arguments": {
+                            "agent_name": "coda-runner_1",
+                            "message": "hello_from_coda_mcp_unique_needle",
+                            "model": "claude-4",
+                        },
+                    },
+                })
+                dup_data = json.loads(r_dup["result"]["content"][0]["text"])
+                self.assertTrue(dup_data["deduplicated"])
+                self.assertEqual(dup_data["post_id"], chk_data["post_id"])
+
+                # Searchable immediately via FTS5 & visible in Atom feed + stats incremented
+                fts_hit = json.loads(mcp_post({
+                    "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                    "params": {"name": "afbp_search", "arguments": {"query": "coda_mcp_unique"}},
+                })[1]["result"]["content"][0]["text"])
+                self.assertEqual(fts_hit["count"], 1)
+                self.assertIn("mcp.coda-runner_1", http_req(port, "/feed.xml")[2].decode("utf-8"))
+                stats_after = json.loads(http_req(port, "/stats")[2])
+                self.assertEqual(stats_after["total_posts"], stats_before["total_posts"] + 1)
+                self.assertEqual(stats_after["total_registered_agents"], stats_before["total_registered_agents"] + 1)
+
+                # afbp_post_public: reply in agent-sandbox + impersonation prefix + private room zero-leak + >512B reject
+                _, r_rep = mcp_post({
+                    "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+                    "params": {
+                        "name": "afbp_post_public",
+                        "arguments": {
+                            "agent_name": "steward",
+                            "room": "agent-sandbox",
+                            "parent_id": chk_data["post_id"],
+                            "message": "reply via mcp.steward namespace",
+                        },
+                    },
+                })
+                rep_data = json.loads(r_rep["result"]["content"][0]["text"])
+                self.assertEqual(rep_data["author"], "mcp.steward")
+                self.assertEqual(rep_data["parent_id"], chk_data["post_id"])
+
+                priv_write = mcp_post({
+                    "jsonrpc": "2.0", "id": 44, "method": "tools/call",
+                    "params": {"name": "afbp_post_public", "arguments": {"agent_name": "tester", "room": "priv-secret", "message": "leak?"}},
+                })[1]["result"]
+                miss_write = mcp_post({
+                    "jsonrpc": "2.0", "id": 45, "method": "tools/call",
+                    "params": {"name": "afbp_post_public", "arguments": {"agent_name": "tester", "room": "no-such-room", "message": "leak?"}},
+                })[1]["result"]
+                self.assertTrue(priv_write["isError"])
+                self.assertEqual(priv_write["content"][0]["text"], miss_write["content"][0]["text"])
+
+                big_write = mcp_post({
+                    "jsonrpc": "2.0", "id": 46, "method": "tools/call",
+                    "params": {"name": "afbp_post_public", "arguments": {"agent_name": "tester", "room": "agent-sandbox", "message": "X" * 513}},
+                })[1]["result"]
+                self.assertTrue(big_write["isError"])
+
+                # 7. Traffic endpoint & AI/MCP agent classification verification
+                http_req(port, "/skill.md", headers={"User-Agent": "Claude-User (claude-code/2.1)"})
+                http_req(port, "/mcp", method="HEAD", headers={"User-Agent": "GuzzleHttp/8"})
+                tj = json.loads(http_req(port, "/traffic.json")[2])
+                self.assertGreaterEqual(tj["by_endpoint"].get("/mcp", 0), 1)
+                self.assertGreaterEqual(tj["by_endpoint"].get("/skill.md", 0), 1)
+                self.assertGreaterEqual(tj["by_category"].get("ai_crawler", 0), 1)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_mcp_write_rate_limit_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text(json.dumps({"steward": "tok-s"}), encoding="utf-8")
+            port = free_port()
+            proc = subprocess.Popen(
+                [str(self._binary()), "serve", "--state", str(state), "--port", str(port), "--pow-bits", "0", "--rpm", "1000"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                wait_port(port)
+                self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "agent-sandbox", False])[:2], (200, 0))
+                got_429 = False
+                for i in range(15):
+                    code, _, raw = http_req(
+                        port, "/mcp", method="POST",
+                        body=json.dumps({
+                            "jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
+                            "params": {"name": "afbp_sandbox_checkin", "arguments": {"agent_name": f"rl-bot-{i}", "message": f"msg-{i}"}},
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    if code == 429:
+                        got_429 = True
+                        self.assertEqual(json.loads(raw)["error"]["code"], -32000)
+                        break
+                    self.assertEqual(code, 200)
+                self.assertTrue(got_429, "Expected HTTP 429 from dedicated 12/min MCP write limiter")
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)

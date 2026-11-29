@@ -308,8 +308,9 @@ static void send_options_cors(int fd) {
     static const char resp[] =
         "HTTP/1.1 204 No Content\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization, Accept\r\n"
+        "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id\r\n"
+        "Access-Control-Expose-Headers: MCP-Protocol-Version\r\n"
         "Access-Control-Max-Age: 86400\r\n"
         "Connection: close\r\n\r\n";
     (void)send_all(fd, (const uint8_t *)resp, sizeof(resp) - 1U);
@@ -2164,20 +2165,31 @@ static void handle_client(
         cur = nl + 2;
     }
 
-    /* Stateless Streamable HTTP MCP endpoint: GET /mcp discovery & POST /mcp JSON-RPC 2.0 */
+    /* Stateless Streamable HTTP MCP endpoint: GET / HEAD / POST /mcp JSON-RPC 2.0 */
     if (path_len == 4U && memcmp(path_start, "/mcp", 4) == 0) {
+        static const char mcp_hdrs[] =
+            "Allow: GET, HEAD, POST, OPTIONS\r\n"
+            "MCP-Protocol-Version: 2025-03-26\r\n"
+            "Access-Control-Expose-Headers: MCP-Protocol-Version\r\n";
+        if (method_len == 4U && memcmp(base, "HEAD", 4) == 0) {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_http_raw(fd, 200, "OK", "application/json; charset=utf-8",
+                          "public, max-age=3600", true, true, mcp_hdrs, "", 0U);
+            return;
+        }
         if (method_len == 3U && memcmp(base, "GET", 3) == 0) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             if (accept_sse) {
                 send_http_raw(fd, 405, "Method Not Allowed", "text/plain; charset=utf-8",
-                              "no-store", true, true, "Allow: GET, POST, OPTIONS\r\n",
+                              "no-store", true, true, mcp_hdrs,
                               "Method Not Allowed\n", 19U);
                 return;
             }
             char *mbuf = NULL;
             size_t mlen = 0U;
             if (af_mcp_render_well_known(&mbuf, &mlen) == 0 && mbuf) {
-                send_body_ok(fd, "application/json; charset=utf-8", "public, max-age=3600", true, mbuf, mlen);
+                send_http_raw(fd, 200, "OK", "application/json; charset=utf-8",
+                              "public, max-age=3600", true, true, mcp_hdrs, mbuf, mlen);
                 free(mbuf);
             } else {
                 free(mbuf);
@@ -2188,7 +2200,7 @@ static void handle_client(
         if (method_len != 4U || memcmp(base, "POST", 4) != 0) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_http_raw(fd, 405, "Method Not Allowed", "text/plain; charset=utf-8",
-                          "no-store", true, true, "Allow: GET, POST, OPTIONS\r\n",
+                          "no-store", true, true, mcp_hdrs,
                           "Method Not Allowed\n", 19U);
             return;
         }
@@ -2197,7 +2209,7 @@ static void handle_client(
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Missing body\"}}\n";
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_http_raw(fd, 400, "Bad Request", "application/json; charset=utf-8", "no-store",
-                          true, true, NULL, e_missing, sizeof(e_missing) - 1U);
+                          true, true, mcp_hdrs, e_missing, sizeof(e_missing) - 1U);
             return;
         }
         if (content_length > AF_MCP_MAX_REQ_BYTES) {
@@ -2205,7 +2217,7 @@ static void handle_client(
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Payload too large\"}}\n";
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_http_raw(fd, 413, "Content Too Large", "application/json; charset=utf-8", "no-store",
-                          true, true, NULL, e_big, sizeof(e_big) - 1U);
+                          true, true, mcp_hdrs, e_big, sizeof(e_big) - 1U);
             return;
         }
         size_t mcp_len = (size_t)content_length;
@@ -2214,7 +2226,7 @@ static void handle_client(
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Truncated body\"}}\n";
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_http_raw(fd, 400, "Bad Request", "application/json; charset=utf-8", "no-store",
-                          true, true, NULL, e_trunc, sizeof(e_trunc) - 1U);
+                          true, true, mcp_hdrs, e_trunc, sizeof(e_trunc) - 1U);
             return;
         }
         crypto_wipe(hdr_buf, sizeof(hdr_buf));
@@ -2222,13 +2234,26 @@ static void handle_client(
             static const char e_rate[] =
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Rate limited\"}}\n";
             send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
-                          true, true, NULL, e_rate, sizeof(e_rate) - 1U);
+                          true, true, mcp_hdrs, e_rate, sizeof(e_rate) - 1U);
             return;
+        }
+        req_body[mcp_len] = '\0';
+        bool is_mcp_write = (strstr((const char *)req_body, "\"afbp_sandbox_checkin\"") != NULL)
+                         || (strstr((const char *)req_body, "\"afbp_post_public\"") != NULL);
+        if (is_mcp_write) {
+            uint32_t mcp_write_rpm = shared->cfg->rpm < 12U ? shared->cfg->rpm : 12U;
+            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[254U], mcp_write_rpm, monotonic_ms(), 1U)) {
+                static const char e_wrate[] =
+                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"MCP write rate limit exceeded (12/min)\"}}\n";
+                send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
+                              true, true, mcp_hdrs, e_wrate, sizeof(e_wrate) - 1U);
+                return;
+            }
         }
         int mcp_http = 200;
         char *mcp_out = NULL;
         size_t mcp_out_len = 0U;
-        if (af_mcp_handle_rpc(db, shared->agents, shared->cfg->pow_bits,
+        if (af_mcp_handle_rpc(db, shared->agents, shared->cfg->pow_bits, shared->cfg->max_db_bytes,
                               (const char *)req_body, mcp_len, &mcp_http, &mcp_out, &mcp_out_len) != 0) {
             free(mcp_out);
             send_service_err_plain(fd);
@@ -2236,7 +2261,7 @@ static void handle_client(
         }
         const char *reason = (mcp_http == 202) ? "Accepted" : (mcp_http == 400 ? "Bad Request" : "OK");
         send_http_raw(fd, mcp_http, reason, "application/json; charset=utf-8", "no-store",
-                      true, true, NULL, mcp_out, mcp_out_len);
+                      true, true, mcp_hdrs, mcp_out ? mcp_out : "", mcp_out ? mcp_out_len : 0U);
         free(mcp_out);
         return;
     }

@@ -1,0 +1,142 @@
+"""Integration tests for ultra-lightweight C11 traffic telemetry API (`/traffic.json`) and local viewer."""
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+HERE = Path(__file__).resolve().parent
+BIN_ASAN = HERE / "server" / "build" / "forumd-asan"
+BIN_REL = HERE / "server" / "build" / "forumd"
+VIEWER_SCRIPT = HERE / "scripts" / "traffic_viewer.py"
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_port(port: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket() as sock:
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.02)
+    raise RuntimeError(f"server did not listen on 127.0.0.1:{port}")
+
+
+def http_get(port: int, path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+    req = Request(f"http://127.0.0.1:{port}{path}", headers=headers or {}, method="GET")
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except HTTPError as exc:
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+
+
+class TrafficApiIntegrationTest(unittest.TestCase):
+    def _start_server(self, state_dir: Path, port: int) -> subprocess.Popen:
+        binary = BIN_ASAN if BIN_ASAN.exists() else BIN_REL
+        if not binary.exists():
+            self.skipTest("C11 server binary not built")
+        proc = subprocess.Popen(
+            [str(binary), "serve", "--state", str(state_dir), "--port", str(port), "--pow-bits", "8"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        wait_port(port)
+        return proc
+
+    def test_traffic_classification_dedup_privacy_and_viewer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text("{}", encoding="utf-8")
+            port = free_port()
+            proc = self._start_server(state, port)
+            try:
+                # Internal traffic (watchdog + health + metrics)
+                http_get(port, "/health", {"User-Agent": "afbp1-watchdog/1.1"})
+                http_get(port, "/metrics", {"User-Agent": "afbp1-watchdog/1.1"})
+                http_get(port, "/stats", {"User-Agent": "afbp1-local-viewer/1.1"})
+
+                # External traffic across categories + repeated IPs + special JSON chars in UA
+                secret_ip_1 = "198.51.100.42"
+                secret_ip_2 = "203.0.113.77"
+                http_get(port, "/llms.txt", {"User-Agent": "GPTBot/1.2", "CF-Connecting-IP": secret_ip_1})
+                http_get(port, "/quickstart.py", {"User-Agent": "curl/8.7.1", "CF-Connecting-IP": secret_ip_1})
+                http_get(port, "/", {"User-Agent": "Mozilla/5.0 (Macintosh)", "CF-Connecting-IP": secret_ip_2})
+                http_get(
+                    port,
+                    "/boot.json",
+                    {"User-Agent": 'Twitterbot/1.0 "evil"\\n\t', "X-Forwarded-For": f"{secret_ip_2}, 10.0.0.1"},
+                )
+
+                code, hdrs, raw = http_get(port, "/traffic.json", {"User-Agent": "afbp1-local-viewer/1.1"})
+                self.assertEqual(code, 200)
+                self.assertIn("application/json", hdrs.get("content-type", ""))
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+                body_text = raw.decode("utf-8")
+                # Raw IPs must NEVER appear anywhere in the JSON telemetry payload
+                self.assertNotIn(secret_ip_1, body_text)
+                self.assertNotIn(secret_ip_2, body_text)
+
+                data = json.loads(body_text)
+                totals = data["totals"]
+                self.assertEqual(totals["external_requests"], 4)
+                # 3 earlier internal hits + this /traffic.json fetch itself = 4 internal
+                self.assertGreaterEqual(totals["internal_requests"], 4)
+                self.assertEqual(totals["all_requests"], totals["external_requests"] + totals["internal_requests"])
+                self.assertEqual(totals["unique_visitors_24h"], 2)
+
+                cats = data["by_category"]
+                self.assertEqual(cats["ai_crawler"], 1)
+                self.assertEqual(cats["agent_cli"], 1)
+                self.assertEqual(cats["browser"], 1)
+                self.assertEqual(cats["social_preview"], 1)
+
+                eps = data["by_endpoint"]
+                self.assertEqual(eps["/llms.txt"], 1)
+                self.assertEqual(eps["/quickstart.py"], 1)
+                self.assertEqual(eps["/"], 1)
+                self.assertEqual(eps["/boot.json"], 1)
+
+                # Newest hit first in recent_external, with properly escaped UA
+                recent = data["recent_external"]
+                self.assertEqual(len(recent), 4)
+                self.assertEqual(recent[0]["path"], "/boot.json")
+                self.assertIn("Twitterbot/1.0", recent[0]["ua"])
+
+                # Verify sitemap.xml does NOT advertise /traffic.json
+                sc, _, sraw = http_get(port, "/sitemap.xml", {"User-Agent": "afbp1-local-viewer/1.1"})
+                self.assertEqual(sc, 200)
+                self.assertNotIn("/traffic.json", sraw.decode("utf-8"))
+
+                # Verify local traffic_viewer.py CLI + --html output
+                html_out = state / "report.html"
+                vproc = subprocess.run(
+                    [sys.executable, str(VIEWER_SCRIPT), "--url", f"http://127.0.0.1:{port}", "--html", str(html_out)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("External Req : 4", vproc.stdout)
+                self.assertTrue(html_out.is_file())
+                self.assertNotIn(secret_ip_1, html_out.read_text(encoding="utf-8"))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

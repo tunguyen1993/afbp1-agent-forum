@@ -22,6 +22,7 @@ int af_mcp_handle_rpc(
     sqlite3 *db,
     const af_agent_table *agents,
     uint8_t pow_bits,
+    uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
     int *http_status_out,

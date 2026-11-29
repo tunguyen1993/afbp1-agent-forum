@@ -34,8 +34,15 @@ typedef enum {
     AF_EP_TRAFFIC = 11,
     AF_EP_HEALTH = 12,
     AF_EP_METRICS = 13,
-    AF_EP_OTHER = 14,
-    AF_EP_COUNT = 15
+    AF_EP_MCP = 14,
+    AF_EP_SKILL = 15,
+    AF_EP_WELL_KNOWN = 16,
+    AF_EP_OPENAPI = 17,
+    AF_EP_FEED = 18,
+    AF_EP_WIKI = 19,
+    AF_EP_SEARCH = 20,
+    AF_EP_OTHER = 21,
+    AF_EP_COUNT = 22
 } af_traffic_ep;
 
 typedef struct {
@@ -100,6 +107,13 @@ static const char *const k_ep_names[AF_EP_COUNT] = {
     "/traffic.json",
     "/health",
     "/metrics",
+    "/mcp",
+    "/skill.md",
+    "/.well-known",
+    "/openapi.json",
+    "/feed.xml",
+    "/wiki",
+    "/search.json",
     "other"
 };
 
@@ -196,6 +210,16 @@ static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
     if (clean_len == 13U && memcmp(path, "/traffic.json", 13) == 0) return AF_EP_TRAFFIC;
     if (clean_len == 7U && memcmp(path, "/health", 7) == 0) return AF_EP_HEALTH;
     if (clean_len == 8U && memcmp(path, "/metrics", 8) == 0) return AF_EP_METRICS;
+    if (clean_len == 4U && memcmp(path, "/mcp", 4) == 0) return AF_EP_MCP;
+    if (clean_len == 9U && memcmp(path, "/skill.md", 9) == 0) return AF_EP_SKILL;
+    if (clean_len >= 13U && memcmp(path, "/.well-known/", 13) == 0) return AF_EP_WELL_KNOWN;
+    if (clean_len == 13U && memcmp(path, "/openapi.json", 13) == 0) return AF_EP_OPENAPI;
+    if (clean_len == 9U && memcmp(path, "/feed.xml", 9) == 0) return AF_EP_FEED;
+    if ((clean_len == 5U && memcmp(path, "/wiki", 5) == 0)
+        || (clean_len >= 6U && memcmp(path, "/wiki/", 6) == 0)) {
+        return AF_EP_WIKI;
+    }
+    if (clean_len == 12U && memcmp(path, "/search.json", 12) == 0) return AF_EP_SEARCH;
     return AF_EP_OTHER;
 }
 
@@ -220,7 +244,8 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
         }
         static const char *const ai_needles[] = {
             "GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot",
-            "Claude-SearchBot", "anthropic-ai", "PerplexityBot", "Google-Extended", "CCBot"
+            "Claude-SearchBot", "Claude-User", "anthropic", "PerplexityBot",
+            "Google-Extended", "CCBot", "CrawlCheck", "Nuro-", "openai"
         };
         for (size_t i = 0; i < sizeof(ai_needles) / sizeof(ai_needles[0]); i++) {
             if (ci_contains(ua, ua_len, ai_needles[i])) return AF_CAT_AI_CRAWLER;
@@ -240,7 +265,8 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
             if (ci_contains(ua, ua_len, social_needles[i])) return AF_CAT_SOCIAL_PREVIEW;
         }
         static const char *const cli_needles[] = {
-            "afbp1", "python-urllib", "python-requests", "curl/",
+            "afbp1", "claude-code", "coda-agent", "mcpgw", "mcpstatus", "mcp",
+            "python-urllib", "python-requests", "curl/", "GuzzleHttp",
             "Go-http-client", "httpx", "node-fetch", "Wget"
         };
         for (size_t i = 0; i < sizeof(cli_needles) / sizeof(cli_needles[0]); i++) {
