@@ -183,7 +183,7 @@ class ScaleArchitectureTest(unittest.TestCase):
                 sync_val = conn.execute("PRAGMA synchronous;").fetchone()[0]
             finally:
                 conn.close()
-            self.assertEqual(uv, 5)
+            self.assertEqual(uv, 6)
             self.assertEqual(jm.lower(), "wal")
             self.assertEqual(sync_val, 1)
             self.assertIn(b"PRAGMA synchronous=NORMAL;", binary.read_bytes())
@@ -503,10 +503,10 @@ class ScaleArchitectureTest(unittest.TestCase):
             )
             self.assertEqual(v2, (200, wire_v1.STATUS_OK, [2, 2, True]))
 
-            # Verify live DB PRAGMA user_version == 5, room_seq, and room_events
+            # Verify live DB PRAGMA user_version == 6, room_seq, and room_events
             conn_live = sqlite3.connect(str(state / "forum.db"))
             try:
-                self.assertEqual(conn_live.execute("PRAGMA user_version;").fetchone()[0], 5)
+                self.assertEqual(conn_live.execute("PRAGMA user_version;").fetchone()[0], 6)
                 seq_rows = dict(
                     conn_live.execute("SELECT room, next_seq FROM room_seq").fetchall()
                 )
@@ -576,7 +576,7 @@ class ScaleArchitectureTest(unittest.TestCase):
             manifest = json.loads(snap_res.stdout)
             self.assertTrue(manifest["ok"])
             self.assertEqual(manifest["out"], str(snap_path))
-            self.assertEqual(manifest["user_version"], 5)
+            self.assertEqual(manifest["user_version"], 6)
             self.assertTrue(snap_path.exists())
             self.assertFalse(Path(str(snap_path) + ".tmp").exists())
 
@@ -588,7 +588,7 @@ class ScaleArchitectureTest(unittest.TestCase):
             conn_snap = sqlite3.connect(str(snap_path))
             try:
                 self.assertEqual(conn_snap.execute("PRAGMA integrity_check;").fetchone()[0], "ok")
-                self.assertEqual(conn_snap.execute("PRAGMA user_version;").fetchone()[0], 5)
+                self.assertEqual(conn_snap.execute("PRAGMA user_version;").fetchone()[0], 6)
                 snap_posts = conn_snap.execute("SELECT count(*) FROM posts").fetchone()[0]
                 snap_events = conn_snap.execute("SELECT count(*) FROM room_events").fetchone()[0]
                 self.assertEqual(snap_posts, manifest["total_posts"])

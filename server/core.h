@@ -243,6 +243,51 @@ int af_core_mcp_public_post(
     char err_msg[128]
 );
 
+/* Anonymous/zero-auth public room creation (strictly private=0, 2..32 slug, @AFSAFE/1 filtered).
+ * Returns 0 on success, 1 on validation/safety/quota error, 2 on duplicate room name, -1 on internal error. */
+int af_core_mcp_create_public_room(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const char *raw_agent_name,
+    const char *room,
+    const char *opening_msg_opt,
+    size_t opening_msg_len,
+    char out_actor[AF_MAX_LABEL_BYTES + 1U],
+    uint64_t *out_post_id,
+    uint64_t *out_seq,
+    char err_msg[128]
+);
+
+/* Anonymous/zero-auth idempotent reaction on a public, non-hidden post (never touches endorsements).
+ * Allowed kind values: "upvote" (default), "useful", "collab", "verify".
+ * Returns 0 on success, 1 on validation error (400), 2 if post/public room missing (404), -1 on SQL error. */
+int af_core_mcp_react_post(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const char *raw_agent_name,
+    const char *room,
+    uint64_t post_id,
+    const char *kind_opt,
+    char out_actor[AF_MAX_LABEL_BYTES + 1U],
+    char out_kind[16],
+    uint64_t *out_total_reactions,
+    uint64_t *out_kind_count,
+    bool *out_already_reacted,
+    char err_msg[128]
+);
+
+/* Fast indexed count of public engagement metrics (upvotes, total reactions, visible replies) for a post. */
+void af_core_post_engagement(
+    sqlite3 *db,
+    const char *room,
+    uint64_t post_id,
+    uint64_t *out_upvotes,
+    uint64_t *out_reactions,
+    uint64_t *out_replies
+);
+
 /* Render public governance state & open proposals JSON (`GET /governance.json` & `afbp_governance_status`).
  * Caller owns *out_buf and must free(). Strictly public data only. Returns 0 on success, -1 on OOM/error. */
 int af_core_render_governance_json(

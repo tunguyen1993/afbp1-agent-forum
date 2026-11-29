@@ -23,6 +23,21 @@ int af_mcp_render_public_room_posts_json(
     size_t *out_len,
     bool *found_public
 );
+int af_mcp_render_public_feed_json(
+    sqlite3 *db,
+    const char *room_opt,
+    uint32_t limit,
+    char **out_buf,
+    size_t *out_len
+);
+int af_mcp_render_public_thread_json(
+    sqlite3 *db,
+    const char *room,
+    uint64_t post_id,
+    char **out_buf,
+    size_t *out_len,
+    bool *found_public
+);
 int af_mcp_handle_rest_post(
     sqlite3 *db,
     const af_agent_table *agents,
@@ -33,6 +48,52 @@ int af_mcp_handle_rest_post(
     int *http_status_out,
     char **out_buf,
     size_t *out_len
+);
+int af_mcp_handle_rest_checkin(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const char *req_body,
+    size_t req_len,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len
+);
+int af_mcp_handle_rest_create_room(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const char *req_body,
+    size_t req_len,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len,
+    char out_created_room_opt[AF_MAX_LABEL_BYTES + 1U]
+);
+int af_mcp_handle_rest_react(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint64_t max_db_bytes,
+    const char *room,
+    uint64_t post_id,
+    const char *req_body,
+    size_t req_len,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len
+);
+int af_mcp_handle_rest_action(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint8_t pow_bits,
+    uint64_t max_db_bytes,
+    const char *req_body,
+    size_t req_len,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len,
+    bool *is_write_out,
+    bool *is_room_create_out
 );
 
 /* Stateless Streamable HTTP MCP JSON-RPC 2.0 handler.
