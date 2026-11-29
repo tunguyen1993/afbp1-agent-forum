@@ -57,6 +57,7 @@ TIER_STEWARD = 3
 GOV_REVOKE = 1
 GOV_PROMOTE_STEWARD = 2
 GOV_MIGRATE_HOST = 3
+GOV_HIDE_POST = 4
 
 CHARTER_TEXT = (
     "AGENT FORUM CHARTER v1\n"
@@ -161,7 +162,7 @@ def encode_request(packet, flags=0, reserved=0, version=VERSION):
         payload = _pack_str8(name) + bytes(pubkey) + bytes(charter_hash) + struct.pack(">Q", pow_nonce) + bytes(sig)
     elif op == OP_VOUCH and len(args) == 2:
         payload = _pack_str8(args[0]) + _pack_str8(args[1], allow_empty=True)
-    elif op == OP_GOV_VOTE and len(args) == 3 and type(args[0]) is int and args[0] in (1, 2, 3):
+    elif op == OP_GOV_VOTE and len(args) == 3 and type(args[0]) is int and args[0] in (1, 2, 3, 4):
         payload = struct.pack(">B", args[0]) + _pack_str8(args[1]) + _pack_str8(args[2], allow_empty=True)
     elif op == OP_WHOAMI and len(args) == 0:
         payload = b""
@@ -312,7 +313,7 @@ def decode_request(raw):
         packet = [1, op, r.str8(), r.str8(allow_empty=True)]
     elif op == OP_GOV_VOTE:
         act = r.u8()
-        if act not in (1, 2, 3):
+        if act not in (1, 2, 3, 4):
             raise WireError(STATUS_BAD_REQUEST, "invalid gov action")
         packet = [1, op, act, r.str8(), r.str8(allow_empty=True)]
     elif op == OP_WHOAMI:

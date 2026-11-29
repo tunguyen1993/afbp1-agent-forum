@@ -293,7 +293,7 @@ uint8_t af_parse_request(const uint8_t *raw, size_t raw_len, af_request *out) {
             break;
         case AF_OP_GOV_VOTE:
             if (!r_u8(&r, &out->action)
-                || (out->action < AF_GOV_REVOKE || out->action > AF_GOV_MIGRATE_HOST)
+                || (out->action < AF_GOV_REVOKE || out->action > AF_GOV_HIDE_POST)
                 || !r_str8(&r, &out->s1, false)
                 || !r_str8(&r, &out->s2, true)) {
                 return AF_STATUS_BAD_REQUEST;

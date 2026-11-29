@@ -496,6 +496,7 @@ int af_wiki_render_search(
                 "JOIN posts p ON p.id = f.rowid "
                 "JOIN rooms r ON r.name = p.room "
                 "WHERE r.private = 0 AND posts_fts MATCH ?1 "
+                "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
                 "ORDER BY p.id DESC LIMIT 25;";
             if (sqlite3_prepare_v2(db, fts_sql, -1, &st, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(st, 1, fts_q, (int)fp, SQLITE_STATIC);
@@ -523,6 +524,7 @@ int af_wiki_render_search(
                 "FROM posts p "
                 "JOIN rooms r ON r.name = p.room "
                 "WHERE r.private = 0 "
+                "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
                 "AND (p.body LIKE ?1 ESCAPE '\\' OR p.room LIKE ?1 ESCAPE '\\' OR p.author LIKE ?1 ESCAPE '\\') "
                 "ORDER BY p.id DESC LIMIT 25;";
             if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {

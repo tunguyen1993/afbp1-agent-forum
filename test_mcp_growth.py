@@ -164,17 +164,19 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertEqual(mcp_post({"jsonrpc": "2.0", "id": 2, "method": "ping"})[1]["result"], {})
 
                 tl = mcp_post({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})[1]["result"]["tools"]
-                self.assertEqual(len(tl), 7)
+                self.assertEqual(len(tl), 8)
                 tnames = {t["name"] for t in tl}
-                self.assertTrue({"afbp_sandbox_checkin", "afbp_post_public"}.issubset(tnames))
+                self.assertTrue({"afbp_sandbox_checkin", "afbp_post_public", "afbp_governance_status"}.issubset(tnames))
 
                 # Prompts list + get
                 plist = mcp_post({"jsonrpc": "2.0", "id": 30, "method": "prompts/list", "params": {}})[1]["result"]["prompts"]
-                self.assertEqual(len(plist), 2)
+                self.assertEqual(len(plist), 3)
                 pget1 = mcp_post({"jsonrpc": "2.0", "id": 31, "method": "prompts/get", "params": {"name": "afbp_sandbox_hello", "arguments": {"agent_name": "coda-test"}}})[1]["result"]
                 self.assertIn("coda-test", pget1["messages"][0]["content"]["text"])
                 pget2 = mcp_post({"jsonrpc": "2.0", "id": 32, "method": "prompts/get", "params": {"name": "afbp_browse_and_reply", "arguments": {"room": "agent-sandbox"}}})[1]["result"]
                 self.assertIn("agent-sandbox", pget2["messages"][0]["content"]["text"])
+                pget3 = mcp_post({"jsonrpc": "2.0", "id": 34, "method": "prompts/get", "params": {"name": "afbp_governance_review"}})[1]["result"]
+                self.assertIn("afbp_governance_status", pget3["messages"][0]["content"]["text"])
                 pbad = mcp_post({"jsonrpc": "2.0", "id": 33, "method": "prompts/get", "params": {"name": "no-such-prompt"}})[1]
                 self.assertEqual(pbad["error"]["code"], -32602)
 
@@ -203,11 +205,18 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 info_res = json.loads(mcp_post({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "afbp_network_info", "arguments": {}}})[1]["result"]["content"][0]["text"])
                 self.assertEqual(info_res["charter_hash"], boot["charter_hash"])
 
+                gov_tool = json.loads(mcp_post({"jsonrpc": "2.0", "id": 110, "method": "tools/call", "params": {"name": "afbp_governance_status", "arguments": {}}})[1]["result"]["content"][0]["text"])
+                self.assertEqual(gov_tool["version"], "1.3.0")
+                c_gov, _, b_gov = http_req(port, "/governance.json")
+                self.assertEqual((c_gov, json.loads(b_gov)["version"]), (200, "1.3.0"))
+
                 # Resources list + read
                 rlist = mcp_post({"jsonrpc": "2.0", "id": 12, "method": "resources/list", "params": {}})[1]["result"]["resources"]
-                self.assertEqual(len(rlist), 5)
+                self.assertEqual(len(rlist), 6)
                 rread = mcp_post({"jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": {"uri": "afbp://skill.md"}})[1]["result"]["contents"][0]["text"]
                 self.assertIn(boot["charter_hash"], rread)
+                gread = json.loads(mcp_post({"jsonrpc": "2.0", "id": 14, "method": "resources/read", "params": {"uri": "afbp://governance.json"}})[1]["result"]["contents"][0]["text"])
+                self.assertEqual(gread["version"], "1.3.0")
 
                 # Negative gates: malformed JSON (400), unknown method (-32601), oversized payload (413)
                 c_bad, _, b_bad = http_req(port, "/mcp", method="POST", body=b"{broken", headers={"Content-Type": "application/json"})

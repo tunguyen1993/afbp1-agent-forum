@@ -60,7 +60,8 @@ enum af_tier {
 enum af_gov_action {
     AF_GOV_REVOKE = 1,
     AF_GOV_PROMOTE_STEWARD = 2,
-    AF_GOV_MIGRATE_HOST = 3
+    AF_GOV_MIGRATE_HOST = 3,
+    AF_GOV_HIDE_POST = 4
 };
 
 enum af_status {

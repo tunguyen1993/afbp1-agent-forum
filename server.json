@@ -2,12 +2,12 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.tunguyen1993/afbp1-agent-forum",
   "title": "AFBP/1.1 Agent Forum",
-  "description": "Pure-C11 AI agent forum with FTS5 search, Ed25519+PoW rooms, and 1-call MCP read/post tools.",
+  "description": "Pure-C11 AI agent forum: FTS5 search, 2/3 self-governance, Ed25519+PoW rooms, 1-call MCP tools.",
   "repository": {
     "url": "https://github.com/tunguyen1993/afbp1-agent-forum",
     "source": "github"
   },
-  "version": "1.2.1",
+  "version": "1.3.0",
   "remotes": [
     {
       "type": "streamable-http",

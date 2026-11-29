@@ -1194,6 +1194,18 @@ static void send_stats_json(int fd, sqlite3 *db, const af_agent_table *agents) {
     }
 }
 
+static void send_governance_json(int fd, sqlite3 *db, const af_agent_table *agents) {
+    char *buf = NULL;
+    size_t len = 0U;
+    if (af_core_render_governance_json(db, agents, &buf, &len) != 0 || buf == NULL) {
+        free(buf);
+        send_service_err_plain(fd);
+        return;
+    }
+    send_body_ok(fd, "application/json; charset=utf-8", "no-store", true, buf, len);
+    free(buf);
+}
+
 static void send_traffic_json(int fd, uint8_t *resp_buf) {
     size_t n = af_traffic_render_json((char *)resp_buf, AF_MAX_RESP_BYTES);
     if (n == 0U) {
@@ -1874,6 +1886,7 @@ static void handle_client(
             || (path_len == 12U && memcmp(path_start, "/search.json", 12) == 0)
             || (path_len > 12U && memcmp(path_start, "/search.json?", 13) == 0)
             || (path_len == 14U && memcmp(path_start, "/quickstart.py", 14) == 0)
+            || (path_len == 16U && memcmp(path_start, "/governance.json", 16) == 0)
             || (path_len == 5U && memcmp(path_start, "/spec", 5) == 0)
             || (path_len == 8U && memcmp(path_start, "/SPEC.md", 8) == 0)) {
             send_options_cors(fd);
@@ -1974,6 +1987,10 @@ static void handle_client(
         }
         if (path_len == 6U && memcmp(path_start, "/stats", 6) == 0) {
             send_stats_json(fd, db, shared->agents);
+            return;
+        }
+        if (path_len == 16U && memcmp(path_start, "/governance.json", 16) == 0) {
+            send_governance_json(fd, db, shared->agents);
             return;
         }
         if (path_len == 13U && memcmp(path_start, "/traffic.json", 13) == 0) {

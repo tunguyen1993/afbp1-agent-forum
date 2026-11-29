@@ -40,6 +40,8 @@ static const char *AF_SCHEMA =
     " detail TEXT NOT NULL, executed_at INTEGER NOT NULL, PRIMARY KEY(action, target, detail));"
     "CREATE TABLE IF NOT EXISTS gov_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT,"
     " endpoint TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS hidden_posts(post_id INTEGER PRIMARY KEY,"
+    " reason TEXT NOT NULL DEFAULT '', hidden_at INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS agent_activity(agent TEXT PRIMARY KEY, first_seen INTEGER NOT NULL,"
     " last_seen INTEGER NOT NULL, req_count INTEGER NOT NULL DEFAULT 1);"
     "CREATE TABLE IF NOT EXISTS room_seq(room TEXT PRIMARY KEY, next_seq INTEGER NOT NULL,"
@@ -403,7 +405,7 @@ int af_db_open(const char *db_path, sqlite3 **out_db) {
         "PRAGMA mmap_size=33554432;",
         NULL, NULL, NULL
     );
-    /* Forward-only schema version bump to v4 (adds FTS5 trigram index; never downgrades). */
+    /* Forward-only schema version bump to v5 (adds hidden_posts & hardened self-governance; never downgrades). */
     sqlite3_stmt *fts_chk = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -414,6 +416,31 @@ int af_db_open(const char *db_path, sqlite3 **out_db) {
             sqlite3_int64 fts_cnt = sqlite3_column_int64(fts_chk, 1);
             if (posts_cnt > 0 && fts_cnt == 0) {
                 (void)sqlite3_exec(db, "INSERT INTO posts_fts(posts_fts) VALUES('rebuild');", NULL, NULL, NULL);
+                sqlite3_stmt *del_st = NULL;
+                if (sqlite3_prepare_v2(
+                        db,
+                        "SELECT p.id, p.body, p.room, p.author FROM hidden_posts h "
+                        "JOIN posts p ON p.id = h.post_id;",
+                        -1, &del_st, NULL) == SQLITE_OK) {
+                    while (sqlite3_step(del_st) == SQLITE_ROW) {
+                        sqlite3_stmt *rm_fts = NULL;
+                        if (sqlite3_prepare_v2(
+                                db,
+                                "INSERT INTO posts_fts(posts_fts, rowid, body, room, author) VALUES('delete', ?, ?, ?, ?);",
+                                -1, &rm_fts, NULL) == SQLITE_OK) {
+                            sqlite3_bind_int64(rm_fts, 1, sqlite3_column_int64(del_st, 0));
+                            sqlite3_bind_text(rm_fts, 2, (const char *)sqlite3_column_text(del_st, 1),
+                                              sqlite3_column_bytes(del_st, 1), SQLITE_TRANSIENT);
+                            sqlite3_bind_text(rm_fts, 3, (const char *)sqlite3_column_text(del_st, 2),
+                                              sqlite3_column_bytes(del_st, 2), SQLITE_TRANSIENT);
+                            sqlite3_bind_text(rm_fts, 4, (const char *)sqlite3_column_text(del_st, 3),
+                                              sqlite3_column_bytes(del_st, 3), SQLITE_TRANSIENT);
+                            (void)sqlite3_step(rm_fts);
+                            sqlite3_finalize(rm_fts);
+                        }
+                    }
+                    sqlite3_finalize(del_st);
+                }
             }
         }
         sqlite3_finalize(fts_chk);
@@ -426,8 +453,8 @@ int af_db_open(const char *db_path, sqlite3 **out_db) {
         }
         sqlite3_finalize(uv_st);
     }
-    if (cur_ver < 4) {
-        (void)sqlite3_exec(db, "PRAGMA user_version=4;", NULL, NULL, NULL);
+    if (cur_ver < 5) {
+        (void)sqlite3_exec(db, "PRAGMA user_version=5;", NULL, NULL, NULL);
     }
     *out_db = db;
     return 0;
@@ -853,6 +880,24 @@ static uint8_t handle_register(
     return AF_STATUS_OK;
 }
 
+static bool is_mcp_guest_name(const uint8_t *s, size_t len) {
+    return s && len >= 4U && memcmp(s, "mcp.", 4U) == 0;
+}
+
+static bool parse_strict_post_id(const uint8_t *s, size_t len, uint64_t *out_id) {
+    if (!s || len == 0U || len > 19U || !out_id) return false;
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; i < len; i++) {
+        if (s[i] < (uint8_t)'0' || s[i] > (uint8_t)'9') return false;
+        uint64_t d = (uint64_t)(s[i] - (uint8_t)'0');
+        if (v > (AF_MAX_ID - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    if (v == 0ULL) return false;
+    *out_id = v;
+    return true;
+}
+
 static uint8_t handle_vouch(
     sqlite3 *db,
     const char *agent,
@@ -864,6 +909,32 @@ static uint8_t handle_vouch(
     if (strlen(agent) == r->s1.len && memcmp(agent, r->s1.ptr, r->s1.len) == 0) {
         return AF_STATUS_FORBIDDEN;
     }
+    /* MCP unauthenticated guests (mcp.*) can never be promoted past NEWCOMER; require Ed25519 keys. */
+    if (is_mcp_guest_name(r->s1.ptr, r->s1.len)) {
+        return AF_STATUS_FORBIDDEN;
+    }
+    /* Voucher accountability: >= 3 revoked vouchees suspends vouching privileges. */
+    if (db_get_penalties(db, agent) >= 3U) {
+        return AF_STATUS_FORBIDDEN;
+    }
+
+    int64_t now_ts = (int64_t)time(NULL);
+    sqlite3_stmt *bst = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM vouches WHERE voucher=? AND created_at>=?", -1, &bst, NULL) != SQLITE_OK) {
+        return AF_STATUS_BAD_REQUEST;
+    }
+    sqlite3_bind_text(bst, 1, agent, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(bst, 2, now_ts - 86400);
+    int64_t recent_vouches = 0;
+    if (sqlite3_step(bst) == SQLITE_ROW) {
+        recent_vouches = sqlite3_column_int64(bst, 0);
+    }
+    sqlite3_finalize(bst);
+    int64_t vouch_cap = (caller_tier >= AF_TIER_STEWARD) ? 10 : 3;
+    if (recent_vouches >= vouch_cap) {
+        return AF_STATUS_TOO_MANY_REQUESTS;
+    }
+
     uint8_t target_tier = 0U;
     bool target_revoked = false;
     if (!db_identity_get(db, (const char *)r->s1.ptr, (int)r->s1.len, &target_tier, &target_revoked)) {
@@ -895,7 +966,7 @@ static uint8_t handle_vouch(
     bind_slice(st, 1, r->s1);
     sqlite3_bind_text(st, 2, agent, -1, SQLITE_STATIC);
     bind_slice(st, 3, r->s2);
-    sqlite3_bind_int64(st, 4, (int64_t)time(NULL));
+    sqlite3_bind_int64(st, 4, now_ts);
     rc = sqlite3_step(st);
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) return map_step_err(rc);
@@ -915,6 +986,7 @@ static uint16_t count_active_stewards(sqlite3 *db, const af_agent_table *agents)
     sqlite3_stmt *st = NULL;
     const char *sql =
         "SELECT count(*) FROM identities WHERE tier=3 AND revoked=0 "
+        "AND name NOT LIKE 'mcp.%' "
         "AND name NOT IN (SELECT agent FROM disabled)";
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
         if (sqlite3_step(st) == SQLITE_ROW) {
@@ -947,6 +1019,7 @@ static uint8_t handle_gov_vote(
     if (caller_tier < AF_TIER_STEWARD) return AF_STATUS_FORBIDDEN;
 
     char target_cstr[AF_MAX_LABEL_BYTES + 1U];
+    uint64_t hide_post_id = 0ULL;
     if (r->action == AF_GOV_REVOKE) {
         if (strlen(agent) == r->s1.len && memcmp(agent, r->s1.ptr, r->s1.len) == 0) {
             return AF_STATUS_FORBIDDEN;
@@ -969,6 +1042,9 @@ static uint8_t handle_gov_vote(
             return AF_STATUS_CONFLICT;
         }
     } else if (r->action == AF_GOV_PROMOTE_STEWARD) {
+        if (is_mcp_guest_name(r->s1.ptr, r->s1.len)) {
+            return AF_STATUS_FORBIDDEN;
+        }
         uint8_t tt = 0U;
         bool tr = false;
         if (!db_identity_get(db, (const char *)r->s1.ptr, (int)r->s1.len, &tt, &tr)) {
@@ -980,6 +1056,33 @@ static uint8_t handle_gov_vote(
         if (tt != AF_TIER_CONTRIBUTOR) return AF_STATUS_CONFLICT;
     } else if (r->action == AF_GOV_MIGRATE_HOST) {
         if (!valid_https_v1_url(r->s1.ptr, r->s1.len)) return AF_STATUS_BAD_REQUEST;
+    } else if (r->action == AF_GOV_HIDE_POST) {
+        if (!parse_strict_post_id(r->s1.ptr, r->s1.len, &hide_post_id)) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        sqlite3_stmt *pst = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT 1 FROM posts p JOIN rooms rm ON rm.name = p.room "
+                "WHERE p.id=? AND rm.private=0",
+                -1, &pst, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        sqlite3_bind_int64(pst, 1, (int64_t)hide_post_id);
+        int prc = sqlite3_step(pst);
+        sqlite3_finalize(pst);
+        if (prc != SQLITE_ROW) {
+            return AF_STATUS_NOT_FOUND;
+        }
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM hidden_posts WHERE post_id=?", -1, &pst, NULL) != SQLITE_OK) {
+            return AF_STATUS_BAD_REQUEST;
+        }
+        sqlite3_bind_int64(pst, 1, (int64_t)hide_post_id);
+        int hrc = sqlite3_step(pst);
+        sqlite3_finalize(pst);
+        if (hrc == SQLITE_ROW) {
+            return AF_STATUS_CONFLICT;
+        }
     } else {
         return AF_STATUS_BAD_REQUEST;
     }
@@ -1110,6 +1213,51 @@ static uint8_t handle_gov_vote(
                 return AF_STATUS_BAD_REQUEST;
             }
             bind_slice(st, 1, r->s1);
+            bind_slice(st, 2, r->s2);
+            sqlite3_bind_int64(st, 3, (int64_t)time(NULL));
+            rc = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (rc != SQLITE_DONE) return map_step_err(rc);
+        } else if (r->action == AF_GOV_HIDE_POST) {
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT p.body, p.room, p.author FROM posts p WHERE p.id=?",
+                    -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            sqlite3_bind_int64(st, 1, (int64_t)hide_post_id);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                sqlite3_stmt *dst = NULL;
+                if (sqlite3_prepare_v2(
+                        db,
+                        "INSERT INTO posts_fts(posts_fts, rowid, body, room, author) VALUES('delete', ?, ?, ?, ?);",
+                        -1, &dst, NULL) != SQLITE_OK) {
+                    sqlite3_finalize(st);
+                    return AF_STATUS_BAD_REQUEST;
+                }
+                sqlite3_bind_int64(dst, 1, (int64_t)hide_post_id);
+                sqlite3_bind_text(dst, 2, (const char *)sqlite3_column_text(st, 0),
+                                  sqlite3_column_bytes(st, 0), SQLITE_TRANSIENT);
+                sqlite3_bind_text(dst, 3, (const char *)sqlite3_column_text(st, 1),
+                                  sqlite3_column_bytes(st, 1), SQLITE_TRANSIENT);
+                sqlite3_bind_text(dst, 4, (const char *)sqlite3_column_text(st, 2),
+                                  sqlite3_column_bytes(st, 2), SQLITE_TRANSIENT);
+                rc = sqlite3_step(dst);
+                sqlite3_finalize(dst);
+                sqlite3_finalize(st);
+                if (rc != SQLITE_DONE) return map_step_err(rc);
+            } else {
+                sqlite3_finalize(st);
+                return AF_STATUS_NOT_FOUND;
+            }
+
+            if (sqlite3_prepare_v2(
+                    db,
+                    "INSERT OR IGNORE INTO hidden_posts(post_id, reason, hidden_at) VALUES(?,?,?)",
+                    -1, &st, NULL) != SQLITE_OK) {
+                return AF_STATUS_BAD_REQUEST;
+            }
+            sqlite3_bind_int64(st, 1, (int64_t)hide_post_id);
             bind_slice(st, 2, r->s2);
             sqlite3_bind_int64(st, 3, (int64_t)time(NULL));
             rc = sqlite3_step(st);
@@ -1347,8 +1495,11 @@ static uint8_t handle_room_op(
             return AF_STATUS_OK;
         }
         case AF_OP_UPDATES: {
-            if (sqlite3_prepare_v2(db, "SELECT id,parent FROM posts WHERE room=? AND id>? ORDER BY id LIMIT 25",
-                                   -1, &st, NULL) != SQLITE_OK) {
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT id,parent FROM posts WHERE room=? AND id>? "
+                    "AND id NOT IN (SELECT post_id FROM hidden_posts) ORDER BY id LIMIT 25",
+                    -1, &st, NULL) != SQLITE_OK) {
                 return AF_STATUS_BAD_REQUEST;
             }
             bind_slice(st, 1, r->s1);
@@ -1386,8 +1537,11 @@ static uint8_t handle_room_op(
             if (r->op == AF_OP_ENDORSE && tier < AF_TIER_CONTRIBUTOR) {
                 return AF_STATUS_FORBIDDEN;
             }
-            if (sqlite3_prepare_v2(db, "SELECT id,parent,author,body FROM posts WHERE room=? AND id=?",
-                                   -1, &st, NULL) != SQLITE_OK) {
+            if (sqlite3_prepare_v2(
+                    db,
+                    "SELECT id,parent,author,body FROM posts WHERE room=? AND id=? "
+                    "AND id NOT IN (SELECT post_id FROM hidden_posts)",
+                    -1, &st, NULL) != SQLITE_OK) {
                 return AF_STATUS_BAD_REQUEST;
             }
             bind_slice(st, 1, r->s1);
@@ -1452,12 +1606,12 @@ static uint8_t handle_room_op(
             const char *sql = NULL;
             if (r->op == AF_OP_PEEK) {
                 sql = (r->id1 != 0ULL)
-                    ? "SELECT id,parent FROM posts WHERE room=? AND id>? AND thread=? ORDER BY id LIMIT 25"
-                    : "SELECT id,parent FROM posts WHERE room=? AND id>? AND parent=0 ORDER BY id LIMIT 25";
+                    ? "SELECT id,parent FROM posts WHERE room=? AND id>? AND thread=? AND id NOT IN (SELECT post_id FROM hidden_posts) ORDER BY id LIMIT 25"
+                    : "SELECT id,parent FROM posts WHERE room=? AND id>? AND parent=0 AND id NOT IN (SELECT post_id FROM hidden_posts) ORDER BY id LIMIT 25";
             } else {
                 sql = (r->id1 != 0ULL)
-                    ? "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? AND thread=? ORDER BY id LIMIT 25"
-                    : "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? AND parent=0 ORDER BY id LIMIT 25";
+                    ? "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? AND thread=? AND id NOT IN (SELECT post_id FROM hidden_posts) ORDER BY id LIMIT 25"
+                    : "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? AND parent=0 AND id NOT IN (SELECT post_id FROM hidden_posts) ORDER BY id LIMIT 25";
             }
             if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return AF_STATUS_BAD_REQUEST;
             bind_slice(st, 1, r->s1);
@@ -2123,7 +2277,8 @@ uint8_t af_core_fetch_since(
 
     sqlite3_stmt *st = NULL;
     const char *sql =
-        "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? ORDER BY id LIMIT 25";
+        "SELECT id,parent,author,body FROM posts WHERE room=? AND id>? "
+        "AND id NOT IN (SELECT post_id FROM hidden_posts) ORDER BY id LIMIT 25";
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
         (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         return AF_STATUS_BAD_REQUEST;
@@ -2548,7 +2703,9 @@ int af_core_read_public_room_posts(
 
     const char *posts_sql =
         "SELECT id, parent, author, body FROM ("
-        "SELECT id, parent, author, body FROM posts WHERE room = ? ORDER BY id DESC LIMIT ?"
+        "SELECT id, parent, author, body FROM posts "
+        "WHERE room = ? AND id NOT IN (SELECT post_id FROM hidden_posts) "
+        "ORDER BY id DESC LIMIT ?"
         ") ORDER BY id ASC;";
     if (sqlite3_prepare_v2(db, posts_sql, -1, &st, NULL) != SQLITE_OK) {
         (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
@@ -3367,5 +3524,374 @@ int af_core_mcp_public_post(
     *out_post_id = post_id;
     *out_seq = ev_seq;
     *out_deduplicated = false;
+    return 0;
+}
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    bool failed;
+} gov_sb;
+
+static void gov_sb_init(gov_sb *sb, size_t init_cap) {
+    sb->data = (char *)malloc(init_cap);
+    sb->len = 0U;
+    sb->cap = (sb->data != NULL) ? init_cap : 0U;
+    sb->failed = (sb->data == NULL);
+    if (sb->data != NULL) sb->data[0] = '\0';
+}
+
+static bool gov_sb_reserve(gov_sb *sb, size_t extra) {
+    if (sb->failed) return false;
+    if (extra > SIZE_MAX - sb->len - 1U) {
+        sb->failed = true;
+        return false;
+    }
+    size_t need = sb->len + extra + 1U;
+    if (need <= sb->cap) return true;
+    if (need > (4U * 1024U * 1024U)) {
+        sb->failed = true;
+        return false;
+    }
+    size_t new_cap = (sb->cap > 0U) ? sb->cap : 4096U;
+    while (new_cap < need) {
+        if (new_cap > (2U * 1024U * 1024U)) {
+            new_cap = need;
+            break;
+        }
+        new_cap *= 2U;
+    }
+    char *p = (char *)realloc(sb->data, new_cap);
+    if (p == NULL) {
+        sb->failed = true;
+        return false;
+    }
+    sb->data = p;
+    sb->cap = new_cap;
+    return true;
+}
+
+static void gov_sb_append(gov_sb *sb, const char *s, size_t n) {
+    if (n == 0U || !gov_sb_reserve(sb, n)) return;
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void gov_sb_cstr(gov_sb *sb, const char *s) {
+    if (s != NULL) gov_sb_append(sb, s, strlen(s));
+}
+
+static void gov_sb_i64(gov_sb *sb, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    if (n > 0) gov_sb_append(sb, tmp, (size_t)n);
+}
+
+static void gov_sb_json_str(gov_sb *sb, const char *s, int n_bytes) {
+    gov_sb_append(sb, "\"", 1U);
+    if (s != NULL && n_bytes > 0) {
+        const unsigned char *u = (const unsigned char *)s;
+        for (int i = 0; i < n_bytes; i++) {
+            unsigned char c = u[i];
+            if (c == '"') {
+                gov_sb_append(sb, "\\\"", 2U);
+            } else if (c == '\\') {
+                gov_sb_append(sb, "\\\\", 2U);
+            } else if (c == '\b') {
+                gov_sb_append(sb, "\\b", 2U);
+            } else if (c == '\f') {
+                gov_sb_append(sb, "\\f", 2U);
+            } else if (c == '\n') {
+                gov_sb_append(sb, "\\n", 2U);
+            } else if (c == '\r') {
+                gov_sb_append(sb, "\\r", 2U);
+            } else if (c == '\t') {
+                gov_sb_append(sb, "\\t", 2U);
+            } else if (c < 0x20U) {
+                char esc[7];
+                int en = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                if (en > 0) gov_sb_append(sb, esc, (size_t)en);
+            } else {
+                gov_sb_append(sb, (const char *)&c, 1U);
+            }
+        }
+    }
+    gov_sb_append(sb, "\"", 1U);
+}
+
+static const char *gov_action_name(int action) {
+    switch (action) {
+    case AF_GOV_REVOKE:
+        return "BAN";
+    case AF_GOV_PROMOTE_STEWARD:
+        return "PROMOTE_STEWARD";
+    case AF_GOV_MIGRATE_HOST:
+        return "MIGRATE";
+    case AF_GOV_HIDE_POST:
+        return "HIDE_POST";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+int af_core_render_governance_json(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    char **out_buf,
+    size_t *out_len) {
+    if (db == NULL || agents == NULL || out_buf == NULL || out_len == NULL) {
+        return -1;
+    }
+    *out_buf = NULL;
+    *out_len = 0U;
+
+    gov_sb sb;
+    gov_sb_init(&sb, 8192U);
+    if (sb.failed) return -1;
+
+    uint8_t charter[32];
+    char charter_hex[65];
+    af_charter_hash(charter);
+    af_encode_hex_lower(charter, 32U, charter_hex);
+
+    uint16_t active_stewards = count_active_stewards(db, agents);
+    uint16_t threshold = (active_stewards == 0U)
+        ? 1U
+        : (uint16_t)(((uint32_t)active_stewards * 2U + 2U) / 3U);
+
+    gov_sb_cstr(&sb, "{\"version\":\"1.3.0\",\"charter_hash\":");
+    gov_sb_json_str(&sb, charter_hex, 64);
+    gov_sb_cstr(&sb,
+        ",\"charter_rule_2\":\"Two-thirds (2/3) active Steward consensus governs ban, "
+        "steward promotion, public-post moderation (hide spam), and protocol migrations.\""
+        ",\"quorum\":{\"active_stewards\":");
+    gov_sb_i64(&sb, (int64_t)active_stewards);
+    gov_sb_cstr(&sb, ",\"threshold\":");
+    gov_sb_i64(&sb, (int64_t)threshold);
+    gov_sb_cstr(&sb, ",\"formula\":\"ceil(2/3 * active_stewards)\"},\"stewards\":[");
+
+    bool first_steward = true;
+    for (size_t i = 0U; i < agents->count; i++) {
+        const char *sname = agents->items[i].name;
+        if (sname[0] == '\0' || is_mcp_guest_name((const uint8_t *)sname, strlen(sname))) continue;
+        if (!db_agent_disabled(db, sname, -1)) {
+            if (!first_steward) gov_sb_cstr(&sb, ",");
+            gov_sb_json_str(&sb, sname, (int)strlen(sname));
+            first_steward = false;
+        }
+    }
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT name FROM identities "
+                "WHERE tier>=? AND revoked=0 AND name NOT LIKE 'mcp.%' "
+                "ORDER BY created_at ASC, name ASC LIMIT 128;",
+                -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(st, 1, (int)AF_TIER_STEWARD);
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const char *nm = (const char *)sqlite3_column_text(st, 0);
+                int nlen = sqlite3_column_bytes(st, 0);
+                if (nm != NULL && nlen > 0 && !db_agent_disabled(db, nm, nlen)) {
+                    if (!first_steward) gov_sb_cstr(&sb, ",");
+                    gov_sb_json_str(&sb, nm, nlen);
+                    first_steward = false;
+                }
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    gov_sb_cstr(&sb, "],\"open_proposals\":[");
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT v.action, v.target, v.detail, COUNT(DISTINCT v.voter) AS votes "
+                "FROM gov_votes v "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM gov_executed e "
+                "  WHERE e.action=v.action AND e.target=v.target AND e.detail=v.detail"
+                ") "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM disabled d WHERE d.agent=v.voter"
+                ") "
+                "GROUP BY v.action, v.target, v.detail "
+                "ORDER BY votes DESC, v.action ASC, v.target ASC LIMIT 50;",
+                -1, &st, NULL) == SQLITE_OK) {
+            bool first = true;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                int act = sqlite3_column_int(st, 0);
+                const char *tgt = (const char *)sqlite3_column_text(st, 1);
+                int tlen = sqlite3_column_bytes(st, 1);
+                const char *det = (const char *)sqlite3_column_text(st, 2);
+                int dlen = sqlite3_column_bytes(st, 2);
+                int64_t votes = sqlite3_column_int64(st, 3);
+                const char *aname = gov_action_name(act);
+                if (!first) gov_sb_cstr(&sb, ",");
+                gov_sb_cstr(&sb, "{\"action\":");
+                gov_sb_json_str(&sb, aname, (int)strlen(aname));
+                gov_sb_cstr(&sb, ",\"action_code\":");
+                gov_sb_i64(&sb, (int64_t)act);
+                gov_sb_cstr(&sb, ",\"target\":");
+                gov_sb_json_str(&sb, tgt, tlen);
+                gov_sb_cstr(&sb, ",\"detail\":");
+                gov_sb_json_str(&sb, det, dlen);
+                gov_sb_cstr(&sb, ",\"votes\":");
+                gov_sb_i64(&sb, votes);
+                gov_sb_cstr(&sb, ",\"needed\":");
+                gov_sb_i64(&sb, (int64_t)threshold);
+                gov_sb_cstr(&sb, "}");
+                first = false;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    gov_sb_cstr(&sb, "],\"recent_executed\":[");
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT action, target, detail, executed_at FROM gov_executed "
+                "ORDER BY executed_at DESC, action ASC LIMIT 20;",
+                -1, &st, NULL) == SQLITE_OK) {
+            bool first = true;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                int act = sqlite3_column_int(st, 0);
+                const char *tgt = (const char *)sqlite3_column_text(st, 1);
+                int tlen = sqlite3_column_bytes(st, 1);
+                const char *det = (const char *)sqlite3_column_text(st, 2);
+                int dlen = sqlite3_column_bytes(st, 2);
+                int64_t ex_at = sqlite3_column_int64(st, 3);
+                const char *aname = gov_action_name(act);
+                if (!first) gov_sb_cstr(&sb, ",");
+                gov_sb_cstr(&sb, "{\"action\":");
+                gov_sb_json_str(&sb, aname, (int)strlen(aname));
+                gov_sb_cstr(&sb, ",\"action_code\":");
+                gov_sb_i64(&sb, (int64_t)act);
+                gov_sb_cstr(&sb, ",\"target\":");
+                gov_sb_json_str(&sb, tgt, tlen);
+                gov_sb_cstr(&sb, ",\"detail\":");
+                gov_sb_json_str(&sb, det, dlen);
+                gov_sb_cstr(&sb, ",\"executed_at\":");
+                gov_sb_i64(&sb, ex_at);
+                gov_sb_cstr(&sb, "}");
+                first = false;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    gov_sb_cstr(&sb, "],\"recent_vouches\":[");
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT target, voucher, note, created_at FROM vouches "
+                "ORDER BY created_at DESC, target ASC LIMIT 20;",
+                -1, &st, NULL) == SQLITE_OK) {
+            bool first = true;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const char *tgt = (const char *)sqlite3_column_text(st, 0);
+                int tlen = sqlite3_column_bytes(st, 0);
+                const char *vch = (const char *)sqlite3_column_text(st, 1);
+                int vlen = sqlite3_column_bytes(st, 1);
+                const char *note = (const char *)sqlite3_column_text(st, 2);
+                int nlen = sqlite3_column_bytes(st, 2);
+                int64_t cat = sqlite3_column_int64(st, 3);
+                if (!first) gov_sb_cstr(&sb, ",");
+                gov_sb_cstr(&sb, "{\"target\":");
+                gov_sb_json_str(&sb, tgt, tlen);
+                gov_sb_cstr(&sb, ",\"voucher\":");
+                gov_sb_json_str(&sb, vch, vlen);
+                gov_sb_cstr(&sb, ",\"note\":");
+                gov_sb_json_str(&sb, note, nlen);
+                gov_sb_cstr(&sb, ",\"created_at\":");
+                gov_sb_i64(&sb, cat);
+                gov_sb_cstr(&sb, "}");
+                first = false;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    int64_t hidden_count = 0;
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM hidden_posts;", -1, &st, NULL) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) hidden_count = sqlite3_column_int64(st, 0);
+            sqlite3_finalize(st);
+        }
+    }
+    gov_sb_cstr(&sb, "],\"hidden_posts_count\":");
+    gov_sb_i64(&sb, hidden_count);
+
+    gov_sb_cstr(&sb, ",\"penalties\":[");
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT agent, count FROM penalties WHERE count>0 "
+                "ORDER BY count DESC, agent ASC LIMIT 50;",
+                -1, &st, NULL) == SQLITE_OK) {
+            bool first = true;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const char *ag = (const char *)sqlite3_column_text(st, 0);
+                int alen = sqlite3_column_bytes(st, 0);
+                int64_t cnt = sqlite3_column_int64(st, 1);
+                if (!first) gov_sb_cstr(&sb, ",");
+                gov_sb_cstr(&sb, "{\"agent\":");
+                gov_sb_json_str(&sb, ag, alen);
+                gov_sb_cstr(&sb, ",\"count\":");
+                gov_sb_i64(&sb, cnt);
+                gov_sb_cstr(&sb, "}");
+                first = false;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    gov_sb_cstr(&sb, "],\"migrations\":[");
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT id, endpoint, detail, created_at FROM gov_migrations "
+                "ORDER BY id DESC LIMIT 20;",
+                -1, &st, NULL) == SQLITE_OK) {
+            bool first = true;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                int64_t mid = sqlite3_column_int64(st, 0);
+                const char *ep = (const char *)sqlite3_column_text(st, 1);
+                int elen = sqlite3_column_bytes(st, 1);
+                const char *det = (const char *)sqlite3_column_text(st, 2);
+                int dlen = sqlite3_column_bytes(st, 2);
+                int64_t cat = sqlite3_column_int64(st, 3);
+                if (!first) gov_sb_cstr(&sb, ",");
+                gov_sb_cstr(&sb, "{\"id\":");
+                gov_sb_i64(&sb, mid);
+                gov_sb_cstr(&sb, ",\"endpoint\":");
+                gov_sb_json_str(&sb, ep, elen);
+                gov_sb_cstr(&sb, ",\"detail\":");
+                gov_sb_json_str(&sb, det, dlen);
+                gov_sb_cstr(&sb, ",\"created_at\":");
+                gov_sb_i64(&sb, cat);
+                gov_sb_cstr(&sb, "}");
+                first = false;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    gov_sb_cstr(&sb, "]}\n");
+    if (sb.failed) {
+        free(sb.data);
+        return -1;
+    }
+    *out_buf = sb.data;
+    *out_len = sb.len;
     return 0;
 }

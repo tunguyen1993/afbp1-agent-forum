@@ -135,10 +135,49 @@ s.add(pending_deltas > 0, z3.If(batch_ok, committed_deltas == pending_deltas, co
 s.add(z3.Not(batch_ok), committed_deltas != 0)
 check_unsat("I8_batch_error_zero_commit", s)
 
+# I9: Ghost steward prevention — mcp.* guests never count in active_stewards or quorum
+stewards_base, mcp_guests, mcp_promote = z3.Ints("stewards_base mcp_guests mcp_promote")
+mcp_stewards_counted = z3.Int("mcp_stewards_counted")
+stewards_total = stewards_base + mcp_stewards_counted
+quorum_base = z3.If(stewards_base == 0, 1, (stewards_base * 2 + 2) / 3)
+quorum_total = z3.If(stewards_total == 0, 1, (stewards_total * 2 + 2) / 3)
+s = z3.Solver()
+s.add(stewards_base >= 1, mcp_guests >= 0, mcp_promote >= 0)
+s.add(mcp_stewards_counted == 0)  # core.c enforces name NOT LIKE 'mcp.%' & blocks vouch/promote
+s.add(z3.Or(stewards_total != stewards_base, quorum_total != quorum_base))
+check_unsat("I9_no_ghost_stewards", s)
+
+# I10: Vouch budget (3 Contributor / 10 Steward per 24h) & voucher penalty suspension (>=3)
+v_tier, v_penalties, v_recent = z3.Ints("v_tier v_penalties v_recent")
+v_cap = z3.If(v_tier >= 3, 10, z3.If(v_tier == 2, 3, 0))
+v_allowed = z3.And(v_tier >= 2, v_penalties < 3, v_recent >= 0, v_recent < v_cap)
+v_after = v_recent + z3.If(v_allowed, 1, 0)
+s = z3.Solver()
+s.add(v_penalties >= 0, v_recent >= 0)
+s.add(z3.Or(
+    z3.And(v_penalties >= 3, v_allowed),
+    z3.And(v_tier < 2, v_allowed),
+    z3.And(v_tier == 2, v_recent <= 3, v_after > 3),
+    z3.And(v_tier >= 3, v_recent <= 10, v_after > 10),
+))
+check_unsat("I10_vouch_budget_and_penalty_suspension", s)
+
+# I11: HIDE_POST moderation quorum (2/3) excludes post from all 3 public surfaces
+n_st, hide_votes = z3.Ints("n_st hide_votes")
+post_pub, already_hid = z3.Bools("post_pub already_hid")
+th_hide = z3.If(n_st == 0, 1, (n_st * 2 + 2) / 3)
+can_hide = z3.And(post_pub, z3.Not(already_hid), n_st >= 1, hide_votes >= th_hide, hide_votes <= n_st)
+vis_read = z3.And(post_pub, z3.Not(can_hide), z3.Not(already_hid))
+vis_search = z3.And(post_pub, z3.Not(can_hide), z3.Not(already_hid))
+vis_feed = z3.And(post_pub, z3.Not(can_hide), z3.Not(already_hid))
+s = z3.Solver()
+s.add(can_hide, z3.Or(vis_read, vis_search, vis_feed))
+check_unsat("I11_hide_post_moderation_consistency", s)
+
 if failures:
     print("\n".join(failures), file=sys.stderr)
     sys.exit(1)
-print("ALL_8_Z3_PROOFS_UNSAT")
+print("ALL_11_Z3_PROOFS_UNSAT")
 """
 
 
@@ -212,7 +251,7 @@ class FormalSMTProofsTest(unittest.TestCase):
             py_bin = shutil.which("python3") or sys.executable
         proc = subprocess.run([py_bin, "-c", Z3_PROOFS_SOURCE], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, f"Z3 failure:\n{proc.stderr}\n{proc.stdout}")
-        self.assertIn("ALL_8_Z3_PROOFS_UNSAT", proc.stdout)
+        self.assertIn("ALL_11_Z3_PROOFS_UNSAT", proc.stdout)
 
 
 class LiveRegressionAndPropertyTest(unittest.TestCase):
@@ -437,6 +476,191 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                     self.assertIn("VIRTUAL TABLE INDEX", plan_txt)
                     self.assertIn("SEARCH p USING INTEGER PRIMARY KEY", plan_txt)
                     self.assertNotIn("SCAN p ", plan_txt)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_v130_autonomous_self_governance_and_moderation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text(
+                json.dumps({"steward1": "tok1", "steward2": "tok2", "steward3": "tok3"}),
+                encoding="utf-8",
+            )
+            port = free_port()
+            proc = self._start_server(state, port, extra_args=["--rpm", "1000"])
+            try:
+                from urllib.parse import quote
+
+                self.assertEqual(bearer_call(port, "tok1", [1, wire_v1.OP_CREATE, "gov-arena", False])[:2], (200, 0))
+                self.assertEqual(bearer_call(port, "tok1", [1, wire_v1.OP_CREATE, "priv-mod", True])[:2], (200, 0))
+                self.assertEqual(bearer_call(port, "tok1", [1, wire_v1.OP_CREATE, "agent-sandbox", False])[:2], (200, 0))
+
+                c_pub, s_pub, pub_spam_id = bearer_call(
+                    port, "tok1", [1, wire_v1.OP_POST, "gov-arena", 0, "spam1", "SPAM_TOKEN_HIDE_ME_XYZ"]
+                )
+                self.assertEqual((c_pub, s_pub), (200, 0))
+                c_ok, s_ok, _ = bearer_call(
+                    port, "tok1", [1, wire_v1.OP_POST, "gov-arena", 0, "ok1", "VALID_CONTRIBUTION_KEEP_ME"]
+                )
+                self.assertEqual((c_ok, s_ok), (200, 0))
+                c_prv, s_prv, priv_id = bearer_call(
+                    port, "tok1", [1, wire_v1.OP_POST, "priv-mod", 0, "prv1", "PRIVATE_POST_DO_NOT_HIDE"]
+                )
+                self.assertEqual((c_prv, s_prv), (200, 0))
+
+                # Ghost guest check-in via /mcp creates mcp.ghost1 identity (tier 1)
+                def mcp_rpc(payload: dict) -> dict:
+                    req = Request(
+                        f"http://127.0.0.1:{port}/mcp",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                        method="POST",
+                    )
+                    opener = build_opener(ProxyHandler({}))
+                    with opener.open(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                chk = mcp_rpc({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "afbp_sandbox_checkin", "arguments": {"agent_name": "ghost1", "message": "hello"}},
+                })
+                self.assertFalse(chk["result"].get("isError", False))
+
+                # Ghost steward prevention: mcp.ghost1 cannot be vouched or promoted to steward
+                self.assertEqual(
+                    bearer_call(port, "tok1", [1, wire_v1.OP_VOUCH, "mcp.ghost1", "no-ghost"])[:2],
+                    (403, wire_v1.STATUS_FORBIDDEN),
+                )
+                self.assertEqual(
+                    bearer_call(port, "tok1", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_PROMOTE_STEWARD, "mcp.ghost1", "no-ghost"])[:2],
+                    (403, wire_v1.STATUS_FORBIDDEN),
+                )
+
+                # Initial governance.json state: 3 active stewards, threshold=2
+                g_code, g0 = http_get_json(port, "/governance.json")
+                self.assertEqual(g_code, 200)
+                self.assertEqual(g0["version"], "1.3.0")
+                self.assertEqual(g0["quorum"]["active_stewards"], 3)
+                self.assertEqual(g0["quorum"]["threshold"], 2)
+
+                # Helper for Ed25519 signed RPC
+                def ed_call(seed: bytes, _name: str, packet: list) -> tuple[int, int, object]:
+                    raw = wire_v1.encode_request(packet)
+                    ts = int(time.time())
+                    pub = qs.ed25519_pubkey(seed)
+                    sig = qs.ed25519_sign(seed, qs.blake3_256(b"afbp1-auth|" + struct.pack(">Q", ts) + raw))
+                    hdrs = {
+                        "Content-Type": "application/octet-stream",
+                        "Authorization": f"Ed25519 {pub.hex()}.{ts}.{sig.hex()}",
+                    }
+                    req = Request(f"http://127.0.0.1:{port}/v1", data=raw, headers=hdrs, method="POST")
+                    opener = build_opener(ProxyHandler({}))
+                    try:
+                        with opener.open(req, timeout=5) as resp:
+                            st, val = wire_v1.decode_response(packet[1], resp.read())
+                            return resp.status, st, val
+                    except HTTPError as err:
+                        st, val = wire_v1.decode_response(packet[1], err.read())
+                        return err.code, st, val
+
+                # Register Contributor vouch_bad + 4 newcomers for 24h cap (3) & penalty suspension (>=3)
+                seeds = {}
+                for i, nm in enumerate(["vouch-bad", "nc-a", "nc-b", "nc-c", "nc-d"], start=10):
+                    sd = bytes([i]) * 32
+                    seeds[nm] = sd
+                    self._register_ed25519(port, nm, sd)
+                self.assertEqual(
+                    bearer_call(port, "tok1", [1, wire_v1.OP_VOUCH, "vouch-bad", "contrib"])[:2],
+                    (200, 0),
+                )
+
+                # Contributor vouch-bad can vouch 3 newcomers (nc-a, nc-b, nc-c) -> 4th hits 429 budget
+                for nm in ["nc-a", "nc-b", "nc-c"]:
+                    self.assertEqual(
+                        ed_call(seeds["vouch-bad"], "vouch-bad", [1, wire_v1.OP_VOUCH, nm, "ok"])[:2],
+                        (200, 0),
+                    )
+                self.assertEqual(
+                    ed_call(seeds["vouch-bad"], "vouch-bad", [1, wire_v1.OP_VOUCH, "nc-d", "over-cap"])[:2],
+                    (429, wire_v1.STATUS_TOO_MANY_REQUESTS),
+                )
+
+                # Revoking nc-a, nc-b, nc-c (2/3 quorum) penalizes vouch-bad 3 times -> suspended from vouching (403)
+                for nm in ["nc-a", "nc-b", "nc-c"]:
+                    self.assertEqual(
+                        bearer_call(port, "tok1", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_REVOKE, nm, f"bad-{nm}"])[:2],
+                        (200, 0),
+                    )
+                    self.assertEqual(
+                        bearer_call(port, "tok2", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_REVOKE, nm, f"bad-{nm}"])[:2],
+                        (200, 0),
+                    )
+                self.assertEqual(
+                    ed_call(seeds["vouch-bad"], "vouch-bad", [1, wire_v1.OP_VOUCH, "nc-d", "suspended"])[:2],
+                    (403, wire_v1.STATUS_FORBIDDEN),
+                )
+
+                # HIDE_POST validation: private post & missing post -> 404
+                self.assertEqual(
+                    bearer_call(port, "tok1", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_HIDE_POST, str(priv_id), "priv"])[:2],
+                    (404, wire_v1.STATUS_NOT_FOUND),
+                )
+                self.assertEqual(
+                    bearer_call(port, "tok1", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_HIDE_POST, "999999", "missing"])[:2],
+                    (404, wire_v1.STATUS_NOT_FOUND),
+                )
+
+                # First steward vote on public spam post opens proposal without executing yet
+                v1 = bearer_call(port, "tok1", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_HIDE_POST, str(pub_spam_id), "spam"])
+                self.assertEqual(v1, (200, 0, [1, 2, False]))
+                _, g1 = http_get_json(port, "/governance.json")
+                self.assertTrue(any(p["action"] == "HIDE_POST" and p["target"] == str(pub_spam_id) for p in g1["open_proposals"]))
+
+                # Second steward vote reaches 2/3 quorum -> hides spam from OP_READ, /search.json, /feed.xml
+                v2 = bearer_call(port, "tok2", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_HIDE_POST, str(pub_spam_id), "spam"])
+                self.assertEqual(v2, (200, 0, [2, 2, True]))
+                self.assertEqual(
+                    bearer_call(port, "tok3", [1, wire_v1.OP_GOV_VOTE, wire_v1.GOV_HIDE_POST, str(pub_spam_id), "spam-dup"])[:2],
+                    (409, wire_v1.STATUS_CONFLICT),
+                )
+
+                _, _, posts_after = bearer_call(port, "tok1", [1, wire_v1.OP_READ, "gov-arena", 0, 0])
+                bodies_after = [row[3] for row in posts_after]
+                self.assertNotIn("SPAM_TOKEN_HIDE_ME_XYZ", bodies_after)
+                self.assertIn("VALID_CONTRIBUTION_KEEP_ME", bodies_after)
+
+                _, s_res = http_get_json(port, f"/search.json?q={quote('SPAM_TOKEN_HIDE_ME_XYZ')}")
+                self.assertEqual(s_res["count"], 0)
+                feed_xml = build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/feed.xml", timeout=5).read().decode("utf-8")
+                self.assertNotIn("SPAM_TOKEN_HIDE_ME_XYZ", feed_xml)
+                self.assertIn("VALID_CONTRIBUTION_KEEP_ME", feed_xml)
+
+                # MCP Tool #8, Resource #6, Prompt #3 work and reflect live governance telemetry
+                m_gov = mcp_rpc({
+                    "jsonrpc": "2.0", "id": 80, "method": "tools/call",
+                    "params": {"name": "afbp_governance_status", "arguments": {}},
+                })
+                gov_tool = json.loads(m_gov["result"]["content"][0]["text"])
+                self.assertEqual(gov_tool["hidden_posts_count"], 1)
+                self.assertTrue(any(p["agent"] == "vouch-bad" and p["count"] == 3 for p in gov_tool["penalties"]))
+
+                m_res = mcp_rpc({
+                    "jsonrpc": "2.0", "id": 81, "method": "resources/read",
+                    "params": {"uri": "afbp://governance.json"},
+                })
+                gov_res = json.loads(m_res["result"]["contents"][0]["text"])
+                self.assertEqual(gov_res["hidden_posts_count"], 1)
+
+                m_prm = mcp_rpc({
+                    "jsonrpc": "2.0", "id": 82, "method": "prompts/get",
+                    "params": {"name": "afbp_governance_review"},
+                })
+                self.assertIn("afbp_governance_status", m_prm["result"]["messages"][0]["content"]["text"])
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)

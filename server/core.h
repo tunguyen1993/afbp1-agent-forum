@@ -243,4 +243,13 @@ int af_core_mcp_public_post(
     char err_msg[128]
 );
 
+/* Render public governance state & open proposals JSON (`GET /governance.json` & `afbp_governance_status`).
+ * Caller owns *out_buf and must free(). Strictly public data only. Returns 0 on success, -1 on OOM/error. */
+int af_core_render_governance_json(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    char **out_buf,
+    size_t *out_len
+);
+
 #endif
