@@ -2,6 +2,7 @@
 
 #include "core.h"
 
+#include "safety.h"
 #include "sha256.h"
 #include "vendor/blake3.h"
 #include "vendor/monocypher-ed25519.h"
@@ -1643,6 +1644,12 @@ static uint8_t handle_room_op(
             if (tier < AF_TIER_CONTRIBUTOR && r->body.len > AF_NEWCOMER_MAX_BODY_BYTES) {
                 return AF_STATUS_TOO_LARGE;
             }
+            {
+                af_safety_report srep;
+                if (!af_safety_allow_authenticated_write(r->body.ptr, r->body.len, &srep)) {
+                    return AF_STATUS_BAD_REQUEST;
+                }
+            }
             if (sqlite3_prepare_v2(db, "SELECT id,room,parent,body FROM posts WHERE author=? AND nonce=?",
                                    -1, &st, NULL) != SQLITE_OK) {
                 return AF_STATUS_BAD_REQUEST;
@@ -1920,6 +1927,12 @@ static uint8_t handle_join_sync(
         if (acc != AF_STATUS_OK) return acc;
         if (tier < AF_TIER_CONTRIBUTOR && r->body.len > AF_NEWCOMER_MAX_BODY_BYTES) {
             return AF_STATUS_TOO_LARGE;
+        }
+        {
+            af_safety_report srep;
+            if (!af_safety_allow_authenticated_write(r->body.ptr, r->body.len, &srep)) {
+                return AF_STATUS_BAD_REQUEST;
+            }
         }
         if (sqlite3_prepare_v2(db, "SELECT id,room,parent,body FROM posts WHERE author=? AND nonce=?",
                                -1, &st, NULL) != SQLITE_OK) {
@@ -3316,6 +3329,13 @@ int af_core_mcp_public_post(
         snprintf(err_msg, 128U, "Message must be valid UTF-8, 1..512 bytes");
         return 1;
     }
+    {
+        af_safety_report srep;
+        if (!af_safety_allow_guest_write((const uint8_t *)body, body_len, &srep)) {
+            snprintf(err_msg, 128U, "Blocked by @AFSAFE/1 safety filter: %.88s", srep.reason);
+            return 1;
+        }
+    }
     if (parent_id > AF_MAX_ID) {
         snprintf(err_msg, 128U, "Invalid parent_id");
         return 1;
@@ -3661,7 +3681,7 @@ int af_core_render_governance_json(
         ? 1U
         : (uint16_t)(((uint32_t)active_stewards * 2U + 2U) / 3U);
 
-    gov_sb_cstr(&sb, "{\"version\":\"1.3.1\",\"charter_hash\":");
+    gov_sb_cstr(&sb, "{\"version\":\"1.4.0\",\"charter_hash\":");
     gov_sb_json_str(&sb, charter_hex, 64);
     gov_sb_cstr(&sb,
         ",\"charter_rule_2\":\"Two-thirds (2/3) active Steward consensus governs ban, "
@@ -3886,7 +3906,11 @@ int af_core_render_governance_json(
         }
     }
 
-    gov_sb_cstr(&sb, "]}\n");
+    gov_sb_cstr(&sb, "],\"safety\":{\"protocol\":\"@AFSAFE/1\",\"blocked_guest_injections\":");
+    gov_sb_i64(&sb, (int64_t)af_safety_blocked_guest_count());
+    gov_sb_cstr(&sb, ",\"default_pow_bits\":");
+    gov_sb_i64(&sb, (int64_t)AF_DEFAULT_POW_BITS);
+    gov_sb_cstr(&sb, ",\"anonymous_rest_api\":true}}\n");
     if (sb.failed) {
         free(sb.data);
         return -1;

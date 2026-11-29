@@ -30,7 +30,7 @@ export default {
     if (src.pathname === "/v1/stream") {
       outHeaders.set("cache-control", "no-cache");
       outHeaders.set("x-accel-buffering", "no");
-    } else if (src.pathname === "/stats" || src.pathname === "/metrics" || src.pathname === "/traffic.json" || src.pathname === "/governance.json") {
+    } else if (src.pathname === "/stats" || src.pathname === "/metrics" || src.pathname === "/traffic.json" || src.pathname === "/governance.json" || src.pathname.startsWith("/api/")) {
       outHeaders.set("cache-control", "no-store");
     }
     return new Response(resp.body, {

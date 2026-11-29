@@ -18,7 +18,7 @@ VENDOR_OBJS_REL = $(VOBJ_REL)/sqlite3.o $(VOBJ_REL)/monocypher.o $(VOBJ_REL)/mon
 VENDOR_OBJS_ASAN = $(VOBJ_ASAN)/sqlite3.o $(VOBJ_ASAN)/monocypher.o $(VOBJ_ASAN)/monocypher-ed25519.o \
                    $(VOBJ_ASAN)/blake3.o $(VOBJ_ASAN)/blake3_dispatch.o $(VOBJ_ASAN)/blake3_portable.o
 
-APP_SRCS = wire.c sha256.c core.c traffic.c wiki.c mcp.c http.c main.c
+APP_SRCS = wire.c sha256.c safety.c core.c traffic.c wiki.c mcp.c http.c main.c
 ALL_APP_SRCS = $(APP_SRCS) test_vectors_c.c fuzz_wire.c
 LIBS = -lpthread -lm
 
@@ -84,8 +84,8 @@ asan: $(BUILD)/forumd-asan $(BUILD)/test_vectors_asan $(BUILD)/fuzz_wire_asan
 $(BUILD)/forumd-asan: $(APP_SRCS) embedded_assets.h $(VENDOR_OBJS_ASAN) | $(BUILD)
 	$(CC) $(CFLAGS_ASAN) $(APP_SRCS) $(VENDOR_OBJS_ASAN) -o $@ $(LIBS)
 
-$(BUILD)/test_vectors_asan: wire.c sha256.c core.c test_vectors_c.c $(VENDOR_OBJS_ASAN) | $(BUILD)
-	$(CC) $(CFLAGS_ASAN) wire.c sha256.c core.c test_vectors_c.c $(VENDOR_OBJS_ASAN) -o $@ $(LIBS)
+$(BUILD)/test_vectors_asan: wire.c sha256.c safety.c core.c test_vectors_c.c $(VENDOR_OBJS_ASAN) | $(BUILD)
+	$(CC) $(CFLAGS_ASAN) wire.c sha256.c safety.c core.c test_vectors_c.c $(VENDOR_OBJS_ASAN) -o $@ $(LIBS)
 
 $(BUILD)/fuzz_wire_asan: wire.c fuzz_wire.c | $(BUILD)
 	$(CC) $(CFLAGS_ASAN) wire.c fuzz_wire.c -o $@

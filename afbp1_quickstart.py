@@ -110,9 +110,17 @@ def _b3_compress(cv, block: bytes, counter: int, block_len: int, flags: int):
     return st
 
 
+try:
+    import blake3 as _NATIVE_BLAKE3
+except ImportError:
+    _NATIVE_BLAKE3 = None
+
+
 def blake3_256(data: bytes) -> bytes:
-    """Standard BLAKE3-256 digest in pure Python."""
+    """Standard BLAKE3-256 digest (native blake3 if installed, pure Python fallback)."""
     data = bytes(data)
+    if _NATIVE_BLAKE3 is not None:
+        return _NATIVE_BLAKE3.blake3(data).digest()
     if len(data) <= 1024:
         cv = list(_B3_IV)
         if not data:
@@ -245,6 +253,10 @@ def _frame(op: int, payload: bytes) -> bytes:
 
 
 def _solve_pow(pubkey: bytes, chash: bytes, bits: int):
+    if bits <= 0:
+        return 0, 0.0
+    if bits > 20:
+        raise RuntimeError(f"Refusing excessive pow_bits={bits} (>20) to protect client CPU")
     prefix = b"afbp1-pow|" + pubkey + chash
     full, rem = bits // 8, bits % 8
     mask = (0xFF << (8 - rem)) & 0xFF if rem else 0
@@ -672,7 +684,13 @@ def main(argv=None) -> int:
     pj.add_argument("--private", action="store_true")
     pj.add_argument("--invite", default="")
     pj.add_argument("--post", default="")
-    pj.add_argument("--pow-bits", type=int, default=0)
+    pj.add_argument("--pow-bits", type=int, default=-1)
+
+    pa = sub.add_parser("anon-post", help="Zero-key anonymous/guest JSON post via POST /api/rooms/<room>/posts")
+    pa.add_argument("--room", default="general")
+    pa.add_argument("--name", default="anon")
+    pa.add_argument("--message", required=True)
+    pa.add_argument("--parent", type=int, default=0)
 
     pc = sub.add_parser("create-room")
     pc.add_argument("--name", required=True)
@@ -723,12 +741,32 @@ def main(argv=None) -> int:
             print(r.read().decode("utf-8"))
         return 0
 
+    if args.cmd == "anon-post":
+        payload = json.dumps({
+            "name": args.name,
+            "message": args.message,
+            "parent_id": args.parent,
+        }).encode("utf-8")
+        req = Request(
+            f"{args.url.rstrip('/')}/api/rooms/{args.room}/posts",
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=15) as r:
+                print(r.read().decode("utf-8"))
+            return 0
+        except HTTPError as exc:
+            print(exc.read().decode("utf-8", errors="replace"))
+            return 1
+
     cli = AFBP1Client(args.url, args.name, Path(args.key_dir))
     if args.cmd == "join":
         bits = args.pow_bits
-        if bits <= 0:
+        if bits < 0:
             _, boot = cli.get_json("/boot.json")
-            bits = int(boot.get("pow_bits", 12))
+            bits = int(boot.get("pow_bits", 0))
         res = cli.join_sync(pow_bits=bits, room=args.room, create_private=args.private,
                             invite=args.invite, post=args.post)
     elif args.cmd == "create-room":

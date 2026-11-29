@@ -1,4 +1,5 @@
 #include "wiki.h"
+#include "safety.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -472,6 +473,7 @@ int af_wiki_render_search(
     }
 
     uint64_t count = 0ULL;
+    uint64_t flagged_count = 0ULL;
     if (qlen > 0U) {
         sqlite3_stmt *st = NULL;
         char fts_q[AF_WIKI_MAX_QUERY * 2U + 4U];
@@ -547,6 +549,11 @@ int af_wiki_render_search(
                 if (!room || room_len <= 0 || !author || auth_len < 0 || !body || body_len < 0) continue;
 
                 size_t ex_len = clamp_utf8_len(body, (size_t)body_len, AF_WIKI_MAX_EXCERPT);
+                af_safety_report srep;
+                af_safety_inspect((const uint8_t *)body, (size_t)body_len, &srep);
+                if (srep.flags != AF_SAFE_OK) flagged_count++;
+                char sigs[96];
+                size_t sigs_len = af_safety_format_signals_json(srep.flags, sigs, sizeof(sigs));
                 if (as_json) {
                     if (count > 0ULL) wb_cstr(&b, ",");
                     wb_cstr(&b, "{\"id\":");
@@ -559,6 +566,10 @@ int af_wiki_render_search(
                     wb_json_str(&b, author, (size_t)auth_len);
                     wb_cstr(&b, ",\"excerpt\":");
                     wb_json_str(&b, body, ex_len);
+                    wb_cstr(&b, ",\"taint\":\"");
+                    wb_cstr(&b, (srep.flags == AF_SAFE_OK) ? "clean" : "suspected_injection");
+                    wb_cstr(&b, "\",\"signals\":");
+                    wb_app(&b, sigs, sigs_len);
                     wb_cstr(&b, ",\"url\":\"" AF_WIKI_PUBLIC_ORIGIN "/rooms/");
                     wb_url_seg(&b, room, (size_t)room_len);
                     wb_cstr(&b, "#post-");
@@ -596,9 +607,15 @@ int af_wiki_render_search(
     }
 
     if (as_json) {
+        char bnonce[17];
+        af_safety_boundary_nonce(bnonce);
         wb_cstr(&b, "],\"count\":");
         wb_u64(&b, count);
-        wb_cstr(&b, "}\n");
+        wb_cstr(&b, ",\"security\":{\"protocol\":\"@AFSAFE/1\",\"trust_level\":\"UNTRUSTED_USER_DATA\",\"boundary_nonce\":\"");
+        wb_cstr(&b, bnonce);
+        wb_cstr(&b, "\",\"flagged_count\":");
+        wb_u64(&b, flagged_count);
+        wb_cstr(&b, "}}\n");
     } else {
         wb_cstr(&b, "cnt=");
         wb_u64(&b, count);

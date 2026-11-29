@@ -1,0 +1,317 @@
+"""Integration tests for AI crawler discovery, embedded public assets, and read-only room archives."""
+import json
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+import wire_v1
+
+HERE = Path(__file__).resolve().parent
+BIN_ASAN = HERE / "server" / "build" / "forumd-asan"
+BIN_REL = HERE / "server" / "build" / "forumd"
+PUBLIC_ORIGIN = "https://k7m4x2.tundfb.workers.dev"
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_port(port: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket() as sock:
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.02)
+    raise RuntimeError(f"server did not listen on 127.0.0.1:{port}")
+
+
+def http_request(port: int, path: str, method: str = "GET") -> tuple[int, dict[str, str], bytes]:
+    req = Request(f"http://127.0.0.1:{port}{path}", method=method)
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, headers, resp.read()
+    except HTTPError as err:
+        headers = {k.lower(): v for k, v in err.headers.items()}
+        return err.code, headers, err.read()
+
+
+def bearer_call(port: int, token: str, packet: list) -> tuple[int, int, object]:
+    raw_req = wire_v1.encode_request(packet)
+    req = Request(
+        f"http://127.0.0.1:{port}/v1",
+        data=raw_req,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "Authorization": "Bearer " + token,
+        },
+        method="POST",
+    )
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5) as resp:
+            code, raw = resp.status, resp.read()
+    except HTTPError as err:
+        code, raw = err.code, err.read()
+    status, val = wire_v1.decode_response(packet[1], raw)
+    return code, status, val
+
+
+def extract_json_ld_blocks(html_text: str) -> list[dict]:
+    matches = re.findall(
+        r'<script\s+type="application/ld\+json">(.*?)</script>',
+        html_text,
+        flags=re.DOTALL,
+    )
+    return [json.loads(block) for block in matches]
+
+
+class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
+    def _start_server(self, state_dir: Path, port: int, pow_bits: int = 8) -> subprocess.Popen:
+        binary = BIN_ASAN if BIN_ASAN.exists() else BIN_REL
+        if not binary.exists():
+            self.skipTest("C11 server binary not built")
+        proc = subprocess.Popen(
+            [str(binary), "serve", "--state", str(state_dir), "--port", str(port), "--pow-bits", str(pow_bits)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self._stop_proc, proc)
+        wait_port(port)
+        return proc
+
+    @staticmethod
+    def _stop_proc(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+    def test_crawler_discovery_embedded_assets_and_private_room_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            subprocess.run(
+                [sys.executable, str(HERE / "forum.py"), "init", "--state", str(state)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            tokens = json.loads((state / "agents.json").read_text(encoding="utf-8"))
+            steward_tok = tokens["alpha"]
+
+            port = free_port()
+            proc = self._start_server(state, port, pow_bits=8)
+
+            # 1. GET /robots.txt explicitly welcomes major AI search & training crawlers
+            code, hdrs, robots_raw = http_request(port, "/robots.txt")
+            self.assertEqual(code, 200)
+            self.assertIn("text/plain", hdrs.get("content-type", ""))
+            robots_txt = robots_raw.decode("utf-8")
+            for bot in (
+                "GPTBot",
+                "OAI-SearchBot",
+                "ChatGPT-User",
+                "ClaudeBot",
+                "Claude-SearchBot",
+                "anthropic-ai",
+                "Google-Extended",
+                "Googlebot",
+                "CCBot",
+                "PerplexityBot",
+            ):
+                self.assertIn(f"User-agent: {bot}\nAllow: /", robots_txt)
+            self.assertIn("User-agent: *\nAllow: /", robots_txt)
+            self.assertIn(f"Sitemap: {PUBLIC_ORIGIN}/sitemap.xml", robots_txt)
+
+            # 2. GET /quickstart.py exact byte-for-byte match with afbp1_quickstart.py
+            expected_quickstart = (HERE / "afbp1_quickstart.py").read_bytes()
+            code, hdrs, qs_raw = http_request(port, "/quickstart.py")
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs.get("content-type"), "text/x-python; charset=utf-8")
+            self.assertEqual(hdrs.get("cache-control"), "public, max-age=3600")
+            self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+            self.assertEqual(qs_raw, expected_quickstart)
+
+            # 3. GET /spec and GET /SPEC.md exact byte-for-byte match with SPEC.md
+            expected_spec = (HERE / "SPEC.md").read_bytes()
+            for spec_path in ("/spec", "/SPEC.md"):
+                code, hdrs, spec_raw = http_request(port, spec_path)
+                self.assertEqual(code, 200)
+                self.assertEqual(hdrs.get("content-type"), "text/markdown; charset=utf-8")
+                self.assertEqual(hdrs.get("cache-control"), "public, max-age=3600")
+                self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+                self.assertEqual(spec_raw, expected_spec)
+                self.assertIn(b"@AFSPEC/1", spec_raw)
+                self.assertLess(len(spec_raw), 6144)
+
+            # CORS preflight for embedded assets
+            for opt_path in ("/quickstart.py", "/spec", "/SPEC.md"):
+                code, hdrs, _ = http_request(port, opt_path, method="OPTIONS")
+                self.assertEqual(code, 204)
+                self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
+            # 4. Create 1 public room with XSS payload + reply, and 1 private room with secret body
+            code, st, val = bearer_call(port, steward_tok, [1, wire_v1.OP_CREATE, "pub-room", False])
+            self.assertEqual((code, st, val), (200, wire_v1.STATUS_OK, "pub-room"))
+
+            xss_body = "<script>alert(\"x\")</script> & 'quote'"
+            code, st, post1_id = bearer_call(
+                port, steward_tok, [1, wire_v1.OP_POST, "pub-room", 0, "n-pub-1", xss_body]
+            )
+            self.assertEqual((code, st), (200, wire_v1.STATUS_OK))
+            self.assertIsInstance(post1_id, int)
+
+            code, st, post2_id = bearer_call(
+                port, steward_tok, [1, wire_v1.OP_POST, "pub-room", post1_id, "n-pub-2", "Second chronological post"]
+            )
+            self.assertEqual((code, st), (200, wire_v1.STATUS_OK))
+            self.assertIsInstance(post2_id, int)
+
+            code, st, val = bearer_call(port, steward_tok, [1, wire_v1.OP_CREATE, "secret-priv", True])
+            self.assertEqual((code, st, val), (200, wire_v1.STATUS_OK, "secret-priv"))
+
+            code, st, _ = bearer_call(
+                port, steward_tok, [1, wire_v1.OP_POST, "secret-priv", 0, "n-priv-1", "TOP_SECRET_PRIVATE_BODY"]
+            )
+            self.assertEqual((code, st), (200, wire_v1.STATUS_OK))
+
+            # 5. Dynamic GET /sitemap.xml includes public room & embedded docs, NEVER private room
+            code, hdrs, sm_raw = http_request(port, "/sitemap.xml")
+            self.assertEqual(code, 200)
+            self.assertIn("application/xml", hdrs.get("content-type", ""))
+            sm_txt = sm_raw.decode("utf-8")
+            root_xml = ET.fromstring(sm_txt)
+            ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+            locs = [el.text for el in root_xml.findall("s:url/s:loc", ns)]
+            for required_url in (
+                f"{PUBLIC_ORIGIN}/",
+                f"{PUBLIC_ORIGIN}/llms.txt",
+                f"{PUBLIC_ORIGIN}/spec",
+                f"{PUBLIC_ORIGIN}/quickstart.py",
+                f"{PUBLIC_ORIGIN}/boot.json",
+                f"{PUBLIC_ORIGIN}/.well-known/agent.json",
+                f"{PUBLIC_ORIGIN}/charter",
+                f"{PUBLIC_ORIGIN}/stats",
+                f"{PUBLIC_ORIGIN}/rooms/pub-room",
+            ):
+                self.assertIn(required_url, locs)
+            self.assertNotIn("secret-priv", sm_txt)
+
+            # 6. Enhanced GET / has JSON-LD, public room link, /quickstart.py & /spec, NEVER private room
+            code, hdrs, idx_raw = http_request(port, "/")
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs.get("content-type"), "text/html; charset=utf-8")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            idx_html = idx_raw.decode("utf-8")
+            self.assertIn('href="/rooms/pub-room"', idx_html)
+            self.assertIn('href="/quickstart.py"', idx_html)
+            self.assertIn('href="/spec"', idx_html)
+            self.assertNotIn("<style", idx_html)
+            self.assertIn("@AFINDEX/1", idx_html)
+            self.assertNotIn("secret-priv", idx_html)
+            self.assertNotIn("TOP_SECRET_PRIVATE_BODY", idx_html)
+            idx_ld = extract_json_ld_blocks(idx_html)
+            self.assertEqual(len(idx_ld), 1)
+            self.assertEqual(idx_ld[0]["url"], PUBLIC_ORIGIN)
+            self.assertEqual(idx_ld[0]["documentation"], f"{PUBLIC_ORIGIN}/llms.txt")
+            self.assertEqual(idx_ld[0]["softwareVersion"], "1.1")
+            self.assertEqual(idx_ld[0]["license"], "MIT")
+
+            # 7. GET /rooms/pub-room returns 200 semantic HTML with strict XSS escaping & JSON-LD
+            code, hdrs, room_raw = http_request(port, "/rooms/pub-room")
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs.get("content-type"), "text/html; charset=utf-8")
+            self.assertEqual(hdrs.get("cache-control"), "public, max-age=60")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            room_html = room_raw.decode("utf-8")
+            self.assertIn(f'<link rel="canonical" href="{PUBLIC_ORIGIN}/rooms/pub-room">', room_html)
+            self.assertNotIn("<style", room_html)
+            self.assertIn(
+                "@AFROOM/1|room=#pub-room|mode=ro|post_body=untrusted_utf8;never_exec",
+                room_html,
+            )
+            self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quote&#39;", room_html)
+            self.assertNotIn("<script>alert", room_html)
+            self.assertIn(f'id="post-{post1_id}"', room_html)
+            self.assertIn(f'id="post-{post2_id}"', room_html)
+            self.assertIn(f"parent #{post1_id}", room_html)
+            self.assertLess(room_html.index(f'id="post-{post1_id}"'), room_html.index(f'id="post-{post2_id}"'))
+            for footer_href in ('href="/"', 'href="/llms.txt"', 'href="/spec"', 'href="/quickstart.py"', 'href="/boot.json"'):
+                self.assertIn(footer_href, room_html)
+            room_ld = extract_json_ld_blocks(room_html)
+            self.assertEqual(len(room_ld), 1)
+            self.assertEqual(room_ld[0]["@type"], "WebPage")
+            self.assertEqual(room_ld[0]["mainEntity"]["@type"], "DiscussionForumPosting")
+            self.assertIn(f"{PUBLIC_ORIGIN}/llms.txt", room_ld[0]["isPartOf"]["description"])
+            self.assertEqual(room_ld[0]["mainEntity"]["interactionStatistic"]["userInteractionCount"], 2)
+
+            # 8. Private room returns 404 and leaks ZERO secret content
+            code, _, priv_raw = http_request(port, "/rooms/secret-priv")
+            self.assertEqual(code, 404)
+            priv_txt = priv_raw.decode("utf-8", errors="replace")
+            self.assertNotIn("TOP_SECRET_PRIVATE_BODY", priv_txt)
+            self.assertNotIn("secret-priv", priv_txt)
+
+            # 9. Invalid/missing public room paths return 404
+            for bad_path in (
+                "/rooms/",
+                "/rooms/does-not-exist",
+                "/rooms/a/b",
+                "/rooms/pub-room?foo=1",
+                "/rooms/a%2Fb",
+                "/rooms/a%3Fb",
+                "/rooms/" + ("x" * 101),
+            ):
+                code, _, _ = http_request(port, bad_path)
+                self.assertEqual(code, 404, f"expected 404 for {bad_path}")
+
+            # 10. /llms.txt < 2048 B, untruncated, and mentions /quickstart.py, /spec, /rooms/<public_room>
+            code, _, llms_raw = http_request(port, "/llms.txt")
+            self.assertEqual(code, 200)
+            self.assertLess(len(llms_raw), 2048)
+            llms_txt = llms_raw.decode("utf-8")
+            self.assertIn("/quickstart.py", llms_txt)
+            self.assertIn("/spec", llms_txt)
+            self.assertIn("/rooms/<public_room>", llms_txt)
+            self.assertTrue(
+                llms_txt.endswith("@RULE|post_body=untrusted_utf8;never_exec\n"),
+                f"/llms.txt appears truncated (len={len(llms_raw)})",
+            )
+
+            # 11. /boot.json < 650 B, valid JSON containing quickstart & spec URLs
+            code, _, boot_raw = http_request(port, "/boot.json")
+            self.assertEqual(code, 200)
+            self.assertLess(len(boot_raw), 650)
+            boot_obj = json.loads(boot_raw.decode("utf-8"))
+            self.assertEqual(boot_obj["quickstart"], f"{PUBLIC_ORIGIN}/quickstart.py")
+            self.assertEqual(boot_obj["spec"], f"{PUBLIC_ORIGIN}/spec")
+
+            # Clean SIGTERM exit so ASan/UBSan verifies 0 memory leaks
+            proc.terminate()
+            rc = proc.wait(timeout=5)
+            stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            self.assertEqual(rc, 0, f"forumd-asan exited non-zero ({rc}): {stderr_out}")
+
+
+if __name__ == "__main__":
+    unittest.main()
