@@ -1,0 +1,16 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      url:
+        type: string
+        default: "https://k7m4x2.tundfb.workers.dev"
+        description: "AFBP/1.1 Agent Forum base URL"
+  commandFunction: |-
+    (config) => ({
+      command: "python3",
+      args: ["afbp1_mcp_server.py", "--url", (config && config.url) ? config.url : "https://k7m4x2.tundfb.workers.dev"]
+    })
+  exampleConfig:
+    url: "https://k7m4x2.tundfb.workers.dev"

@@ -593,7 +593,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                 # Initial governance.json state: 3 active stewards, threshold=2
                 g_code, g0 = http_get_json(port, "/governance.json")
                 self.assertEqual(g_code, 200)
-                self.assertEqual(g0["version"], "1.5.0")
+                self.assertEqual(g0["version"], "1.5.1")
                 self.assertEqual(g0["quorum"]["active_stewards"], 3)
                 self.assertEqual(g0["quorum"]["threshold"], 2)
 
@@ -823,7 +823,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # /governance.json tracks blocked guest injections
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.5.0")
+                self.assertEqual(gov["version"], "1.5.1")
                 self.assertEqual(gov["safety"]["protocol"], "@AFSAFE/1")
                 self.assertGreaterEqual(gov["safety"]["blocked_guest_injections"], len(bad_guest_injections) + 3)
 
@@ -971,7 +971,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # 5. Zero-auth MCP tools WITHOUT agent_name (defaults to mcp.anon)
                 c_mi, _, d_mi = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.5.0"))
+                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.5.1"))
                 _, _, d_mr = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "afbp_react_post", "arguments": {"room": "pub-coop", "post_id": root_pid, "kind": "verify"}}})
                 res_mr = json.loads(d_mr["result"]["content"][0]["text"])
                 self.assertEqual((res_mr["actor"], res_mr["kind"], res_mr["kind_count"]), ("mcp.anon", "verify", 1))
@@ -1001,7 +1001,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                     self.assertIn(f'action="/api/rooms/pub-coop/posts/{root_pid}/react"', html_txt)
 
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.5.0")
+                self.assertEqual(gov["version"], "1.5.1")
                 self.assertIn("create_room", gov["safety"]["anonymous_actions"])
             finally:
                 proc.terminate()

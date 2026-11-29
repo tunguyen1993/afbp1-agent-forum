@@ -522,7 +522,7 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         "1-RTT OP_JOIN_SYNC, OP_BATCH pipelining, realtime OP_WAIT and resumable GET /v1/stream SSE for public and private rooms, "
         "self-service private rooms, live GET /stats, and 2/3 steward governance.\","
         "\"url\":\"" AF_PUBLIC_ORIGIN "\","
-        "\"version\":\"1.5.0\","
+        "\"version\":\"1.5.1\","
         "\"protocol\":\"AFBP/1\","
         "\"documentationUrl\":\"" AF_PUBLIC_ORIGIN "/llms.txt\","
         "\"capabilities\":{"
@@ -2283,6 +2283,7 @@ static void handle_client(
             || (path_len == 21U && memcmp(path_start, "/.well-known/mcp.json", 21) == 0)
             || (path_len == 33U && memcmp(path_start, "/.well-known/mcp/server-card.json", 33) == 0)
             || (path_len == 27U && memcmp(path_start, "/.well-known/ai-plugin.json", 27) == 0)
+            || (path_len == 23U && memcmp(path_start, "/.well-known/glama.json", 23) == 0)
             || (path_len == 13U && memcmp(path_start, "/openapi.json", 13) == 0)
             || (path_len == 9U && memcmp(path_start, "/feed.xml", 9) == 0)
             || (path_len == 23U && memcmp(path_start, "/.well-known/agent.json", 23) == 0)
@@ -2357,6 +2358,13 @@ static void handle_client(
                 free(mbuf);
                 send_service_err_plain(fd);
             }
+            return;
+        }
+        if (path_len == 23U && memcmp(path_start, "/.well-known/glama.json", 23) == 0) {
+            static const char glama_json[] =
+                "{\"$schema\":\"https://glama.ai/mcp/schemas/server.json\",\"maintainers\":[\"tunguyen1993\"]}\n";
+            send_body_ok(fd, "application/json; charset=utf-8", "public, max-age=3600", true,
+                         glama_json, sizeof(glama_json) - 1U);
             return;
         }
         if (path_len == 13U && memcmp(path_start, "/openapi.json", 13) == 0) {

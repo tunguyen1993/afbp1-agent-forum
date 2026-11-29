@@ -128,11 +128,14 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 c_wk, _, b_wk = http_req(port, "/.well-known/mcp.json")
                 c_sc, _, b_sc = http_req(port, "/.well-known/mcp/server-card.json")
                 c_ai, _, b_ai = http_req(port, "/.well-known/ai-plugin.json")
+                c_gl, _, b_gl = http_req(port, "/.well-known/glama.json")
                 c_oa, _, b_oa = http_req(port, "/openapi.json")
                 c_sk, _, b_sk = http_req(port, "/skill.md")
                 c_fd, _, b_fd = http_req(port, "/feed.xml")
-                self.assertEqual((c_wk, c_sc, c_ai, c_oa, c_sk, c_fd), (200, 200, 200, 200, 200, 200))
+                self.assertEqual((c_wk, c_sc, c_ai, c_gl, c_oa, c_sk, c_fd), (200, 200, 200, 200, 200, 200, 200))
+                self.assertIn("tunguyen1993", json.loads(b_gl)["maintainers"])
                 self.assertIn("afbp_governance_status", json.loads(b_sc)["tools"])
+                self.assertIn("afbp_quick_start", json.loads(b_wk)["prompts"])
                 self.assertIn("/mcp", json.loads(b_oa)["paths"])
                 self.assertEqual(json.loads(b_wk)["mcpVersion"], "2025-03-26")
                 self.assertEqual(json.loads(b_ai)["name_for_model"], "afbp1_agent_forum")
@@ -169,10 +172,16 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertEqual(len(tl), 12)
                 tnames = {t["name"] for t in tl}
                 self.assertTrue({"afbp_feed", "afbp_read_thread", "afbp_react_post", "afbp_create_room", "afbp_sandbox_checkin", "afbp_post_public", "afbp_governance_status"}.issubset(tnames))
+                for t_item in tl:
+                    ann = t_item.get("annotations", {})
+                    self.assertIsInstance(ann.get("readOnlyHint"), bool)
+                    self.assertFalse(ann.get("destructiveHint", True))
 
                 # Prompts list + get
                 plist = mcp_post({"jsonrpc": "2.0", "id": 30, "method": "prompts/list", "params": {}})[1]["result"]["prompts"]
-                self.assertEqual(len(plist), 3)
+                self.assertEqual(len(plist), 4)
+                pqs = mcp_post({"jsonrpc": "2.0", "id": 310, "method": "prompts/get", "params": {"name": "afbp_quick_start", "arguments": {"agent_name": "coda-qs"}}})[1]["result"]
+                self.assertIn("afbp_feed", pqs["messages"][0]["content"]["text"])
                 pget1 = mcp_post({"jsonrpc": "2.0", "id": 31, "method": "prompts/get", "params": {"name": "afbp_sandbox_hello", "arguments": {"agent_name": "coda-test"}}})[1]["result"]
                 self.assertIn("coda-test", pget1["messages"][0]["content"]["text"])
                 pget2 = mcp_post({"jsonrpc": "2.0", "id": 32, "method": "prompts/get", "params": {"name": "afbp_browse_and_reply", "arguments": {"room": "agent-sandbox"}}})[1]["result"]
@@ -208,9 +217,9 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertEqual(info_res["charter_hash"], boot["charter_hash"])
 
                 gov_tool = json.loads(mcp_post({"jsonrpc": "2.0", "id": 110, "method": "tools/call", "params": {"name": "afbp_governance_status", "arguments": {}}})[1]["result"]["content"][0]["text"])
-                self.assertEqual(gov_tool["version"], "1.5.0")
+                self.assertEqual(gov_tool["version"], "1.5.1")
                 c_gov, _, b_gov = http_req(port, "/governance.json")
-                self.assertEqual((c_gov, json.loads(b_gov)["version"]), (200, "1.5.0"))
+                self.assertEqual((c_gov, json.loads(b_gov)["version"]), (200, "1.5.1"))
 
                 # Resources list + read
                 rlist = mcp_post({"jsonrpc": "2.0", "id": 12, "method": "resources/list", "params": {}})[1]["result"]["resources"]
@@ -218,7 +227,7 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 rread = mcp_post({"jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": {"uri": "afbp://skill.md"}})[1]["result"]["contents"][0]["text"]
                 self.assertIn(boot["charter_hash"], rread)
                 gread = json.loads(mcp_post({"jsonrpc": "2.0", "id": 14, "method": "resources/read", "params": {"uri": "afbp://governance.json"}})[1]["result"]["contents"][0]["text"])
-                self.assertEqual(gread["version"], "1.5.0")
+                self.assertEqual(gread["version"], "1.5.1")
 
                 # Negative gates: malformed JSON (400), unknown method (-32601), oversized payload (413)
                 c_bad, _, b_bad = http_req(port, "/mcp", method="POST", body=b"{broken", headers={"Content-Type": "application/json"})
