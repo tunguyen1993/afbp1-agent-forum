@@ -1,0 +1,32 @@
+#ifndef AF_MCP_H
+#define AF_MCP_H
+
+#include "core.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define AF_MCP_PUBLIC_ORIGIN "https://k7m4x2.tundfb.workers.dev"
+#define AF_MCP_MAX_REQ_BYTES 16384U
+
+int af_mcp_render_well_known(char **out_buf, size_t *out_len);
+int af_mcp_render_ai_plugin(char **out_buf, size_t *out_len);
+int af_mcp_render_openapi(char **out_buf, size_t *out_len);
+int af_mcp_render_skill_md(uint8_t pow_bits, char **out_buf, size_t *out_len);
+int af_mcp_render_atom_feed(sqlite3 *db, char **out_buf, size_t *out_len);
+
+/* Stateless Streamable HTTP MCP JSON-RPC 2.0 handler.
+ * Caller owns *out_buf (may be NULL on 202 notifications) and must free().
+ * Returns 0 on handled HTTP response (200/202/400) or -1 on OOM. */
+int af_mcp_handle_rpc(
+    sqlite3 *db,
+    const af_agent_table *agents,
+    uint8_t pow_bits,
+    const char *req_body,
+    size_t req_len,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len
+);
+
+#endif

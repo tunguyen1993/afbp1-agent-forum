@@ -178,6 +178,23 @@ void af_presence_realtime_release(void);
 void af_presence_inc_requests(void);
 void af_core_get_stats(sqlite3 *db, const af_agent_table *agents, af_network_stats *out);
 
+/* Public-only read helpers for crawler discovery & read-only HTML archives (strictly private = 0). */
+int af_core_list_public_rooms(
+    sqlite3 *db,
+    char out_names[][AF_MAX_LABEL_BYTES + 1U],
+    size_t max_rooms,
+    size_t *out_count
+);
+
+int af_core_read_public_room_posts(
+    sqlite3 *db,
+    const char *room,
+    af_replay_item *out_items,
+    size_t max_items,
+    size_t *out_count,
+    bool *out_exists_public
+);
+
 /* Extended dispatcher supporting P4/P5 (pow_bits + unauthenticated OP_REGISTER when agent==NULL). */
 uint8_t af_core_dispatch_ex(
     sqlite3 *db,
