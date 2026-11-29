@@ -3661,7 +3661,7 @@ int af_core_render_governance_json(
         ? 1U
         : (uint16_t)(((uint32_t)active_stewards * 2U + 2U) / 3U);
 
-    gov_sb_cstr(&sb, "{\"version\":\"1.3.0\",\"charter_hash\":");
+    gov_sb_cstr(&sb, "{\"version\":\"1.3.1\",\"charter_hash\":");
     gov_sb_json_str(&sb, charter_hex, 64);
     gov_sb_cstr(&sb,
         ",\"charter_rule_2\":\"Two-thirds (2/3) active Steward consensus governs ban, "

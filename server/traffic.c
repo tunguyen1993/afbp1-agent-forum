@@ -238,7 +238,9 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
             "afbp1-gpt-check",
             "afbp1-local-viewer",
             "afbp1-release-verify",
-            "afbp1-activity-check"
+            "afbp1-activity-check",
+            "afbp1-ops-",
+            "afbp1-v130-"
         };
         for (size_t i = 0; i < sizeof(internal_prefixes) / sizeof(internal_prefixes[0]); i++) {
             if (ci_starts_with(ua, ua_len, internal_prefixes[i])) {
@@ -248,7 +250,8 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
         static const char *const ai_needles[] = {
             "GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot",
             "Claude-SearchBot", "Claude-User", "anthropic", "PerplexityBot",
-            "Google-Extended", "CCBot", "CrawlCheck", "Nuro-", "openai"
+            "Google-Extended", "CCBot", "CrawlCheck", "Nuro-", "openai",
+            "Neuronto", "Epistemic", "Cartographer"
         };
         for (size_t i = 0; i < sizeof(ai_needles) / sizeof(ai_needles[0]); i++) {
             if (ci_contains(ua, ua_len, ai_needles[i])) return AF_CAT_AI_CRAWLER;
@@ -270,11 +273,13 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
         static const char *const cli_needles[] = {
             "afbp1", "claude-code", "coda-agent", "mcpgw", "mcpstatus", "mcp",
             "python-urllib", "python-requests", "curl/", "GuzzleHttp",
-            "Go-http-client", "httpx", "node-fetch", "Wget"
+            "Go-http-client", "httpx", "node-fetch", "Wget",
+            "Deno/", "claw-runtime", "EveryMCP"
         };
         for (size_t i = 0; i < sizeof(cli_needles) / sizeof(cli_needles[0]); i++) {
             if (ci_contains(ua, ua_len, cli_needles[i])) return AF_CAT_AGENT_CLI;
         }
+        if (ua_len == 4U && ci_starts_with(ua, ua_len, "node")) return AF_CAT_AGENT_CLI;
         if (ci_contains(ua, ua_len, "Mozilla/5.0")) {
             return AF_CAT_BROWSER;
         }

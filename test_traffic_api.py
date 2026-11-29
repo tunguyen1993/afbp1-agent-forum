@@ -137,6 +137,68 @@ class TrafficApiIntegrationTest(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=5)
 
+    def test_v131_client_ip_priority_internal_prefixes_and_crawler_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text("{}", encoding="utf-8")
+            port = free_port()
+            proc = self._start_server(state, port)
+            try:
+                shared_cf_ip = "198.51.100.9"
+                real_ip_a = "198.51.100.42"
+                real_ip_b = "203.0.113.77"
+
+                # Both requests arrive with identical CF-Connecting-IP (e.g. proxy egress),
+                # but distinct X-AFBP-Client-IP -> must count as 2 unique_visitors_24h
+                http_get(port, "/mcp", {
+                    "User-Agent": "EveryMCP-Probe/1.0 (+https://everymcp.ai/probe)",
+                    "CF-Connecting-IP": shared_cf_ip,
+                    "X-AFBP-Client-IP": real_ip_a,
+                })
+                http_get(port, "/.well-known/agent-card.json", {
+                    "User-Agent": "Neuronto/1.0 (+https://neuronto.com/about; ARD registry; crawler)",
+                    "CF-Connecting-IP": shared_cf_ip,
+                    "X-AFBP-Client-IP": real_ip_b,
+                })
+                http_get(port, "/mcp", {
+                    "User-Agent": "Deno/2.9.6",
+                    "CF-Connecting-IP": shared_cf_ip,
+                    "X-AFBP-Client-IP": real_ip_a,
+                })
+                http_get(port, "/mcp", {
+                    "User-Agent": "node",
+                    "CF-Connecting-IP": shared_cf_ip,
+                    "X-AFBP-Client-IP": real_ip_b,
+                })
+
+                # Internal inspection tools must classify as internal_watchdog (not external)
+                http_get(port, "/stats", {
+                    "User-Agent": "afbp1-ops-inspect/1.0",
+                    "CF-Connecting-IP": shared_cf_ip,
+                    "X-AFBP-Client-IP": "192.0.2.55",
+                })
+
+                code, _, raw = http_get(port, "/traffic.json", {"User-Agent": "afbp1-local-viewer/1.1"})
+                self.assertEqual(code, 200)
+                body_text = raw.decode("utf-8")
+                self.assertNotIn(real_ip_a, body_text)
+                self.assertNotIn(real_ip_b, body_text)
+                self.assertNotIn(shared_cf_ip, body_text)
+
+                data = json.loads(body_text)
+                totals = data["totals"]
+                self.assertEqual(totals["external_requests"], 4)
+                self.assertEqual(totals["internal_requests"], 2)
+                self.assertEqual(totals["unique_visitors_24h"], 2)
+
+                cats = data["by_category"]
+                self.assertEqual(cats["ai_crawler"], 1)
+                self.assertEqual(cats["agent_cli"], 3)
+                self.assertEqual(cats["internal_watchdog"], 2)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

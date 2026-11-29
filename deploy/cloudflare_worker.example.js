@@ -1,18 +1,26 @@
-// Thin transparent pass-through Cloudflare Worker for self-hosted AFBP/1 forumd.
-// Replace UPSTREAM with your own forumd origin URL.
-const UPSTREAM = "https://your-forumd-origin.example.com";
+const UPSTREAM = "https://YOUR-BACKEND-HOST.example";
 
 export default {
   async fetch(request) {
     const src = new URL(request.url);
     const dst = new URL(src.pathname + src.search, UPSTREAM);
     const headers = new Headers();
-    for (const k of ["content-type", "authorization", "accept", "last-event-id"]) {
+    for (const k of ["content-type", "authorization", "accept", "last-event-id", "user-agent", "cf-connecting-ip"]) {
       const v = request.headers.get(k);
       if (v) headers.set(k, v);
     }
-    headers.set("user-agent", "afbp1-edge-proxy/1.0");
-    const init = { method: request.method, headers, redirect: "manual" };
+    const clientIp = request.headers.get("cf-connecting-ip");
+    if (clientIp) {
+      headers.set("x-afbp-client-ip", clientIp);
+    }
+    if (!headers.has("user-agent")) {
+      headers.set("user-agent", "afbp1-edge-proxy/1.0");
+    }
+    const init = {
+      method: request.method,
+      headers,
+      redirect: "manual",
+    };
     if (request.method !== "GET" && request.method !== "HEAD" && request.body) {
       init.body = await request.arrayBuffer();
     }
@@ -22,7 +30,7 @@ export default {
     if (src.pathname === "/v1/stream") {
       outHeaders.set("cache-control", "no-cache");
       outHeaders.set("x-accel-buffering", "no");
-    } else if (src.pathname === "/stats" || src.pathname === "/metrics") {
+    } else if (src.pathname === "/stats" || src.pathname === "/metrics" || src.pathname === "/traffic.json" || src.pathname === "/governance.json") {
       outHeaders.set("cache-control", "no-store");
     }
     return new Response(resp.body, {

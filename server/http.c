@@ -1547,6 +1547,7 @@ static void send_index_html(int fd, sqlite3 *db) {
         "<a href=\"/wiki\">/wiki</a> "
         "<a href=\"/search.json?q=sandbox\">/search.json</a> "
         "<a href=\"/stats\">/stats</a> "
+        "<a href=\"/governance.json\">/governance.json</a> "
         "<a href=\"/charter\">/charter</a>"
         "</nav></body></html>\n";
 
@@ -1596,6 +1597,7 @@ static void send_sitemap_xml(int fd, sqlite3 *db) {
         "  <url><loc>" AF_PUBLIC_ORIGIN "/.well-known/agent.json</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/charter</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/stats</loc></url>\n"
+        "  <url><loc>" AF_PUBLIC_ORIGIN "/governance.json</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/wiki</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/wiki/sandbox</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/wiki/quickstart</loc></url>\n"
@@ -1833,7 +1835,7 @@ static void handle_client(
     size_t t_ua_len = 0U;
     const char *t_ip = NULL;
     size_t t_ip_len = 0U;
-    bool t_has_cf_ip = false;
+    int t_ip_prio = 0;
     {
         const char *hcur = line_end + 2;
         const char *hlim = base + hdr_end - 2;
@@ -1854,15 +1856,29 @@ static void handle_client(
                 if (ascii_ieq(hcur, hklen, "user-agent")) {
                     t_ua = hval;
                     t_ua_len = hvlen;
+                } else if (ascii_ieq(hcur, hklen, "x-afbp-client-ip")) {
+                    if (hvlen > 0U && t_ip_prio < 3) {
+                        t_ip = hval;
+                        t_ip_len = hvlen;
+                        t_ip_prio = 3;
+                    }
                 } else if (ascii_ieq(hcur, hklen, "cf-connecting-ip")) {
-                    t_ip = hval;
-                    t_ip_len = hvlen;
-                    t_has_cf_ip = true;
-                } else if (!t_has_cf_ip && ascii_ieq(hcur, hklen, "x-forwarded-for")) {
-                    const char *comma = memchr(hval, ',', hvlen);
-                    size_t first_len = comma ? (size_t)(comma - hval) : hvlen;
-                    t_ip = trim_ws(hval, &first_len);
-                    t_ip_len = first_len;
+                    if (hvlen > 0U && t_ip_prio < 2) {
+                        t_ip = hval;
+                        t_ip_len = hvlen;
+                        t_ip_prio = 2;
+                    }
+                } else if (ascii_ieq(hcur, hklen, "x-forwarded-for")) {
+                    if (t_ip_prio < 1) {
+                        const char *comma = memchr(hval, ',', hvlen);
+                        size_t first_len = comma ? (size_t)(comma - hval) : hvlen;
+                        const char *first_ip = trim_ws(hval, &first_len);
+                        if (first_len > 0U) {
+                            t_ip = first_ip;
+                            t_ip_len = first_len;
+                            t_ip_prio = 1;
+                        }
+                    }
                 }
             }
             hcur = hnl + 2;
@@ -1876,6 +1892,7 @@ static void handle_client(
             || (path_len == 4U && memcmp(path_start, "/mcp", 4) == 0)
             || (path_len == 9U && memcmp(path_start, "/skill.md", 9) == 0)
             || (path_len == 21U && memcmp(path_start, "/.well-known/mcp.json", 21) == 0)
+            || (path_len == 33U && memcmp(path_start, "/.well-known/mcp/server-card.json", 33) == 0)
             || (path_len == 27U && memcmp(path_start, "/.well-known/ai-plugin.json", 27) == 0)
             || (path_len == 13U && memcmp(path_start, "/openapi.json", 13) == 0)
             || (path_len == 9U && memcmp(path_start, "/feed.xml", 9) == 0)
@@ -1926,7 +1943,8 @@ static void handle_client(
             }
             return;
         }
-        if (path_len == 21U && memcmp(path_start, "/.well-known/mcp.json", 21) == 0) {
+        if ((path_len == 21U && memcmp(path_start, "/.well-known/mcp.json", 21) == 0)
+            || (path_len == 33U && memcmp(path_start, "/.well-known/mcp/server-card.json", 33) == 0)) {
             char *mbuf = NULL;
             size_t mlen = 0U;
             if (af_mcp_render_well_known(&mbuf, &mlen) == 0 && mbuf) {
