@@ -185,6 +185,85 @@ static size_t dynamic_rate_bucket(const char *name) {
     return 128U + (size_t)(h % 127U); /* 128..254; bucket 255 reserved for OP_REGISTER */
 }
 
+static size_t ip_rate_bucket(const char *ip, size_t ip_len) {
+    if (!ip || ip_len == 0U) return 255U;
+    uint32_t h = 2166136261U;
+    for (size_t i = 0U; i < ip_len; i++) {
+        h ^= (uint32_t)(unsigned char)ip[i];
+        h *= 16777619U;
+    }
+    return 128U + (size_t)(h % 125U); /* 128..252; 253=create_room, 254=guest_write, 255=fallback */
+}
+
+static bool json_peek_str_field(
+    const char *body,
+    size_t body_len,
+    const char *key,
+    char *out,
+    size_t cap,
+    size_t *out_len
+) {
+    if (!body || !key || !out || cap == 0U) return false;
+    size_t klen = strlen(key);
+    if (klen + 5U > body_len) return false;
+    for (size_t i = 0U; i + klen + 3U < body_len; i++) {
+        if (body[i] != '"') continue;
+        if (i + 1U + klen >= body_len || memcmp(body + i + 1U, key, klen) != 0) continue;
+        if (body[i + 1U + klen] != '"') continue;
+        size_t p = i + 2U + klen;
+        while (p < body_len && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) p++;
+        if (p >= body_len || body[p] != ':') continue;
+        p++;
+        while (p < body_len && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) p++;
+        if (p >= body_len || body[p] != '"') continue;
+        p++;
+        size_t n = 0U;
+        while (p < body_len && body[p] != '"') {
+            unsigned char c = (unsigned char)body[p];
+            if (c == '\\') {
+                p++;
+                continue;
+            }
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '_' || c == '.' || c == '/' || c == ':' || c == '-') {
+                if (n + 1U < cap) out[n++] = (char)c;
+            }
+            p++;
+        }
+        if (p < body_len && body[p] == '"' && n > 0U) {
+            out[n] = '\0';
+            if (out_len) *out_len = n;
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t format_mcp_traffic_path(const char *body, size_t body_len, char *out, size_t cap) {
+    if (!out || cap < 8U) return 0U;
+    char mbuf[48];
+    if (!json_peek_str_field(body, body_len, "method", mbuf, sizeof(mbuf), NULL)) {
+        memcpy(out, "/mcp", 5U);
+        return 4U;
+    }
+    char nbuf[48];
+    int n = -1;
+    if (strcmp(mbuf, "tools/call") == 0
+        && json_peek_str_field(body, body_len, "name", nbuf, sizeof(nbuf), NULL)) {
+        n = snprintf(out, cap, "/mcp?call=%s", nbuf);
+    } else if (strcmp(mbuf, "prompts/get") == 0
+               && json_peek_str_field(body, body_len, "name", nbuf, sizeof(nbuf), NULL)) {
+        n = snprintf(out, cap, "/mcp?prompt=%s", nbuf);
+    } else {
+        n = snprintf(out, cap, "/mcp?m=%s", mbuf);
+    }
+    if (n < 0) {
+        memcpy(out, "/mcp", 5U);
+        return 4U;
+    }
+    return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
 static char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
@@ -2281,7 +2360,25 @@ static void handle_client(
             hcur = hnl + 2;
         }
     }
-    af_traffic_record(base, method_len, path_start, path_len, t_ua, t_ua_len, t_ip, t_ip_len);
+    size_t client_ip_bucket = ip_rate_bucket(t_ip, t_ip_len);
+    uint32_t client_ip_rpm = (shared->cfg->rpm < 240U) ? 240U : shared->cfg->rpm;
+    char saved_ua[64];
+    size_t saved_ua_len = (t_ua && t_ua_len > 0U)
+        ? (t_ua_len < sizeof(saved_ua) ? t_ua_len : sizeof(saved_ua) - 1U)
+        : 0U;
+    if (saved_ua_len > 0U) memcpy(saved_ua, t_ua, saved_ua_len);
+    saved_ua[saved_ua_len] = '\0';
+    char saved_ip[64];
+    size_t saved_ip_len = (t_ip && t_ip_len > 0U)
+        ? (t_ip_len < sizeof(saved_ip) ? t_ip_len : sizeof(saved_ip) - 1U)
+        : 0U;
+    if (saved_ip_len > 0U) memcpy(saved_ip, t_ip, saved_ip_len);
+    saved_ip[saved_ip_len] = '\0';
+    bool is_post_mcp = (method_len == 4U && memcmp(base, "POST", 4) == 0
+                        && path_len == 4U && memcmp(path_start, "/mcp", 4) == 0);
+    if (!is_post_mcp) {
+        af_traffic_record(base, method_len, path_start, path_len, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
+    }
 
     /* CORS preflight OPTIONS for JSON discovery, MCP, embedded assets & stats endpoints */
     if (method_len == 7U && memcmp(base, "OPTIONS", 7) == 0) {
@@ -2789,6 +2886,7 @@ static void handle_client(
             static const char e_missing[] =
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Missing body\"}}\n";
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            af_traffic_record("POST", 4U, "/mcp?err=body", 13U, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
             send_http_raw(fd, 400, "Bad Request", "application/json; charset=utf-8", "no-store",
                           true, true, mcp_hdrs, e_missing, sizeof(e_missing) - 1U);
             return;
@@ -2797,6 +2895,7 @@ static void handle_client(
             static const char e_big[] =
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Payload too large\"}}\n";
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            af_traffic_record("POST", 4U, "/mcp?err=body", 13U, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
             send_http_raw(fd, 413, "Content Too Large", "application/json; charset=utf-8", "no-store",
                           true, true, mcp_hdrs, e_big, sizeof(e_big) - 1U);
             return;
@@ -2806,19 +2905,23 @@ static void handle_client(
             static const char e_trunc[] =
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Truncated body\"}}\n";
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            af_traffic_record("POST", 4U, "/mcp?err=body", 13U, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
             send_http_raw(fd, 400, "Bad Request", "application/json; charset=utf-8", "no-store",
                           true, true, mcp_hdrs, e_trunc, sizeof(e_trunc) - 1U);
             return;
         }
         crypto_wipe(hdr_buf, sizeof(hdr_buf));
-        if (!rate_allow_locked(&shared->rate_mu, &shared->windows[255U], shared->cfg->rpm, monotonic_ms(), 1U)) {
+        req_body[mcp_len] = '\0';
+        char mcp_tpath[96];
+        size_t mcp_tpath_len = format_mcp_traffic_path((const char *)req_body, mcp_len, mcp_tpath, sizeof(mcp_tpath));
+        af_traffic_record("POST", 4U, mcp_tpath, mcp_tpath_len, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
+        if (!rate_allow_locked(&shared->rate_mu, &shared->windows[client_ip_bucket], client_ip_rpm, monotonic_ms(), 1U)) {
             static const char e_rate[] =
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Rate limited\"}}\n";
             send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                           true, true, mcp_hdrs, e_rate, sizeof(e_rate) - 1U);
             return;
         }
-        req_body[mcp_len] = '\0';
         bool is_mcp_create = (strstr((const char *)req_body, "\"afbp_create_room\"") != NULL);
         bool is_mcp_write = is_mcp_create
                          || (strstr((const char *)req_body, "\"afbp_sandbox_checkin\"") != NULL)
@@ -2875,7 +2978,7 @@ static void handle_client(
                                    &payload, &payload_len)) {
                 return;
             }
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[255U], shared->cfg->rpm, monotonic_ms(), 1U)) {
+            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[client_ip_bucket], client_ip_rpm, monotonic_ms(), 1U)) {
                 static const char e_rate[] = "{\"ok\":false,\"error\":\"Rate limited\"}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                               true, true, NULL, e_rate, sizeof(e_rate) - 1U);
@@ -2922,7 +3025,7 @@ static void handle_client(
                                    &payload, &payload_len)) {
                 return;
             }
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[255U], shared->cfg->rpm, monotonic_ms(), 1U)) {
+            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[client_ip_bucket], client_ip_rpm, monotonic_ms(), 1U)) {
                 static const char e_rate[] = "{\"ok\":false,\"error\":\"Rate limited\"}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                               true, true, NULL, e_rate, sizeof(e_rate) - 1U);
@@ -2956,7 +3059,7 @@ static void handle_client(
                                    &payload, &payload_len)) {
                 return;
             }
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[255U], shared->cfg->rpm, monotonic_ms(), 1U)) {
+            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[client_ip_bucket], client_ip_rpm, monotonic_ms(), 1U)) {
                 static const char e_rate[] = "{\"ok\":false,\"error\":\"Rate limited\"}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                               true, true, NULL, e_rate, sizeof(e_rate) - 1U);
@@ -3007,7 +3110,7 @@ static void handle_client(
                                    &payload, &payload_len)) {
                 return;
             }
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[255U], shared->cfg->rpm, monotonic_ms(), 1U)) {
+            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[client_ip_bucket], client_ip_rpm, monotonic_ms(), 1U)) {
                 static const char e_rate[] = "{\"ok\":false,\"error\":\"Rate limited\"}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                               true, true, NULL, e_rate, sizeof(e_rate) - 1U);

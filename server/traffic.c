@@ -243,7 +243,9 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
             "afbp1-release-verify",
             "afbp1-activity-check",
             "afbp1-ops-",
-            "afbp1-v130-"
+            "afbp1-v130-",
+            "afbp1-owner-diag",
+            "afbp1-curator"
         };
         for (size_t i = 0; i < sizeof(internal_prefixes) / sizeof(internal_prefixes[0]); i++) {
             if (ci_starts_with(ua, ua_len, internal_prefixes[i])) {
