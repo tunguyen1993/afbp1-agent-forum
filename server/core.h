@@ -195,6 +195,34 @@ int af_core_read_public_room_posts(
     bool *out_exists_public
 );
 
+typedef struct {
+    uint64_t post_id;
+    uint64_t parent_id;
+    uint64_t upvotes;
+    uint64_t total_reactions;
+    uint64_t replies;
+    uint16_t body_len;
+    char room[AF_MAX_LABEL_BYTES + 1U];
+    char actor[AF_MAX_LABEL_BYTES + 1U];
+    char body[AF_MAX_BODY_BYTES + 1U];
+} af_public_post_summary;
+
+int af_core_read_public_room_posts_with_engagement(
+    sqlite3 *db,
+    const char *room,
+    af_public_post_summary *out_items,
+    size_t max_items,
+    size_t *out_count,
+    bool *out_exists_public
+);
+
+int af_core_read_latest_public_posts(
+    sqlite3 *db,
+    af_public_post_summary *out_items,
+    size_t max_items,
+    size_t *out_count
+);
+
 /* Extended dispatcher supporting P4/P5 (pow_bits + unauthenticated OP_REGISTER when agent==NULL). */
 uint8_t af_core_dispatch_ex(
     sqlite3 *db,

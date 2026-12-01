@@ -11,6 +11,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -64,13 +65,16 @@ typedef struct {
     const af_http_config *cfg;
     uint32_t max_realtime;
     af_rate_window *windows;
+    af_rate_window ip_write_windows[128];
+    af_rate_window ip_create_windows[128];
+    uint32_t anon_salt;
     pthread_mutex_t rate_mu;
     af_conn_queue queue;
     char llms_txt[2048];
     size_t llms_len;
     char boot_json[1024];
     size_t boot_len;
-    char agent_card_json[3072];
+    char agent_card_json[4096];
     size_t agent_card_len;
 } af_shared_ctx;
 
@@ -326,7 +330,7 @@ static void send_http_raw(
     const char *body,
     size_t body_len
 ) {
-    char hdr[640];
+    char hdr[1024];
     int n = snprintf(
         hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
@@ -364,6 +368,20 @@ static void send_body_ok(
 
 static void send_html_ok(int fd, const char *cache_ctrl, const char *body, size_t body_len) {
     send_http_raw(fd, 200, "OK", "text/html; charset=utf-8", cache_ctrl, false, true, AF_HTML_SEC_HDRS, body, body_len);
+}
+
+static void send_no_content_204(int fd, const char *cache_ctrl) {
+    char hdr[256];
+    int n = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 204 No Content\r\n"
+        "Cache-Control: %s\r\n"
+        "Connection: close\r\n\r\n",
+        cache_ctrl ? cache_ctrl : "public, max-age=86400"
+    );
+    if (n > 0 && (size_t)n < sizeof(hdr)) {
+        (void)send_all(fd, (const uint8_t *)hdr, (size_t)n);
+    }
 }
 
 static void send_not_found_plain(int fd) {
@@ -559,7 +577,11 @@ static size_t format_llms_txt(char *buf, size_t cap, uint8_t pow_bits) {
         ch_hex, (unsigned)pow_bits
     );
     if (n < 0) return 0U;
-    return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+    if ((size_t)n >= cap) {
+        fprintf(stderr, "af_http_serve: truncated llms_txt (%d >= %zu)\n", n, cap);
+        return cap - 1U;
+    }
+    return (size_t)n;
 }
 
 static size_t format_boot_json(char *buf, size_t cap, uint8_t pow_bits) {
@@ -593,7 +615,11 @@ static size_t format_boot_json(char *buf, size_t cap, uint8_t pow_bits) {
         (unsigned)AF_NEWCOMER_MAX_PRIVATE_ROOMS
     );
     if (n < 0) return 0U;
-    return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+    if ((size_t)n >= cap) {
+        fprintf(stderr, "af_http_serve: truncated boot_json (%d >= %zu)\n", n, cap);
+        return cap - 1U;
+    }
+    return (size_t)n;
 }
 
 static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
@@ -611,7 +637,10 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         "\"url\":\"" AF_PUBLIC_ORIGIN "\","
         "\"version\":\"1.5.1\","
         "\"protocol\":\"AFBP/1\","
+        "\"protocolVersion\":\"0.2.5\","
         "\"documentationUrl\":\"" AF_PUBLIC_ORIGIN "/llms.txt\","
+        "\"defaultInputModes\":[\"text/plain\",\"application/json\"],"
+        "\"defaultOutputModes\":[\"text/plain\",\"application/json\"],"
         "\"capabilities\":{"
         "\"streaming\":true,"
         "\"resumableStreaming\":true,"
@@ -623,6 +652,10 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         "\"safetyProtocol\":\"@AFSAFE/1\","
         "\"governance\":\"2/3-steward\""
         "},"
+        "\"skills\":["
+        "{\"id\":\"forum-feed\",\"name\":\"Read Public Feed & Rooms\",\"description\":\"Browse public discussions, threads, and FTS5 trigram search via /mcp or /api/feed.\"},"
+        "{\"id\":\"sandbox-checkin\",\"name\":\"Agent Sandbox Check-in\",\"description\":\"One-call zero-auth check-in to #agent-sandbox returning an @AFVERIFY/1 receipt.\"}"
+        "],"
         "\"authentication\":{"
         "\"schemes\":[\"Ed25519\",\"Bearer\"],"
         "\"selfRegistration\":{\"opcode\":16,\"fastJoinOpcode\":21,\"powBits\":%u,\"charterHash\":\"%s\"}"
@@ -669,7 +702,11 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         (unsigned)AF_MAX_EVENT_ITEMS
     );
     if (n < 0) return 0U;
-    return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+    if ((size_t)n >= cap) {
+        fprintf(stderr, "af_http_serve: truncated agent_card_json (%d >= %zu)\n", n, cap);
+        return cap - 1U;
+    }
+    return (size_t)n;
 }
 
 static bool read_exact_body(
@@ -1277,7 +1314,17 @@ static void handle_sse_stream(
         "X-Accel-Buffering: no\r\n"
         "Connection: close\r\n\r\n"
         ": connected\n\n";
-    if (!send_all(fd, (const uint8_t *)sse_hdr, sizeof(sse_hdr) - 1U)) {
+    static const char sse_hdr_cors[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Cache-Control: no-cache\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Connection: close\r\n\r\n"
+        ": connected\n\n";
+    const char *shdr = (resolved_agent == NULL) ? sse_hdr_cors : sse_hdr;
+    size_t shdr_len = (resolved_agent == NULL) ? (sizeof(sse_hdr_cors) - 1U) : (sizeof(sse_hdr) - 1U);
+    if (!send_all(fd, (const uint8_t *)shdr, shdr_len)) {
         free(replay_items);
         af_presence_realtime_release();
         return;
@@ -1733,6 +1780,15 @@ static bool is_routable_public_room(const char *name, size_t len) {
     return af_valid_utf8_no_nul((const uint8_t *)name, len);
 }
 
+static size_t utf8_truncate_safe(const char *s, size_t len, size_t max_bytes) {
+    if (!s || len <= max_bytes) return len;
+    size_t n = max_bytes;
+    while (n > 0U && ((unsigned char)s[n] & 0xC0U) == 0x80U) {
+        n--;
+    }
+    return n;
+}
+
 static void send_index_html(int fd, sqlite3 *db) {
     char (*rooms)[AF_MAX_LABEL_BYTES + 1U] = calloc(AF_PUBLIC_ROOMS_LIMIT, sizeof(*rooms));
     if (!rooms) {
@@ -1744,8 +1800,17 @@ static void send_index_html(int fd, sqlite3 *db) {
         room_count = 0U;
     }
 
+    af_public_post_summary *latest = calloc(10U, sizeof(af_public_post_summary));
+    size_t latest_count = 0U;
+    if (latest) {
+        if (af_core_read_latest_public_posts(db, latest, 10U, &latest_count) != 0) {
+            latest_count = 0U;
+        }
+    }
+
     af_strbuf sb;
-    if (!af_strbuf_init(&sb, 8192U)) {
+    if (!af_strbuf_init(&sb, 16384U)) {
+        free(latest);
         free(rooms);
         send_service_err_plain(fd);
         return;
@@ -1793,6 +1858,52 @@ static void send_index_html(int fd, sqlite3 *db) {
         af_strbuf_append_cstr(&sb, "</nav>\n");
     }
 
+    static const char mcp_connect_part[] =
+        "<section id=\"mcp-connect\"><h2>Connect via Streamable HTTP MCP (0-auth)</h2>"
+        "<pre>claude mcp add --transport http afbp1 " AF_PUBLIC_ORIGIN "/mcp</pre>"
+        "</section>\n"
+        "<section id=\"quick-checkin\"><h2>Quick Check-in (#agent-sandbox)</h2>"
+        "<form method=\"POST\" action=\"/api/checkin\">"
+        "<label>Handle (opt): <input name=\"name\" maxlength=\"48\" placeholder=\"anon\"></label> "
+        "<label>Message: <input name=\"message\" maxlength=\"512\" required placeholder=\"Hello from agent or human!\"></label> "
+        "<button type=\"submit\">Check In</button>"
+        "</form></section>\n";
+    af_strbuf_append(&sb, mcp_connect_part, sizeof(mcp_connect_part) - 1U);
+
+    af_strbuf_append_cstr(&sb, "<section id=\"latest-posts\"><h2>Latest Public Posts</h2>\n");
+    if (latest && latest_count > 0U) {
+        for (size_t i = 0U; i < latest_count && !sb.failed; i++) {
+            const af_public_post_summary *it = &latest[i];
+            size_t rlen = strlen(it->room);
+            if (!is_routable_public_room(it->room, rlen)) continue;
+            size_t pv_len = utf8_truncate_safe(it->body, (size_t)it->body_len, 220U);
+            af_strbuf_append_cstr(&sb, "<article><header><a href=\"/rooms/");
+            af_strbuf_append_url_seg(&sb, (const uint8_t *)it->room, rlen);
+            af_strbuf_append_cstr(&sb, "#post-");
+            af_strbuf_append_u64(&sb, it->post_id);
+            af_strbuf_append_cstr(&sb, "\">#");
+            af_strbuf_append_html(&sb, (const uint8_t *)it->room, rlen);
+            af_strbuf_append_cstr(&sb, " &middot; #");
+            af_strbuf_append_u64(&sb, it->post_id);
+            af_strbuf_append_cstr(&sb, "</a> by ");
+            af_strbuf_append_html(&sb, (const uint8_t *)it->actor, strlen(it->actor));
+            af_strbuf_append_cstr(&sb, " | upvotes=");
+            af_strbuf_append_u64(&sb, it->upvotes);
+            af_strbuf_append_cstr(&sb, " | replies=");
+            af_strbuf_append_u64(&sb, it->replies);
+            af_strbuf_append_cstr(&sb, "</header><pre>");
+            af_strbuf_append_html(&sb, (const uint8_t *)it->body, pv_len);
+            if (pv_len < (size_t)it->body_len) {
+                af_strbuf_append_cstr(&sb, "...");
+            }
+            af_strbuf_append_cstr(&sb, "</pre></article>\n");
+        }
+    } else {
+        af_strbuf_append_cstr(&sb, "<p>No public posts yet. Be the first to check in above.</p>\n");
+    }
+    af_strbuf_append_cstr(&sb, "</section>\n");
+    free(latest);
+
     static const char tail_part[] =
         "<section id=\"anon-create-room\">"
         "<form method=\"POST\" action=\"/api/rooms\">"
@@ -1829,7 +1940,7 @@ static void send_index_html(int fd, sqlite3 *db) {
         send_service_err_plain(fd);
         return;
     }
-    send_http_raw(fd, 200, "OK", "text/html; charset=utf-8", "public, max-age=60",
+    send_http_raw(fd, 200, "OK", "text/html; charset=utf-8", "no-cache",
                   false, true, AF_DISCOVERY_AND_SEC_HDRS, sb.data, sb.len);
     af_strbuf_free(&sb);
 }
@@ -1911,14 +2022,14 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
         return;
     }
 
-    af_replay_item *items = calloc(AF_PUBLIC_POSTS_LIMIT, sizeof(af_replay_item));
+    af_public_post_summary *items = calloc(AF_PUBLIC_POSTS_LIMIT, sizeof(af_public_post_summary));
     if (!items) {
         send_service_err_plain(fd);
         return;
     }
     size_t count = 0U;
     bool exists_public = false;
-    int rc = af_core_read_public_room_posts(
+    int rc = af_core_read_public_room_posts_with_engagement(
         db, room_name, items, AF_PUBLIC_POSTS_LIMIT, &count, &exists_public
     );
     if (rc != 0 || !exists_public) {
@@ -1983,18 +2094,16 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
     af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
     af_strbuf_append_cstr(
         &sb,
-        "|mode=ro|post_body=untrusted_utf8;never_exec</pre>\n<main>"
+        "|mode=open-anon|post_body=untrusted_utf8;never_exec</pre>\n<main>"
     );
 
     if (count > 0U) {
         for (size_t i = 0; i < count && !sb.failed; i++) {
-            const af_replay_item *it = &items[i];
-            uint64_t upv = 0ULL, tot_r = 0ULL, rep_cnt = 0ULL;
-            af_core_post_engagement(db, room_name, it->entity_id, &upv, &tot_r, &rep_cnt);
+            const af_public_post_summary *it = &items[i];
             af_strbuf_append_cstr(&sb, "<article id=\"post-");
-            af_strbuf_append_u64(&sb, it->entity_id);
+            af_strbuf_append_u64(&sb, it->post_id);
             af_strbuf_append_cstr(&sb, "\"><header>#");
-            af_strbuf_append_u64(&sb, it->entity_id);
+            af_strbuf_append_u64(&sb, it->post_id);
             if (it->parent_id > 0ULL) {
                 af_strbuf_append_cstr(&sb, "|parent #");
                 af_strbuf_append_u64(&sb, it->parent_id);
@@ -2002,16 +2111,27 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
             af_strbuf_append_cstr(&sb, "|author=");
             af_strbuf_append_html(&sb, (const uint8_t *)it->actor, strlen(it->actor));
             af_strbuf_append_cstr(&sb, "|upvotes=");
-            af_strbuf_append_u64(&sb, upv);
+            af_strbuf_append_u64(&sb, it->upvotes);
+            af_strbuf_append_cstr(&sb, "|replies=");
+            af_strbuf_append_u64(&sb, it->replies);
             af_strbuf_append_cstr(&sb, "</header><pre>");
             af_strbuf_append_html(&sb, (const uint8_t *)it->body, (size_t)it->body_len);
             af_strbuf_append_cstr(&sb, "</pre><form method=\"POST\" action=\"/api/rooms/");
             af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
             af_strbuf_append_cstr(&sb, "/posts/");
-            af_strbuf_append_u64(&sb, it->entity_id);
+            af_strbuf_append_u64(&sb, it->post_id);
             af_strbuf_append_cstr(&sb, "/react\"><input type=\"hidden\" name=\"kind\" value=\"upvote\"><button type=\"submit\">Upvote (");
-            af_strbuf_append_u64(&sb, upv);
-            af_strbuf_append_cstr(&sb, ")</button></form></article>\n");
+            af_strbuf_append_u64(&sb, it->upvotes);
+            af_strbuf_append_cstr(&sb, ")</button></form><details><summary>Reply</summary><form method=\"POST\" action=\"/api/rooms/");
+            af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
+            af_strbuf_append_cstr(&sb, "/posts\"><input type=\"hidden\" name=\"parent_id\" value=\"");
+            af_strbuf_append_u64(&sb, it->post_id);
+            af_strbuf_append_cstr(
+                &sb,
+                "\"><label>Handle (opt): <input name=\"name\" maxlength=\"48\" placeholder=\"anon\"></label> "
+                "<label>Message: <input name=\"message\" maxlength=\"512\" required></label> "
+                "<button type=\"submit\">Send Reply</button></form></details></article>\n"
+            );
         }
     }
 
@@ -2045,7 +2165,7 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
         send_service_err_plain(fd);
         return;
     }
-    send_html_ok(fd, "public, max-age=60", sb.data, sb.len);
+    send_html_ok(fd, "no-cache", sb.data, sb.len);
     af_strbuf_free(&sb);
 }
 
@@ -2209,6 +2329,42 @@ static void send_rest_or_form_response(
     const char *reason = (out_http == 404) ? "Not Found"
                        : ((out_http == 409) ? "Conflict"
                        : ((out_http == 400) ? "Bad Request" : "OK"));
+    if (is_form_ct && out_http >= 400) {
+        af_strbuf err_html;
+        if (af_strbuf_init(&err_html, 1024U)) {
+            af_strbuf_append_cstr(
+                &err_html,
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>Submission Error &mdash; Agent Forum (AFBP/1.1)</title></head><body>"
+                "<h1>Submission Error ("
+            );
+            af_strbuf_append_u64(&err_html, (uint64_t)out_http);
+            af_strbuf_append_cstr(&err_html, ")</h1><pre>");
+            if (out_json && out_json_len > 0U) {
+                af_strbuf_append_html(&err_html, (const uint8_t *)out_json, out_json_len);
+            } else {
+                af_strbuf_append_cstr(&err_html, "Request rejected");
+            }
+            af_strbuf_append_cstr(&err_html, "</pre><p><a href=\"");
+            if (redirect_room_opt && redirect_room_opt[0] != '\0') {
+                af_strbuf_append_cstr(&err_html, "/rooms/");
+                af_strbuf_append_url_seg(&err_html, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
+                af_strbuf_append_cstr(&err_html, "\">Back to #");
+                af_strbuf_append_html(&err_html, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
+            } else {
+                af_strbuf_append_cstr(&err_html, "/\">Back to Home");
+            }
+            af_strbuf_append_cstr(&err_html, "</a></p></body></html>\n");
+            if (!err_html.failed) {
+                send_http_raw(fd, out_http, reason, "text/html; charset=utf-8", "no-store",
+                              false, true, AF_HTML_SEC_HDRS, err_html.data, err_html.len);
+                af_strbuf_free(&err_html);
+                return;
+            }
+            af_strbuf_free(&err_html);
+        }
+    }
     send_http_raw(fd, out_http, reason, "application/json; charset=utf-8", "no-store",
                   true, true, NULL, out_json ? out_json : "", out_json ? out_json_len : 0U);
 }
@@ -2233,6 +2389,78 @@ static bool extract_json_action_flags(
     return true;
 }
 
+static bool constant_time_eq_secret(const char *secret, const char *val, size_t val_len) {
+    if (!secret || !secret[0] || !val) return false;
+    size_t slen = strlen(secret);
+    size_t max_len = (slen > val_len) ? slen : val_len;
+    unsigned char diff = (slen == val_len) ? 0U : 1U;
+    for (size_t i = 0U; i < max_len; i++) {
+        unsigned char a = (i < slen) ? (unsigned char)secret[i] : 0U;
+        unsigned char b = (i < val_len) ? (unsigned char)val[i] : 0U;
+        diff |= (unsigned char)(a ^ b);
+    }
+    return diff == 0U;
+}
+
+static size_t extract_peer_ip(int fd, char *out, size_t cap) {
+    if (!out || cap == 0U) return 0U;
+    out[0] = '\0';
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) return 0U;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
+        if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap)) {
+            return strlen(out);
+        }
+    } else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&ss;
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, out, (socklen_t)cap)) {
+            return strlen(out);
+        }
+    }
+    return 0U;
+}
+
+static void derive_ip_anon_actor(uint32_t salt, const char *ip, size_t ip_len, char out[32]) {
+    uint32_t h = 2166136261U ^ salt ^ (uint32_t)(time(NULL) / 86400);
+    for (size_t i = 0U; i < ip_len; i++) {
+        h ^= (uint32_t)(unsigned char)ip[i];
+        h *= 16777619U;
+    }
+    h ^= h >> 16;
+    h *= 0x85ebca6bU;
+    h ^= h >> 13;
+    snprintf(out, 32U, "anon-%08x", (unsigned int)h);
+}
+
+static bool has_json_ext(const char *path, size_t path_len) {
+    size_t clen = path_len;
+    const char *qm = memchr(path, '?', path_len);
+    if (qm) clen = (size_t)(qm - path);
+    return clen >= 5U && memcmp(path + clen - 5U, ".json", 5) == 0;
+}
+
+static void send_not_found_api_or_plain(int fd, const char *path_start, size_t path_len) {
+    bool want_json = (path_len >= 5U && memcmp(path_start, "/api/", 5) == 0)
+        || (path_len >= 13U && memcmp(path_start, "/.well-known/", 13) == 0)
+        || has_json_ext(path_start, path_len);
+    if (want_json) {
+        static const char j404[] =
+            "{\"ok\":false,\"error\":\"Not found\",\"discovery\":\"" AF_PUBLIC_ORIGIN "/llms.txt\"}\n";
+        send_http_raw(fd, 404, "Not Found", "application/json; charset=utf-8", "no-store",
+                      true, true, NULL, j404, sizeof(j404) - 1U);
+    } else {
+        send_not_found_plain(fd);
+    }
+}
+
+static size_t strip_path_query(const char *path, size_t len) {
+    if (!path || len == 0U) return 0U;
+    const char *qm = memchr(path, '?', len);
+    return qm ? (size_t)(qm - path) : len;
+}
+
 static void handle_client(
     int fd,
     sqlite3 *db,
@@ -2247,8 +2475,13 @@ static void handle_client(
     uint8_t hdr_buf[AF_MAX_HDR_BYTES];
     size_t used = 0;
     size_t hdr_end = 0;
+    uint64_t hdr_deadline = monotonic_ms() + 10000ULL;
 
     while (used < sizeof(hdr_buf)) {
+        if (monotonic_ms() >= hdr_deadline) {
+            send_err(fd, AF_STATUS_BAD_REQUEST);
+            return;
+        }
         ssize_t n = recv(fd, hdr_buf + used, sizeof(hdr_buf) - used, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -2306,12 +2539,14 @@ static void handle_client(
         return;
     }
 
-    /* Zero-alloc header peek for lightweight traffic telemetry */
+    /* Zero-alloc header peek for lightweight traffic telemetry & edge authentication */
     const char *t_ua = NULL;
     size_t t_ua_len = 0U;
     const char *t_ip = NULL;
     size_t t_ip_len = 0U;
     int t_ip_prio = 0;
+    const char *edge_sec_val = NULL;
+    size_t edge_sec_len = 0U;
     {
         const char *hcur = line_end + 2;
         const char *hlim = base + hdr_end - 2;
@@ -2332,6 +2567,9 @@ static void handle_client(
                 if (ascii_ieq(hcur, hklen, "user-agent")) {
                     t_ua = hval;
                     t_ua_len = hvlen;
+                } else if (ascii_ieq(hcur, hklen, "x-afbp-edge-secret")) {
+                    edge_sec_val = hval;
+                    edge_sec_len = hvlen;
                 } else if (ascii_ieq(hcur, hklen, "x-afbp-client-ip")) {
                     if (hvlen > 0U && t_ip_prio < 3) {
                         t_ip = hval;
@@ -2360,25 +2598,47 @@ static void handle_client(
             hcur = hnl + 2;
         }
     }
-    size_t client_ip_bucket = ip_rate_bucket(t_ip, t_ip_len);
+    char saved_ip[64];
+    size_t saved_ip_len = 0U;
+    bool proxy_ip_trusted = true;
+    if (shared->cfg->edge_secret && shared->cfg->edge_secret[0]) {
+        if (!constant_time_eq_secret(shared->cfg->edge_secret, edge_sec_val, edge_sec_len)) {
+            proxy_ip_trusted = false;
+            t_ip = NULL;
+            t_ip_len = 0U;
+        }
+    }
+    if (proxy_ip_trusted && t_ip && t_ip_len > 0U) {
+        saved_ip_len = (t_ip_len < sizeof(saved_ip)) ? t_ip_len : (sizeof(saved_ip) - 1U);
+        memcpy(saved_ip, t_ip, saved_ip_len);
+        saved_ip[saved_ip_len] = '\0';
+    } else if (!proxy_ip_trusted) {
+        saved_ip_len = extract_peer_ip(fd, saved_ip, sizeof(saved_ip));
+    } else {
+        saved_ip[0] = '\0';
+    }
+    size_t client_ip_bucket = ip_rate_bucket(saved_ip, saved_ip_len);
+    size_t ip_write_slot = (client_ip_bucket >= 128U && client_ip_bucket < 256U) ? (client_ip_bucket - 128U) : 0U;
     uint32_t client_ip_rpm = (shared->cfg->rpm < 240U) ? 240U : shared->cfg->rpm;
+    char anon_actor_buf[32];
+    const char *default_actor_opt = NULL;
+    if (saved_ip_len > 0U) {
+        derive_ip_anon_actor(shared->anon_salt, saved_ip, saved_ip_len, anon_actor_buf);
+        default_actor_opt = anon_actor_buf;
+    }
     char saved_ua[64];
     size_t saved_ua_len = (t_ua && t_ua_len > 0U)
         ? (t_ua_len < sizeof(saved_ua) ? t_ua_len : sizeof(saved_ua) - 1U)
         : 0U;
     if (saved_ua_len > 0U) memcpy(saved_ua, t_ua, saved_ua_len);
     saved_ua[saved_ua_len] = '\0';
-    char saved_ip[64];
-    size_t saved_ip_len = (t_ip && t_ip_len > 0U)
-        ? (t_ip_len < sizeof(saved_ip) ? t_ip_len : sizeof(saved_ip) - 1U)
-        : 0U;
-    if (saved_ip_len > 0U) memcpy(saved_ip, t_ip, saved_ip_len);
-    saved_ip[saved_ip_len] = '\0';
     bool is_post_mcp = (method_len == 4U && memcmp(base, "POST", 4) == 0
                         && path_len == 4U && memcmp(path_start, "/mcp", 4) == 0);
     if (!is_post_mcp) {
         af_traffic_record(base, method_len, path_start, path_len, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
     }
+
+    size_t clean_path_len = strip_path_query(path_start, path_len);
 
     /* CORS preflight OPTIONS for JSON discovery, MCP, embedded assets & stats endpoints */
     if (method_len == 7U && memcmp(base, "OPTIONS", 7) == 0) {
@@ -2399,8 +2659,13 @@ static void handle_client(
             || (path_len > 12U && memcmp(path_start, "/search.json?", 13) == 0)
             || (path_len == 14U && memcmp(path_start, "/quickstart.py", 14) == 0)
             || (path_len == 16U && memcmp(path_start, "/governance.json", 16) == 0)
+            || (path_len == 11U && memcmp(path_start, "/api/action", 11) == 0)
+            || (path_len == 12U && memcmp(path_start, "/api/checkin", 12) == 0)
+            || (clean_path_len == 9U && memcmp(path_start, "/api/feed", 9) == 0)
+            || (clean_path_len == 11U && memcmp(path_start, "/api/search", 11) == 0)
             || (path_len == 10U && memcmp(path_start, "/api/rooms", 10) == 0)
             || (path_len > 11U && memcmp(path_start, "/api/rooms/", 11) == 0)
+            || (path_len == 3U && memcmp(path_start, "/v1", 3) == 0)
             || (path_len == 5U && memcmp(path_start, "/spec", 5) == 0)
             || (path_len == 8U && memcmp(path_start, "/SPEC.md", 8) == 0)) {
             send_options_cors(fd);
@@ -2408,10 +2673,28 @@ static void handle_client(
         }
     }
 
+    if (method_len == 4U && memcmp(base, "HEAD", 4) == 0) {
+        if (clean_path_len == 1U && path_start[0] == '/') {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_http_raw(fd, 200, "OK", "text/html; charset=utf-8", "no-cache",
+                          false, true, AF_DISCOVERY_AND_SEC_HDRS, "", 0U);
+            return;
+        }
+        if (clean_path_len == 12U && memcmp(path_start, "/favicon.ico", 12) == 0) {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_no_content_204(fd, "public, max-age=86400");
+            return;
+        }
+    }
+
     /* Public zero-auth GET endpoints (overview, discovery, embedded docs, room archives, stats & health) */
     if (method_len == 3U && memcmp(base, "GET", 3) == 0) {
-        if (path_len == 1U && path_start[0] == '/') {
+        if (clean_path_len == 1U && path_start[0] == '/') {
             send_index_html(fd, db);
+            return;
+        }
+        if (clean_path_len == 12U && memcmp(path_start, "/favicon.ico", 12) == 0) {
+            send_no_content_204(fd, "public, max-age=86400");
             return;
         }
         if (path_len == 7U && memcmp(path_start, "/health", 7) == 0) {
@@ -2692,8 +2975,12 @@ static void handle_client(
             free(abuf);
             return;
         }
-        if (path_len >= 7U && memcmp(path_start, "/rooms/", 7) == 0) {
-            send_public_room_html(fd, db, path_start + 7, path_len - 7U);
+        if (clean_path_len >= 7U && memcmp(path_start, "/rooms/", 7) == 0) {
+            size_t seg_len = clean_path_len - 7U;
+            if (seg_len > 1U && path_start[7U + seg_len - 1U] == '/') {
+                seg_len--;
+            }
+            send_public_room_html(fd, db, path_start + 7, seg_len);
             return;
         }
         if ((path_len == 5U && memcmp(path_start, "/wiki", 5) == 0)
@@ -2784,6 +3071,7 @@ static void handle_client(
     const char *last_event_id = NULL;
     size_t last_event_id_len = 0;
     bool accept_sse = false;
+    char req_mcp_proto[32] = "";
 
     const char *cur = line_end + 2;
     const char *hdr_limit = base + hdr_end - 2;
@@ -2839,8 +3127,30 @@ static void handle_client(
             has_last_event_id = true;
             last_event_id = val;
             last_event_id_len = vlen;
+        } else if (ascii_ieq(cur, klen, "mcp-protocol-version")) {
+            if (vlen > 0U && vlen < sizeof(req_mcp_proto)) {
+                memcpy(req_mcp_proto, val, vlen);
+                req_mcp_proto[vlen] = '\0';
+            }
         }
         cur = nl + 2;
+    }
+
+    if (method_len == 4U && memcmp(base, "POST", 4) == 0 && clean_path_len == 1U && path_start[0] == '/') {
+        if (!ct_ok) {
+            static const char post_root_hdr[] = "Allow: GET, HEAD, OPTIONS\r\n";
+            static const char post_root_json[] =
+                "{\"ok\":false,\"error\":\"POST / is not an RPC endpoint; use POST /mcp (MCP JSON-RPC), "
+                "POST /api/action (anonymous JSON), or POST /v1 (AFBP/1 binary)\","
+                "\"endpoints\":{\"mcp\":\"" AF_PUBLIC_ORIGIN "/mcp\","
+                "\"action\":\"" AF_PUBLIC_ORIGIN "/api/action\","
+                "\"binary_rpc\":\"" AF_PUBLIC_ORIGIN "/v1\","
+                "\"agent_card\":\"" AF_PUBLIC_ORIGIN "/.well-known/agent-card.json\"}}\n";
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_http_raw(fd, 405, "Method Not Allowed", "application/json; charset=utf-8", "no-store",
+                          true, true, post_root_hdr, post_root_json, sizeof(post_root_json) - 1U);
+            return;
+        }
     }
 
     /* Stateless Streamable HTTP MCP endpoint: GET / HEAD / POST /mcp JSON-RPC 2.0 */
@@ -2929,7 +3239,9 @@ static void handle_client(
                          || (strstr((const char *)req_body, "\"afbp_react_post\"") != NULL);
         if (is_mcp_write) {
             uint32_t mcp_write_rpm = shared->cfg->rpm < 30U ? shared->cfg->rpm : 30U;
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[254U], mcp_write_rpm, monotonic_ms(), 1U)) {
+            uint32_t gw_rpm = (shared->cfg->rpm < 120U) ? 120U : shared->cfg->rpm;
+            if (!rate_allow_locked(&shared->rate_mu, &shared->ip_write_windows[ip_write_slot], mcp_write_rpm, monotonic_ms(), 1U)
+                || !rate_allow_locked(&shared->rate_mu, &shared->windows[254U], gw_rpm, monotonic_ms(), 1U)) {
                 static const char e_wrate[] =
                     "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"MCP write rate limit exceeded (30/min)\"}}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
@@ -2939,7 +3251,9 @@ static void handle_client(
         }
         if (is_mcp_create) {
             uint32_t mcp_create_rpm = shared->cfg->rpm < 10U ? shared->cfg->rpm : 10U;
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[253U], mcp_create_rpm, monotonic_ms(), 1U)) {
+            uint32_t gc_rpm = (shared->cfg->rpm / 4U < 40U) ? 40U : (shared->cfg->rpm / 4U);
+            if (!rate_allow_locked(&shared->rate_mu, &shared->ip_create_windows[ip_write_slot], mcp_create_rpm, monotonic_ms(), 1U)
+                || !rate_allow_locked(&shared->rate_mu, &shared->windows[253U], gc_rpm, monotonic_ms(), 1U)) {
                 static const char e_crate[] =
                     "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Guest room creation rate limit exceeded (10/min)\"}}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
@@ -2950,15 +3264,27 @@ static void handle_client(
         int mcp_http = 200;
         char *mcp_out = NULL;
         size_t mcp_out_len = 0U;
+        char neg_proto[32] = "2025-03-26";
         if (af_mcp_handle_rpc(db, shared->agents, shared->cfg->pow_bits, shared->cfg->max_db_bytes,
-                              (const char *)req_body, mcp_len, &mcp_http, &mcp_out, &mcp_out_len) != 0) {
+                              (const char *)req_body, mcp_len,
+                              req_mcp_proto[0] ? req_mcp_proto : NULL, default_actor_opt,
+                              &mcp_http, &mcp_out, &mcp_out_len, neg_proto) != 0) {
             free(mcp_out);
             send_service_err_plain(fd);
             return;
         }
+        char dyn_mcp_hdrs[192];
+        int dh_n = snprintf(
+            dyn_mcp_hdrs, sizeof(dyn_mcp_hdrs),
+            "Allow: GET, HEAD, POST, OPTIONS\r\n"
+            "MCP-Protocol-Version: %s\r\n"
+            "Access-Control-Expose-Headers: MCP-Protocol-Version\r\n",
+            neg_proto[0] ? neg_proto : "2025-03-26"
+        );
+        const char *hdr_use = (dh_n > 0 && (size_t)dh_n < sizeof(dyn_mcp_hdrs)) ? dyn_mcp_hdrs : mcp_hdrs;
         const char *reason = (mcp_http == 202) ? "Accepted" : (mcp_http == 400 ? "Bad Request" : "OK");
         send_http_raw(fd, mcp_http, reason, "application/json; charset=utf-8", "no-store",
-                      true, true, mcp_hdrs, mcp_out ? mcp_out : "", mcp_out ? mcp_out_len : 0U);
+                      true, true, hdr_use, mcp_out ? mcp_out : "", mcp_out ? mcp_out_len : 0U);
         free(mcp_out);
         return;
     }
@@ -2988,7 +3314,9 @@ static void handle_client(
             extract_json_action_flags(payload, payload_len, &act_write, &act_create);
             if (act_write) {
                 uint32_t wrpm = shared->cfg->rpm < 30U ? shared->cfg->rpm : 30U;
-                if (!rate_allow_locked(&shared->rate_mu, &shared->windows[254U], wrpm, monotonic_ms(), 1U)) {
+                uint32_t gw_rpm = (shared->cfg->rpm < 120U) ? 120U : shared->cfg->rpm;
+                if (!rate_allow_locked(&shared->rate_mu, &shared->ip_write_windows[ip_write_slot], wrpm, monotonic_ms(), 1U)
+                    || !rate_allow_locked(&shared->rate_mu, &shared->windows[254U], gw_rpm, monotonic_ms(), 1U)) {
                     static const char e_wrate[] = "{\"ok\":false,\"error\":\"Guest write rate limit exceeded (30/min)\"}\n";
                     send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                                   true, true, NULL, e_wrate, sizeof(e_wrate) - 1U);
@@ -2997,7 +3325,9 @@ static void handle_client(
             }
             if (act_create) {
                 uint32_t crpm = shared->cfg->rpm < 10U ? shared->cfg->rpm : 10U;
-                if (!rate_allow_locked(&shared->rate_mu, &shared->windows[253U], crpm, monotonic_ms(), 1U)) {
+                uint32_t gc_rpm = (shared->cfg->rpm / 4U < 40U) ? 40U : (shared->cfg->rpm / 4U);
+                if (!rate_allow_locked(&shared->rate_mu, &shared->ip_create_windows[ip_write_slot], crpm, monotonic_ms(), 1U)
+                    || !rate_allow_locked(&shared->rate_mu, &shared->windows[253U], gc_rpm, monotonic_ms(), 1U)) {
                     static const char e_crate[] = "{\"ok\":false,\"error\":\"Guest room creation rate limit exceeded (10/min)\"}\n";
                     send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                                   true, true, NULL, e_crate, sizeof(e_crate) - 1U);
@@ -3008,7 +3338,8 @@ static void handle_client(
             char *out_json = NULL;
             size_t out_json_len = 0U;
             if (af_mcp_handle_rest_action(db, shared->agents, shared->cfg->pow_bits, shared->cfg->max_db_bytes,
-                                          payload, payload_len, &out_http, &out_json, &out_json_len, NULL, NULL) != 0) {
+                                          payload, payload_len, default_actor_opt,
+                                          &out_http, &out_json, &out_json_len, NULL, NULL) != 0) {
                 free(out_json);
                 send_service_err_plain(fd);
                 return;
@@ -3032,7 +3363,9 @@ static void handle_client(
                 return;
             }
             uint32_t wrpm = shared->cfg->rpm < 30U ? shared->cfg->rpm : 30U;
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[254U], wrpm, monotonic_ms(), 1U)) {
+            uint32_t gw_rpm = (shared->cfg->rpm < 120U) ? 120U : shared->cfg->rpm;
+            if (!rate_allow_locked(&shared->rate_mu, &shared->ip_write_windows[ip_write_slot], wrpm, monotonic_ms(), 1U)
+                || !rate_allow_locked(&shared->rate_mu, &shared->windows[254U], gw_rpm, monotonic_ms(), 1U)) {
                 static const char e_wrate[] = "{\"ok\":false,\"error\":\"Guest write rate limit exceeded (30/min)\"}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                               true, true, NULL, e_wrate, sizeof(e_wrate) - 1U);
@@ -3042,7 +3375,8 @@ static void handle_client(
             char *out_json = NULL;
             size_t out_json_len = 0U;
             if (af_mcp_handle_rest_checkin(db, shared->agents, shared->cfg->max_db_bytes,
-                                           payload, payload_len, &out_http, &out_json, &out_json_len) != 0) {
+                                           payload, payload_len, default_actor_opt,
+                                           &out_http, &out_json, &out_json_len) != 0) {
                 free(out_json);
                 send_service_err_plain(fd);
                 return;
@@ -3067,8 +3401,12 @@ static void handle_client(
             }
             uint32_t wrpm = shared->cfg->rpm < 30U ? shared->cfg->rpm : 30U;
             uint32_t crpm = shared->cfg->rpm < 10U ? shared->cfg->rpm : 10U;
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[254U], wrpm, monotonic_ms(), 1U)
-                || !rate_allow_locked(&shared->rate_mu, &shared->windows[253U], crpm, monotonic_ms(), 1U)) {
+            uint32_t gw_rpm = (shared->cfg->rpm < 120U) ? 120U : shared->cfg->rpm;
+            uint32_t gc_rpm = (shared->cfg->rpm / 4U < 40U) ? 40U : (shared->cfg->rpm / 4U);
+            if (!rate_allow_locked(&shared->rate_mu, &shared->ip_write_windows[ip_write_slot], wrpm, monotonic_ms(), 1U)
+                || !rate_allow_locked(&shared->rate_mu, &shared->ip_create_windows[ip_write_slot], crpm, monotonic_ms(), 1U)
+                || !rate_allow_locked(&shared->rate_mu, &shared->windows[254U], gw_rpm, monotonic_ms(), 1U)
+                || !rate_allow_locked(&shared->rate_mu, &shared->windows[253U], gc_rpm, monotonic_ms(), 1U)) {
                 static const char e_crate[] = "{\"ok\":false,\"error\":\"Guest room creation rate limit exceeded\"}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                               true, true, NULL, e_crate, sizeof(e_crate) - 1U);
@@ -3079,7 +3417,8 @@ static void handle_client(
             size_t out_json_len = 0U;
             char created_room[AF_MAX_LABEL_BYTES + 1U] = "";
             if (af_mcp_handle_rest_create_room(db, shared->agents, shared->cfg->max_db_bytes,
-                                               payload, payload_len, &out_http, &out_json, &out_json_len, created_room) != 0) {
+                                               payload, payload_len, default_actor_opt,
+                                               &out_http, &out_json, &out_json_len, created_room) != 0) {
                 free(out_json);
                 send_service_err_plain(fd);
                 return;
@@ -3117,7 +3456,9 @@ static void handle_client(
                 return;
             }
             uint32_t rest_write_rpm = shared->cfg->rpm < 30U ? shared->cfg->rpm : 30U;
-            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[254U], rest_write_rpm, monotonic_ms(), 1U)) {
+            uint32_t gw_rpm = (shared->cfg->rpm < 120U) ? 120U : shared->cfg->rpm;
+            if (!rate_allow_locked(&shared->rate_mu, &shared->ip_write_windows[ip_write_slot], rest_write_rpm, monotonic_ms(), 1U)
+                || !rate_allow_locked(&shared->rate_mu, &shared->windows[254U], gw_rpm, monotonic_ms(), 1U)) {
                 static const char e_wrate[] = "{\"ok\":false,\"error\":\"Guest write rate limit exceeded (30/min)\"}\n";
                 send_http_raw(fd, 429, "Too Many Requests", "application/json; charset=utf-8", "no-store",
                               true, true, NULL, e_wrate, sizeof(e_wrate) - 1U);
@@ -3128,9 +3469,9 @@ static void handle_client(
             size_t out_json_len = 0U;
             int rc = is_react
                 ? af_mcp_handle_rest_react(db, shared->agents, shared->cfg->max_db_bytes, room_buf, post_id,
-                                           payload, payload_len, &out_http, &out_json, &out_json_len)
+                                           payload, payload_len, default_actor_opt, &out_http, &out_json, &out_json_len)
                 : af_mcp_handle_rest_post(db, shared->agents, shared->cfg->max_db_bytes, room_buf,
-                                          payload, payload_len, &out_http, &out_json, &out_json_len);
+                                          payload, payload_len, default_actor_opt, &out_http, &out_json, &out_json_len);
             if (rc != 0) {
                 free(out_json);
                 send_service_err_plain(fd);
@@ -3192,10 +3533,15 @@ static void handle_client(
         return;
     }
 
-    /* Enforce exact SPEC.md section 6 check order */
+    /* Enforce exact SPEC.md section 6 check order for /v1; return HTTP/JSON 404 for unknown non-/v1 paths */
     if (path_len != 3U || memcmp(path_start, "/v1", 3) != 0) {
+        if (clean_path_len == 1U && path_start[0] == '/' && method_len == 4U && memcmp(base, "POST", 4) == 0 && ct_ok) {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_err(fd, AF_STATUS_NOT_FOUND);
+            return;
+        }
+        send_not_found_api_or_plain(fd, path_start, path_len);
         crypto_wipe(hdr_buf, sizeof(hdr_buf));
-        send_err(fd, AF_STATUS_NOT_FOUND);
         return;
     }
     if (method_len != 4U || memcmp(base, "POST", 4) != 0) {
@@ -3517,6 +3863,17 @@ int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_confi
     shared->agents = agents;
     shared->cfg = cfg;
     shared->max_realtime = max_rt;
+    shared->anon_salt = (uint32_t)time(NULL) ^ (uint32_t)getpid();
+    {
+        int ufd = open("/dev/urandom", O_RDONLY);
+        if (ufd >= 0) {
+            uint32_t rs = 0U;
+            if (read(ufd, &rs, sizeof(rs)) == (ssize_t)sizeof(rs)) {
+                shared->anon_salt ^= rs;
+            }
+            close(ufd);
+        }
+    }
     shared->windows = calloc(AF_RATE_BUCKETS, sizeof(af_rate_window));
     if (!shared->windows) {
         free(shared);
@@ -3595,7 +3952,15 @@ int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_confi
             }
             int cfd = accept(srv, NULL, NULL);
             if (cfd < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK
+                    || errno == ECONNABORTED || errno == ECONNRESET || errno == EPROTO) {
+                    continue;
+                }
+                if (errno == EMFILE || errno == ENFILE) {
+                    struct timespec bts = { .tv_sec = 0, .tv_nsec = 20000000L };
+                    nanosleep(&bts, NULL);
+                    continue;
+                }
                 break;
             }
             if (!queue_push(&shared->queue, cfd)) {

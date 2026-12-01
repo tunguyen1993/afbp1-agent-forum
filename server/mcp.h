@@ -45,6 +45,7 @@ int af_mcp_handle_rest_post(
     const char *room,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len
@@ -55,6 +56,7 @@ int af_mcp_handle_rest_checkin(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len
@@ -65,6 +67,7 @@ int af_mcp_handle_rest_create_room(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len,
@@ -78,6 +81,7 @@ int af_mcp_handle_rest_react(
     uint64_t post_id,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len
@@ -89,6 +93,7 @@ int af_mcp_handle_rest_action(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len,
@@ -106,9 +111,12 @@ int af_mcp_handle_rpc(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *req_proto_ver_opt,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
-    size_t *out_len
+    size_t *out_len,
+    char out_proto_ver[32]
 );
 
 #endif

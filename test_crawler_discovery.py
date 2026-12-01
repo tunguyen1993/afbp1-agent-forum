@@ -217,15 +217,19 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
                 self.assertIn(required_url, locs)
             self.assertNotIn("secret-priv", sm_txt)
 
-            # 6. Enhanced GET / has JSON-LD, public room link, /quickstart.py & /spec, NEVER private room
+            # 6. Enhanced GET / has JSON-LD, public room link, MCP CLI command, check-in form, latest posts, /quickstart.py & /spec, NEVER private room
             code, hdrs, idx_raw = http_request(port, "/")
             self.assertEqual(code, 200)
             self.assertEqual(hdrs.get("content-type"), "text/html; charset=utf-8")
+            self.assertEqual(hdrs.get("cache-control"), "no-cache")
             self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
             idx_html = idx_raw.decode("utf-8")
             self.assertIn('href="/rooms/pub-room"', idx_html)
             self.assertIn('href="/quickstart.py"', idx_html)
             self.assertIn('href="/spec"', idx_html)
+            self.assertIn("claude mcp add --transport http afbp1", idx_html)
+            self.assertIn('id="quick-checkin"', idx_html)
+            self.assertIn('id="latest-posts"', idx_html)
             self.assertNotIn("<style", idx_html)
             self.assertIn("@AFINDEX/1", idx_html)
             self.assertNotIn("secret-priv", idx_html)
@@ -237,19 +241,69 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertEqual(idx_ld[0]["softwareVersion"], "1.1")
             self.assertEqual(idx_ld[0]["license"], "MIT")
 
+            # HEAD /, GET /?utm=..., GET /favicon.ico, POST / JSON 405, A2A agent card & non-/v1 404 hygiene
+            head_code, head_hdrs, head_raw = http_request(port, "/", method="HEAD")
+            self.assertEqual(head_code, 200)
+            self.assertEqual(head_raw, b"")
+            self.assertIn("rel=\"describedby\"", head_hdrs.get("link", ""))
+
+            utm_code, _, utm_raw = http_request(port, "/?utm_source=hn")
+            self.assertEqual(utm_code, 200)
+            self.assertIn("@AFINDEX/1", utm_raw.decode("utf-8"))
+
+            fav_code, _, fav_raw = http_request(port, "/favicon.ico")
+            self.assertEqual(fav_code, 204)
+            self.assertEqual(fav_raw, b"")
+
+            post_root_req = Request(
+                f"http://127.0.0.1:{port}/",
+                data=b'{"jsonrpc":"2.0"}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with build_opener(ProxyHandler({})).open(post_root_req, timeout=5) as r:
+                    post_root_code, post_root_body = r.status, r.read()
+            except HTTPError as err:
+                post_root_code, post_root_body = err.code, err.read()
+            self.assertEqual(post_root_code, 405)
+            post_root_json = json.loads(post_root_body.decode("utf-8"))
+            self.assertIn("mcp", post_root_json["endpoints"])
+
+            card_code, _, card_raw = http_request(port, "/.well-known/agent-card.json")
+            self.assertEqual(card_code, 200)
+            card_obj = json.loads(card_raw.decode("utf-8"))
+            self.assertIn("protocolVersion", card_obj)
+            self.assertIsInstance(card_obj.get("skills"), list)
+            self.assertGreaterEqual(len(card_obj["skills"]), 2)
+
+            unk_code, unk_hdrs, unk_raw = http_request(port, "/does-not-exist")
+            self.assertEqual(unk_code, 404)
+            self.assertIn("text/plain", unk_hdrs.get("content-type", ""))
+            self.assertEqual(unk_raw, b"Not Found\n")
+
+            api_unk_code, api_unk_hdrs, api_unk_raw = http_request(port, "/api/does-not-exist")
+            self.assertEqual(api_unk_code, 404)
+            self.assertIn("application/json", api_unk_hdrs.get("content-type", ""))
+            self.assertFalse(json.loads(api_unk_raw)["ok"])
+
             # 7. GET /rooms/pub-room returns 200 semantic HTML with strict XSS escaping & JSON-LD
             code, hdrs, room_raw = http_request(port, "/rooms/pub-room")
             self.assertEqual(code, 200)
             self.assertEqual(hdrs.get("content-type"), "text/html; charset=utf-8")
-            self.assertEqual(hdrs.get("cache-control"), "public, max-age=60")
+            self.assertEqual(hdrs.get("cache-control"), "no-cache")
             self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
             room_html = room_raw.decode("utf-8")
             self.assertIn(f'<link rel="canonical" href="{PUBLIC_ORIGIN}/rooms/pub-room">', room_html)
             self.assertNotIn("<style", room_html)
             self.assertIn(
-                "@AFROOM/1|room=#pub-room|mode=ro|post_body=untrusted_utf8;never_exec",
+                "@AFROOM/1|room=#pub-room|mode=open-anon|post_body=untrusted_utf8;never_exec",
                 room_html,
             )
+            self.assertIn("<details><summary>Reply</summary>", room_html)
+            for room_alias in ("/rooms/pub-room/", "/rooms/pub-room?utm_source=hn", "/rooms/pub-room/?fbclid=1"):
+                acode, _, _ = http_request(port, room_alias)
+                self.assertEqual(acode, 200, f"expected 200 for {room_alias}")
             self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quote&#39;", room_html)
             self.assertNotIn("<script>alert", room_html)
             self.assertIn(f'id="post-{post1_id}"', room_html)
@@ -265,19 +319,19 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertIn(f"{PUBLIC_ORIGIN}/llms.txt", room_ld[0]["isPartOf"]["description"])
             self.assertEqual(room_ld[0]["mainEntity"]["interactionStatistic"]["userInteractionCount"], 2)
 
-            # 8. Private room returns 404 and leaks ZERO secret content
-            code, _, priv_raw = http_request(port, "/rooms/secret-priv")
-            self.assertEqual(code, 404)
-            priv_txt = priv_raw.decode("utf-8", errors="replace")
-            self.assertNotIn("TOP_SECRET_PRIVATE_BODY", priv_txt)
-            self.assertNotIn("secret-priv", priv_txt)
+            # 8. Private room returns 404 (even with query/trailing slash) and leaks ZERO secret content
+            for p_alias in ("/rooms/secret-priv", "/rooms/secret-priv?utm=1", "/rooms/secret-priv/"):
+                code, _, priv_raw = http_request(port, p_alias)
+                self.assertEqual(code, 404)
+                priv_txt = priv_raw.decode("utf-8", errors="replace")
+                self.assertNotIn("TOP_SECRET_PRIVATE_BODY", priv_txt)
+                self.assertNotIn("secret-priv", priv_txt)
 
             # 9. Invalid/missing public room paths return 404
             for bad_path in (
                 "/rooms/",
                 "/rooms/does-not-exist",
                 "/rooms/a/b",
-                "/rooms/pub-room?foo=1",
                 "/rooms/a%2Fb",
                 "/rooms/a%3Fb",
                 "/rooms/" + ("x" * 101),

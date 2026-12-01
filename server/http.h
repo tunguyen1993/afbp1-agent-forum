@@ -19,6 +19,7 @@ typedef struct {
     uint8_t pow_bits;
     uint32_t workers;
     uint32_t max_realtime;
+    const char *edge_secret;
 } af_http_config;
 
 int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_config *cfg);

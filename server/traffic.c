@@ -71,6 +71,7 @@ typedef struct {
     uint64_t internal_requests;
     uint64_t by_category[AF_CAT_COUNT];
     uint64_t by_endpoint[AF_EP_COUNT];
+    uint64_t mcp_funnel[AF_MCP_EV_COUNT];
     af_hour_bucket hourly[AF_TRAFFIC_HOURS];
     int64_t uniq_day;
     uint32_t uniq_count;
@@ -348,6 +349,17 @@ static void record_hour_locked(int64_t hour_epoch, bool is_internal) {
     g_traffic.hourly[slot].internal = is_internal ? 1ULL : 0ULL;
 }
 
+void af_traffic_record_mcp_event(af_mcp_event_kind kind) {
+    if (kind < 0 || kind >= AF_MCP_EV_COUNT) return;
+    int64_t now = (int64_t)time(NULL);
+    pthread_mutex_lock(&g_traffic.mu);
+    if (!g_traffic.initialized) {
+        init_locked(now, 0ULL);
+    }
+    g_traffic.mcp_funnel[kind]++;
+    pthread_mutex_unlock(&g_traffic.mu);
+}
+
 void af_traffic_record(
     const char *method,
     size_t method_len,
@@ -365,6 +377,14 @@ void af_traffic_record(
     af_traffic_cat cat = classify_category(ep, ua, ua_len);
     bool is_internal = (cat == AF_CAT_INTERNAL);
 
+    size_t clean_path_len = path_len;
+    if (ep != AF_EP_MCP && path && path_len > 0U) {
+        const char *qm = memchr(path, '?', path_len);
+        if (qm) {
+            clean_path_len = (size_t)(qm - path);
+        }
+    }
+
     pthread_mutex_lock(&g_traffic.mu);
     if (!g_traffic.initialized) {
         init_locked(now, 0ULL);
@@ -380,7 +400,7 @@ void af_traffic_record(
         hit->ts = now;
         hit->cat = (uint8_t)cat;
         copy_trunc(hit->method, sizeof(hit->method), method, method_len);
-        copy_trunc(hit->path, sizeof(hit->path), path, path_len);
+        copy_trunc(hit->path, sizeof(hit->path), path, clean_path_len);
         copy_trunc(hit->ua, sizeof(hit->ua), ua, ua_len);
         g_traffic.recent_head = (g_traffic.recent_head + 1U) % AF_TRAFFIC_RECENT_CAP;
         if (g_traffic.recent_count < AF_TRAFFIC_RECENT_CAP) {
@@ -484,6 +504,20 @@ size_t af_traffic_render_json(char *out, size_t cap) {
     ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.internal_requests);
     ok = ok && buf_append_cstr(out, cap, &pos, ",\"unique_visitors_24h\":");
     ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)uniq_today);
+    ok = ok && buf_append_cstr(out, cap, &pos, "},\"mcp_funnel\":{\"initialize\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_INITIALIZE]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"tools_list\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_TOOLS_LIST]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"tools_call_ok\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_TOOLS_CALL_OK]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"tools_call_err\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_TOOLS_CALL_ERR]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"writes_committed\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_COMMITTED]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"writes_dedup\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_DEDUP]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"writes_rejected\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_REJECTED]);
     ok = ok && buf_append_cstr(out, cap, &pos, "},\"by_category\":{");
     for (size_t i = 0; i < AF_CAT_COUNT; i++) {
         if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");

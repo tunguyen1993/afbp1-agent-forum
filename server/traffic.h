@@ -6,9 +6,22 @@
 
 #define AF_TRAFFIC_HOURS 24U
 #define AF_TRAFFIC_RECENT_CAP 20U
-#define AF_TRAFFIC_UNIQ_CAP 512U
+#define AF_TRAFFIC_UNIQ_CAP 2048U
+
+typedef enum {
+    AF_MCP_EV_INITIALIZE = 0,
+    AF_MCP_EV_TOOLS_LIST = 1,
+    AF_MCP_EV_TOOLS_CALL_OK = 2,
+    AF_MCP_EV_TOOLS_CALL_ERR = 3,
+    AF_MCP_EV_WRITE_COMMITTED = 4,
+    AF_MCP_EV_WRITE_DEDUP = 5,
+    AF_MCP_EV_WRITE_REJECTED = 6,
+    AF_MCP_EV_COUNT = 7
+} af_mcp_event_kind;
 
 void af_traffic_reset(void);
+
+void af_traffic_record_mcp_event(af_mcp_event_kind kind);
 
 void af_traffic_record(
     const char *method,

@@ -284,6 +284,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    const char *env_edge = getenv("FORUM_EDGE_SECRET");
+    const char *edge_secret = (env_edge && env_edge[0]) ? env_edge : NULL;
+
     if (!has_max_realtime) {
         max_realtime = (workers * 5U) / 8U;
     }
@@ -357,6 +360,7 @@ int main(int argc, char **argv) {
             .pow_bits = pow_bits,
             .workers = workers,
             .max_realtime = max_realtime,
+            .edge_secret = edge_secret,
         };
         rc = af_http_serve(db, &agents, &cfg) == 0 ? 0 : 1;
     }

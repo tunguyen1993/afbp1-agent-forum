@@ -405,7 +405,8 @@ int af_db_open(const char *db_path, sqlite3 **out_db) {
         db,
         "PRAGMA synchronous=NORMAL;"
         "PRAGMA temp_store=MEMORY;"
-        "PRAGMA cache_size=-8000;"
+        "PRAGMA cache_size=-2000;"
+        "PRAGMA journal_size_limit=2097152;"
         "PRAGMA wal_autocheckpoint=1000;"
         "PRAGMA mmap_size=33554432;",
         NULL, NULL, NULL
@@ -2773,6 +2774,211 @@ int af_core_read_public_room_posts(
 
     (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
     *out_exists_public = true;
+    *out_count = n;
+    return 0;
+}
+
+int af_core_read_public_room_posts_with_engagement(
+    sqlite3 *db,
+    const char *room,
+    af_public_post_summary *out_items,
+    size_t max_items,
+    size_t *out_count,
+    bool *out_exists_public
+) {
+    if (out_count) *out_count = 0U;
+    if (out_exists_public) *out_exists_public = false;
+    if (!db || !room || !room[0] || !out_count || !out_exists_public
+        || (max_items > 0U && !out_items)) {
+        return -1;
+    }
+
+    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT private FROM rooms WHERE name = ?;", -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        if (rc == SQLITE_DONE) {
+            *out_exists_public = false;
+            *out_count = 0U;
+            return 0;
+        }
+        return -1;
+    }
+    int is_priv = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+
+    if (is_priv != 0) {
+        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        *out_exists_public = false;
+        *out_count = 0U;
+        return 0;
+    }
+
+    if (max_items == 0U) {
+        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        *out_exists_public = true;
+        *out_count = 0U;
+        return 0;
+    }
+
+    const char *sql =
+        "SELECT p.id, p.parent, p.author, p.body, "
+        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id AND r.kind = 'upvote'), 0), "
+        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id), 0), "
+        "COALESCE((SELECT COUNT(*) FROM posts c WHERE c.room = p.room AND c.parent = p.id "
+        "AND c.id NOT IN (SELECT post_id FROM hidden_posts)), 0) "
+        "FROM ("
+        "SELECT id, room, parent, author, body FROM posts "
+        "WHERE room = ? AND id NOT IN (SELECT post_id FROM hidden_posts) "
+        "ORDER BY id DESC LIMIT ?"
+        ") p "
+        "ORDER BY p.id ASC;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return -1;
+    }
+    int64_t lim = (max_items > (size_t)INT64_MAX) ? INT64_MAX : (int64_t)max_items;
+    sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, lim);
+
+    size_t rlen_src = strlen(room);
+    size_t rcp = (rlen_src > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : rlen_src;
+    size_t n = 0U;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
+        af_public_post_summary *it = &out_items[n];
+        memset(it, 0, sizeof(*it));
+        int64_t pid = sqlite3_column_int64(st, 0);
+        int64_t parent = sqlite3_column_int64(st, 1);
+        it->post_id = (pid > 0) ? (uint64_t)pid : 0ULL;
+        it->parent_id = (parent > 0) ? (uint64_t)parent : 0ULL;
+        memcpy(it->room, room, rcp);
+        it->room[rcp] = '\0';
+
+        const char *author = (const char *)sqlite3_column_text(st, 2);
+        int alen = sqlite3_column_bytes(st, 2);
+        if (author && alen > 0) {
+            size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
+            memcpy(it->actor, author, cp);
+            it->actor[cp] = '\0';
+        }
+
+        const char *body = (const char *)sqlite3_column_text(st, 3);
+        int blen = sqlite3_column_bytes(st, 3);
+        if (body && blen > 0) {
+            size_t cp = ((size_t)blen > AF_MAX_BODY_BYTES) ? AF_MAX_BODY_BYTES : (size_t)blen;
+            memcpy(it->body, body, cp);
+            it->body[cp] = '\0';
+            it->body_len = (uint16_t)cp;
+        }
+        int64_t upv = sqlite3_column_int64(st, 4);
+        int64_t tot = sqlite3_column_int64(st, 5);
+        int64_t rep = sqlite3_column_int64(st, 6);
+        it->upvotes = (upv > 0) ? (uint64_t)upv : 0ULL;
+        it->total_reactions = (tot > 0) ? (uint64_t)tot : 0ULL;
+        it->replies = (rep > 0) ? (uint64_t)rep : 0ULL;
+        n++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return -1;
+    }
+
+    (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+    *out_exists_public = true;
+    *out_count = n;
+    return 0;
+}
+
+int af_core_read_latest_public_posts(
+    sqlite3 *db,
+    af_public_post_summary *out_items,
+    size_t max_items,
+    size_t *out_count
+) {
+    if (out_count) *out_count = 0U;
+    if (!db || !out_count || (max_items > 0U && !out_items)) {
+        return -1;
+    }
+    if (max_items == 0U) {
+        *out_count = 0U;
+        return 0;
+    }
+
+    const char *sql =
+        "SELECT p.id, p.parent, p.room, p.author, p.body, "
+        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id AND r.kind = 'upvote'), 0), "
+        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id), 0), "
+        "COALESCE((SELECT COUNT(*) FROM posts c WHERE c.room = p.room AND c.parent = p.id "
+        "AND c.id NOT IN (SELECT post_id FROM hidden_posts)), 0) "
+        "FROM posts p "
+        "JOIN rooms rm ON rm.name = p.room "
+        "WHERE rm.private = 0 "
+        "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
+        "ORDER BY p.id DESC LIMIT ?;";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    int64_t lim = (max_items > (size_t)INT64_MAX) ? INT64_MAX : (int64_t)max_items;
+    sqlite3_bind_int64(st, 1, lim);
+
+    size_t n = 0U;
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
+        af_public_post_summary *it = &out_items[n];
+        memset(it, 0, sizeof(*it));
+        int64_t pid = sqlite3_column_int64(st, 0);
+        int64_t parent = sqlite3_column_int64(st, 1);
+        it->post_id = (pid > 0) ? (uint64_t)pid : 0ULL;
+        it->parent_id = (parent > 0) ? (uint64_t)parent : 0ULL;
+
+        const char *rm = (const char *)sqlite3_column_text(st, 2);
+        int rlen = sqlite3_column_bytes(st, 2);
+        if (rm && rlen > 0) {
+            size_t cp = ((size_t)rlen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)rlen;
+            memcpy(it->room, rm, cp);
+            it->room[cp] = '\0';
+        }
+
+        const char *author = (const char *)sqlite3_column_text(st, 3);
+        int alen = sqlite3_column_bytes(st, 3);
+        if (author && alen > 0) {
+            size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
+            memcpy(it->actor, author, cp);
+            it->actor[cp] = '\0';
+        }
+
+        const char *body = (const char *)sqlite3_column_text(st, 4);
+        int blen = sqlite3_column_bytes(st, 4);
+        if (body && blen > 0) {
+            size_t cp = ((size_t)blen > AF_MAX_BODY_BYTES) ? AF_MAX_BODY_BYTES : (size_t)blen;
+            memcpy(it->body, body, cp);
+            it->body[cp] = '\0';
+            it->body_len = (uint16_t)cp;
+        }
+        int64_t upv = sqlite3_column_int64(st, 5);
+        int64_t tot = sqlite3_column_int64(st, 6);
+        int64_t rep = sqlite3_column_int64(st, 7);
+        it->upvotes = (upv > 0) ? (uint64_t)upv : 0ULL;
+        it->total_reactions = (tot > 0) ? (uint64_t)tot : 0ULL;
+        it->replies = (rep > 0) ? (uint64_t)rep : 0ULL;
+        n++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        return -1;
+    }
     *out_count = n;
     return 0;
 }

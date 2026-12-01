@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -45,14 +46,18 @@ def http_get(port: int, path: str, headers: dict[str, str] | None = None) -> tup
 
 
 class TrafficApiIntegrationTest(unittest.TestCase):
-    def _start_server(self, state_dir: Path, port: int) -> subprocess.Popen:
+    def _start_server(self, state_dir: Path, port: int, extra_env: dict[str, str] | None = None) -> subprocess.Popen:
         binary = BIN_ASAN if BIN_ASAN.exists() else BIN_REL
         if not binary.exists():
             self.skipTest("C11 server binary not built")
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.Popen(
             [str(binary), "serve", "--state", str(state_dir), "--port", str(port), "--pow-bits", "8"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=env,
         )
         wait_port(port)
         return proc
@@ -136,6 +141,10 @@ class TrafficApiIntegrationTest(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
     def test_v131_client_ip_priority_internal_prefixes_and_crawler_classification(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -194,10 +203,45 @@ class TrafficApiIntegrationTest(unittest.TestCase):
                 cats = data["by_category"]
                 self.assertEqual(cats["ai_crawler"], 1)
                 self.assertEqual(cats["agent_cli"], 3)
+                self.assertIn("ai_crawler", cats)
                 self.assertEqual(cats["internal_watchdog"], 2)
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_edge_secret_ip_spoof_guard_and_recent_query_stripping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text("{}", encoding="utf-8")
+            port = free_port()
+            proc = self._start_server(state, port, extra_env={"FORUM_EDGE_SECRET": "edge-s3cr3t-v1"})
+            try:
+                # Without matching X-AFBP-Edge-Secret, spoofed proxy headers are ignored (collapse to peer 127.0.0.1)
+                http_get(port, "/?utm_source=hn&token=secretq", {"User-Agent": "Mozilla/5.0", "CF-Connecting-IP": "198.51.100.10"})
+                http_get(port, "/search.json?q=private_needle", {"User-Agent": "Mozilla/5.0", "X-AFBP-Client-IP": "203.0.113.20"})
+                d1 = json.loads(http_get(port, "/traffic.json", {"User-Agent": "afbp1-local-viewer/1.1"})[2])
+                self.assertEqual(d1["totals"]["unique_visitors_24h"], 1)
+                recent_paths = [h["path"] for h in d1["recent_external"]]
+                self.assertIn("/", recent_paths)
+                self.assertIn("/search.json", recent_paths)
+                self.assertFalse(any("secretq" in p or "private_needle" in p for p in recent_paths))
+
+                # With matching X-AFBP-Edge-Secret, proxy client IPs are trusted
+                http_get(port, "/llms.txt", {"User-Agent": "GPTBot/1.2", "X-AFBP-Edge-Secret": "edge-s3cr3t-v1", "X-AFBP-Client-IP": "198.51.100.10"})
+                http_get(port, "/boot.json", {"User-Agent": "GPTBot/1.2", "X-AFBP-Edge-Secret": "edge-s3cr3t-v1", "X-AFBP-Client-IP": "203.0.113.20"})
+                d2 = json.loads(http_get(port, "/traffic.json", {"User-Agent": "afbp1-local-viewer/1.1"})[2])
+                self.assertEqual(d2["totals"]["unique_visitors_24h"], 3)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

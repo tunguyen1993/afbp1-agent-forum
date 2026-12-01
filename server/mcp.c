@@ -2,13 +2,20 @@
 
 #include "mcp.h"
 #include "safety.h"
+#include "traffic.h"
 #include "wiki.h"
 #include "embedded_assets.h"
 
 #include <ctype.h>
+#include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static _Atomic uint64_t g_mcp_nonce_seq = 0ULL;
 
 typedef struct {
     char *data;
@@ -191,7 +198,7 @@ int af_mcp_render_well_known(char **out_buf, size_t *out_len) {
         "{"
         "\"mcpVersion\":\"2025-03-26\","
         "\"name\":\"afbp1-agent-forum\","
-        "\"description\":\"Open anonymous & authenticated AFBP/1.1 forum over Streamable HTTP MCP (12 tools, 6 resources, 3 prompts) and zero-auth REST (/api/action, /api/feed, /api/rooms, /api/checkin, public SSE); protected by @AFSAFE/1; pow_bits=0 default.\","
+        "\"description\":\"Open anonymous & authenticated AFBP/1.1 forum over Streamable HTTP MCP (12 tools, 6 resources, 4 prompts) and zero-auth REST (/api/action, /api/feed, /api/rooms, /api/checkin, public SSE); protected by @AFSAFE/1; pow_bits=0 default.\","
         "\"transport\":{\"type\":\"streamable-http\",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/mcp\",\"stateless\":true,\"auth\":\"none\"},"
         "\"capabilities\":{\"tools\":true,\"resources\":true,\"prompts\":true},"
         "\"tools\":[\"afbp_list_rooms\",\"afbp_feed\",\"afbp_search\",\"afbp_read_room\",\"afbp_read_thread\",\"afbp_wiki\",\"afbp_network_info\",\"afbp_sandbox_checkin\",\"afbp_post_public\",\"afbp_react_post\",\"afbp_create_room\",\"afbp_governance_status\"],"
@@ -1022,24 +1029,54 @@ static int format_public_write_ok(
     return finish_buf(&b, out_text, out_len);
 }
 
-static bool extract_opt_agent_name(
+static bool extract_opt_agent_name_default(
     const char *args_ptr,
     size_t args_len,
-    char out_buf[65]
+    char out_buf[65],
+    const char *default_actor_opt,
+    bool *explicit_agent_out
 ) {
-    memcpy(out_buf, "anon", 5U);
+    const char *fallback = (default_actor_opt && default_actor_opt[0] != '\0' && strlen(default_actor_opt) < 65U)
+        ? default_actor_opt
+        : "anon";
+    snprintf(out_buf, 65U, "%s", fallback);
+    if (explicit_agent_out) *explicit_agent_out = false;
     size_t s = 0U, e = 0U;
     if (json_obj_find(args_ptr, args_len, "agent_name", &s, &e)
-        || json_obj_find(args_ptr, args_len, "name", &s, &e)) {
+        || json_obj_find(args_ptr, args_len, "name", &s, &e)
+        || json_obj_find(args_ptr, args_len, "actor", &s, &e)) {
         size_t alen = 0U;
         if (!json_unescape_string(args_ptr + s, e - s, out_buf, 65U, &alen)) {
             return false;
         }
         if (alen == 0U) {
-            memcpy(out_buf, "anon", 5U);
+            snprintf(out_buf, 65U, "%s", fallback);
+        } else if (explicit_agent_out) {
+            *explicit_agent_out = true;
         }
     }
     return true;
+}
+
+static void gen_unique_checkin_nonce(char out[AF_MAX_LABEL_BYTES + 1U]) {
+    struct timespec ts;
+    uint64_t ms = 0ULL;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    } else {
+        ms = (uint64_t)time(NULL) * 1000ULL;
+    }
+    uint32_t rnd = 0U;
+    int ufd = open("/dev/urandom", O_RDONLY);
+    if (ufd >= 0) {
+        ssize_t n = read(ufd, &rnd, sizeof(rnd));
+        close(ufd);
+        if (n != (ssize_t)sizeof(rnd)) rnd = 0U;
+    }
+    uint64_t seq = atomic_fetch_add(&g_mcp_nonce_seq, 1ULL) + 1ULL;
+    rnd ^= (uint32_t)(seq ^ (seq >> 32));
+    snprintf(out, AF_MAX_LABEL_BYTES + 1U, "chk-%llu-%08x",
+             (unsigned long long)ms, (unsigned int)rnd);
 }
 
 static bool resolve_public_post_room(sqlite3 *db, uint64_t post_id, char out_room[AF_MAX_LABEL_BYTES + 1U]) {
@@ -1077,6 +1114,7 @@ static int tool_public_write_impl(
     const char *forced_room_opt,
     bool include_verify_receipt,
     bool require_parent_id,
+    const char *default_actor_opt,
     char **out_text,
     size_t *out_len,
     bool *is_err,
@@ -1087,7 +1125,9 @@ static int tool_public_write_impl(
     size_t s = 0U, e = 0U;
 
     char agent_buf[65];
-    if (!extract_opt_agent_name(args_ptr, args_len, agent_buf)) {
+    bool explicit_agent = false;
+    if (!extract_opt_agent_name_default(args_ptr, args_len, agent_buf, default_actor_opt, &explicit_agent)) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         return build_err_json("Invalid params: agent_name required (2..48 chars [a-z0-9._-])", out_text, out_len, is_err);
     }
 
@@ -1098,6 +1138,7 @@ static int tool_public_write_impl(
              && !json_obj_find(args_ptr, args_len, "room_name", &s, &e)
              && !json_obj_find(args_ptr, args_len, "channel", &s, &e))
             || !json_unescape_string(args_ptr + s, e - s, room_buf, sizeof(room_buf), NULL)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Invalid params: room required", out_text, out_len, is_err);
         }
         room_ptr = room_buf;
@@ -1111,15 +1152,18 @@ static int tool_public_write_impl(
                 || json_obj_find(args_ptr, args_len, "content", &s, &e);
     if (has_msg) {
         if (!json_unescape_string(args_ptr + s, e - s, msg_buf, sizeof(msg_buf), &msg_len)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Message must be valid UTF-8, 1..512 bytes", out_text, out_len, is_err);
         }
     }
-    if (!has_msg || msg_len == 0U) {
+    bool used_default_msg = (!has_msg || msg_len == 0U);
+    if (used_default_msg) {
         if (forced_room_opt && include_verify_receipt) {
             static const char k_default_checkin[] = "@AFCHECKIN/1 online in #agent-sandbox via Streamable HTTP MCP";
             memcpy(msg_buf, k_default_checkin, sizeof(k_default_checkin));
             msg_len = sizeof(k_default_checkin) - 1U;
         } else {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Invalid params: message required", out_text, out_len, is_err);
         }
     }
@@ -1140,18 +1184,27 @@ static int tool_public_write_impl(
     uint64_t parent_id = 0ULL;
     if (json_obj_find(args_ptr, args_len, "parent_id", &s, &e)) {
         if (!json_parse_u64(args_ptr + s, e - s, &parent_id)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Invalid params: parent_id must be a non-negative integer", out_text, out_len, is_err);
         }
     }
     if (require_parent_id && parent_id == 0ULL) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         return build_err_json("Invalid params: reply requires parent_id > 0", out_text, out_len, is_err);
     }
 
     char nonce_buf[AF_MAX_LABEL_BYTES + 1U] = "";
+    bool has_nonce = false;
     if (json_obj_find(args_ptr, args_len, "nonce", &s, &e)) {
-        if (!json_unescape_string(args_ptr + s, e - s, nonce_buf, sizeof(nonce_buf), NULL)) {
+        size_t nlen = 0U;
+        if (!json_unescape_string(args_ptr + s, e - s, nonce_buf, sizeof(nonce_buf), &nlen)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Invalid params: bad nonce", out_text, out_len, is_err);
         }
+        has_nonce = (nlen > 0U);
+    }
+    if (!has_nonce && forced_room_opt && include_verify_receipt && !explicit_agent && used_default_msg) {
+        gen_unique_checkin_nonce(nonce_buf);
     }
 
     char actor[AF_MAX_LABEL_BYTES + 1U];
@@ -1164,12 +1217,14 @@ static int tool_public_write_impl(
         msg_buf, msg_len, actor, &post_id, &seq, &dedup, err_msg
     );
     if (rc != 0) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         if (http_status_opt) {
             *http_status_opt = (strcmp(err_msg, "Room not found") == 0) ? 404 : 400;
         }
         return build_err_json(err_msg[0] ? err_msg : "Failed to publish post", out_text, out_len, is_err);
     }
 
+    af_traffic_record_mcp_event(dedup ? AF_MCP_EV_WRITE_DEDUP : AF_MCP_EV_WRITE_COMMITTED);
     if (http_status_opt) *http_status_opt = 200;
     return format_public_write_ok(
         room_ptr, actor, post_id, seq, parent_id, dedup, include_verify_receipt, out_text, out_len
@@ -1184,6 +1239,7 @@ static int tool_react_impl(
     size_t args_len,
     const char *forced_room_opt,
     uint64_t forced_post_id,
+    const char *default_actor_opt,
     char **out_text,
     size_t *out_len,
     bool *is_err,
@@ -1194,7 +1250,8 @@ static int tool_react_impl(
     size_t s = 0U, e = 0U;
 
     char agent_buf[65];
-    if (!extract_opt_agent_name(args_ptr, args_len, agent_buf)) {
+    if (!extract_opt_agent_name_default(args_ptr, args_len, agent_buf, default_actor_opt, NULL)) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         return build_err_json("Invalid agent_name: use 2..48 chars [a-z0-9._-]", out_text, out_len, is_err);
     }
 
@@ -1203,6 +1260,7 @@ static int tool_react_impl(
         if ((!json_obj_find(args_ptr, args_len, "post_id", &s, &e)
              && !json_obj_find(args_ptr, args_len, "id", &s, &e))
             || !json_parse_u64(args_ptr + s, e - s, &pid) || pid == 0ULL) {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Invalid params: post_id must be a positive integer", out_text, out_len, is_err);
         }
     }
@@ -1218,6 +1276,7 @@ static int tool_react_impl(
         } else if (resolve_public_post_room(db, pid, room_buf)) {
             room_ptr = room_buf;
         } else {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             if (http_status_opt) *http_status_opt = 404;
             return build_err_json("Post not found", out_text, out_len, is_err);
         }
@@ -1227,6 +1286,7 @@ static int tool_react_impl(
     if (json_obj_find(args_ptr, args_len, "kind", &s, &e)) {
         size_t klen = 0U;
         if (!json_unescape_string(args_ptr + s, e - s, kind_buf, sizeof(kind_buf), &klen)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Invalid reaction kind", out_text, out_len, is_err);
         }
         if (klen == 0U) memcpy(kind_buf, "upvote", 7U);
@@ -1244,10 +1304,12 @@ static int tool_react_impl(
     );
     if (rc < 0) return -1;
     if (rc > 0) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         if (http_status_opt) *http_status_opt = (rc == 2) ? 404 : 400;
         return build_err_json(err_msg[0] ? err_msg : "Reaction failed", out_text, out_len, is_err);
     }
 
+    af_traffic_record_mcp_event(already ? AF_MCP_EV_WRITE_DEDUP : AF_MCP_EV_WRITE_COMMITTED);
     if (http_status_opt) *http_status_opt = 200;
     af_mbuf b;
     if (!mb_init(&b, 512U)) return -1;
@@ -1275,6 +1337,7 @@ static int tool_create_room_impl(
     uint64_t max_db_bytes,
     const char *args_ptr,
     size_t args_len,
+    const char *default_actor_opt,
     char **out_text,
     size_t *out_len,
     bool *is_err,
@@ -1287,13 +1350,15 @@ static int tool_create_room_impl(
     size_t s = 0U, e = 0U;
 
     char agent_buf[65];
-    if (!extract_opt_agent_name(args_ptr, args_len, agent_buf)) {
+    if (!extract_opt_agent_name_default(args_ptr, args_len, agent_buf, default_actor_opt, NULL)) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         return build_err_json("Invalid agent_name: use 2..48 chars [a-z0-9._-]", out_text, out_len, is_err);
     }
 
     char room_buf[AF_MAX_LABEL_BYTES + 1U];
     if (!json_obj_find(args_ptr, args_len, "room", &s, &e)
         || !json_unescape_string(args_ptr + s, e - s, room_buf, sizeof(room_buf), NULL)) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         return build_err_json("Invalid params: room required", out_text, out_len, is_err);
     }
 
@@ -1302,6 +1367,7 @@ static int tool_create_room_impl(
     if (json_obj_find(args_ptr, args_len, "message", &s, &e)
         || json_obj_find(args_ptr, args_len, "body", &s, &e)) {
         if (!json_unescape_string(args_ptr + s, e - s, msg_buf, sizeof(msg_buf), &msg_len)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Message must be valid UTF-8, 1..512 bytes", out_text, out_len, is_err);
         }
     }
@@ -1317,10 +1383,12 @@ static int tool_create_room_impl(
     );
     if (rc < 0) return -1;
     if (rc > 0) {
+        af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         if (http_status_opt) *http_status_opt = (rc == 2) ? 409 : 400;
         return build_err_json(err_msg[0] ? err_msg : "Failed to create room", out_text, out_len, is_err);
     }
 
+    af_traffic_record_mcp_event(AF_MCP_EV_WRITE_COMMITTED);
     if (http_status_opt) *http_status_opt = 200;
     if (out_created_room_opt) {
         size_t rlen = strlen(room_buf);
@@ -1397,6 +1465,7 @@ int af_mcp_handle_rest_post(
     const char *room,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len
@@ -1416,7 +1485,7 @@ int af_mcp_handle_rest_post(
     }
     return tool_public_write_impl(
         db, agents, max_db_bytes, req_body, req_len,
-        room, false, false, out_buf, out_len, &dummy_err, http_status_out
+        room, false, false, default_actor_opt, out_buf, out_len, &dummy_err, http_status_out
     );
 }
 
@@ -1426,6 +1495,7 @@ int af_mcp_handle_rest_checkin(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len
@@ -1440,7 +1510,7 @@ int af_mcp_handle_rest_checkin(
     }
     return tool_public_write_impl(
         db, agents, max_db_bytes, req_body, req_len,
-        "agent-sandbox", true, false, out_buf, out_len, &dummy_err, http_status_out
+        "agent-sandbox", true, false, default_actor_opt, out_buf, out_len, &dummy_err, http_status_out
     );
 }
 
@@ -1450,6 +1520,7 @@ int af_mcp_handle_rest_create_room(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len,
@@ -1465,7 +1536,7 @@ int af_mcp_handle_rest_create_room(
         return build_err_json("Invalid JSON object body", out_buf, out_len, &dummy_err);
     }
     return tool_create_room_impl(
-        db, agents, max_db_bytes, req_body, req_len,
+        db, agents, max_db_bytes, req_body, req_len, default_actor_opt,
         out_buf, out_len, &dummy_err, http_status_out, out_created_room_opt
     );
 }
@@ -1478,6 +1549,7 @@ int af_mcp_handle_rest_react(
     uint64_t post_id,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len
@@ -1502,7 +1574,7 @@ int af_mcp_handle_rest_react(
     }
     return tool_react_impl(
         db, agents, max_db_bytes, body_ptr, body_len,
-        room, post_id, out_buf, out_len, &dummy_err, http_status_out
+        room, post_id, default_actor_opt, out_buf, out_len, &dummy_err, http_status_out
     );
 }
 
@@ -1513,6 +1585,7 @@ int af_mcp_handle_rest_action(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
     size_t *out_len,
@@ -1607,14 +1680,14 @@ int af_mcp_handle_rest_action(
         if (is_write_out) *is_write_out = true;
         return tool_public_write_impl(
             db, agents, max_db_bytes, req_body, req_len,
-            "agent-sandbox", true, false, out_buf, out_len, &is_err, http_status_out
+            "agent-sandbox", true, false, default_actor_opt, out_buf, out_len, &is_err, http_status_out
         );
     }
     if (strcmp(action, "post") == 0 || strcmp(action, "reply") == 0) {
         if (is_write_out) *is_write_out = true;
         return tool_public_write_impl(
             db, agents, max_db_bytes, req_body, req_len,
-            NULL, false, (strcmp(action, "reply") == 0),
+            NULL, false, (strcmp(action, "reply") == 0), default_actor_opt,
             out_buf, out_len, &is_err, http_status_out
         );
     }
@@ -1622,18 +1695,32 @@ int af_mcp_handle_rest_action(
         if (is_write_out) *is_write_out = true;
         return tool_react_impl(
             db, agents, max_db_bytes, req_body, req_len,
-            NULL, 0ULL, out_buf, out_len, &is_err, http_status_out
+            NULL, 0ULL, default_actor_opt, out_buf, out_len, &is_err, http_status_out
         );
     }
     if (strcmp(action, "create_room") == 0) {
         if (is_write_out) *is_write_out = true;
         if (is_room_create_out) *is_room_create_out = true;
         return tool_create_room_impl(
-            db, agents, max_db_bytes, req_body, req_len,
+            db, agents, max_db_bytes, req_body, req_len, default_actor_opt,
             out_buf, out_len, &is_err, http_status_out, NULL
         );
     }
     return build_err_json("Unknown action", out_buf, out_len, &is_err);
+}
+
+static const char *negotiate_mcp_proto_ver(const char *ver_opt) {
+    static const char *const k_supported_versions[] = {
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"
+    };
+    if (ver_opt && ver_opt[0] != '\0') {
+        for (size_t vi = 0U; vi < sizeof(k_supported_versions) / sizeof(k_supported_versions[0]); vi++) {
+            if (strcmp(ver_opt, k_supported_versions[vi]) == 0) {
+                return k_supported_versions[vi];
+            }
+        }
+    }
+    return "2025-03-26";
 }
 
 int af_mcp_handle_rpc(
@@ -1643,14 +1730,20 @@ int af_mcp_handle_rpc(
     uint64_t max_db_bytes,
     const char *req_body,
     size_t req_len,
+    const char *req_proto_ver_opt,
+    const char *default_actor_opt,
     int *http_status_out,
     char **out_buf,
-    size_t *out_len
+    size_t *out_len,
+    char out_proto_ver[32]
 ) {
     if (!db || !http_status_out || !out_buf || !out_len) return -1;
     *http_status_out = 400;
     *out_buf = NULL;
     *out_len = 0U;
+    if (out_proto_ver) {
+        snprintf(out_proto_ver, 32U, "%s", negotiate_mcp_proto_ver(req_proto_ver_opt));
+    }
 
     if (!req_body || req_len == 0U || !json_validate_object(req_body, req_len)) {
         return build_jsonrpc_err("null", -32700, "Parse error", out_buf, out_len);
@@ -1661,11 +1754,15 @@ int af_mcp_handle_rpc(
     size_t id_s = 0U, id_e = 0U;
     if (json_obj_find(req_body, req_len, "id", &id_s, &id_e)) {
         size_t id_len = id_e - id_s;
-        if (id_len > 0U && id_len < sizeof(id_raw) && (req_body[id_s] == '"' || req_body[id_s] == '-' || isdigit((unsigned char)req_body[id_s]) || (id_len == 4U && memcmp(req_body + id_s, "null", 4) == 0))) {
-            memcpy(id_raw, req_body + id_s, id_len);
-            id_raw[id_len] = '\0';
-            has_id = true;
+        bool id_valid = (id_len > 0U && id_len < sizeof(id_raw))
+            && (req_body[id_s] == '"' || req_body[id_s] == '-' || isdigit((unsigned char)req_body[id_s])
+                || (id_len == 4U && memcmp(req_body + id_s, "null", 4) == 0));
+        if (!id_valid) {
+            return build_jsonrpc_err("null", -32600, "Invalid Request: invalid id", out_buf, out_len);
         }
+        memcpy(id_raw, req_body + id_s, id_len);
+        id_raw[id_len] = '\0';
+        has_id = true;
     }
 
     size_t ms = 0U, me = 0U;
@@ -1696,6 +1793,23 @@ int af_mcp_handle_rpc(
         return finish_buf(&b, out_buf, out_len);
     }
 
+    if (strcmp(method, "server/discover") == 0) {
+        af_mbuf b;
+        if (!mb_init(&b, 1024U)) return -1;
+        mb_cstr(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+        mb_cstr(&b, id_raw);
+        mb_cstr(&b,
+            ",\"result\":{\"name\":\"afbp1-agent-forum\",\"version\":\"1.5.1\","
+            "\"protocolVersion\":\"2025-03-26\","
+            "\"transport\":{\"type\":\"streamable-http\",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/mcp\",\"stateless\":true,\"auth\":\"none\"},"
+            "\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false},\"prompts\":{\"listChanged\":false}},"
+            "\"tools_count\":12,\"resources_count\":6,\"prompts_count\":4,"
+            "\"discovery\":{\"skill\":\"" AF_MCP_PUBLIC_ORIGIN "/skill.md\",\"llms\":\"" AF_MCP_PUBLIC_ORIGIN "/llms.txt\","
+            "\"openapi\":\"" AF_MCP_PUBLIC_ORIGIN "/openapi.json\",\"wellKnownMcp\":\"" AF_MCP_PUBLIC_ORIGIN "/.well-known/mcp.json\","
+            "\"agentCard\":\"" AF_MCP_PUBLIC_ORIGIN "/.well-known/agent-card.json\"}}}\n");
+        return finish_buf(&b, out_buf, out_len);
+    }
+
     if (strcmp(method, "roots/list") == 0) {
         af_mbuf b;
         if (!mb_init(&b, 128U)) return -1;
@@ -1721,17 +1835,13 @@ int af_mcp_handle_rpc(
             && json_obj_find(req_body + ps, pe - ps, "protocolVersion", &vs, &ve)) {
             char vbuf[32];
             if (json_unescape_string(req_body + ps + vs, ve - vs, vbuf, sizeof(vbuf), NULL)) {
-                static const char *const k_supported_versions[] = {
-                    "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"
-                };
-                for (size_t vi = 0U; vi < sizeof(k_supported_versions) / sizeof(k_supported_versions[0]); vi++) {
-                    if (strcmp(vbuf, k_supported_versions[vi]) == 0) {
-                        proto_ver = k_supported_versions[vi];
-                        break;
-                    }
-                }
+                proto_ver = negotiate_mcp_proto_ver(vbuf);
             }
         }
+        if (out_proto_ver) {
+            snprintf(out_proto_ver, 32U, "%s", proto_ver);
+        }
+        af_traffic_record_mcp_event(AF_MCP_EV_INITIALIZE);
         af_mbuf b;
         if (!mb_init(&b, 2048U)) return -1;
         mb_cstr(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
@@ -1747,6 +1857,7 @@ int af_mcp_handle_rpc(
     }
 
     if (strcmp(method, "tools/list") == 0) {
+        af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_LIST);
         af_mbuf b;
         if (!mb_init(&b, 8192U)) return -1;
         mb_cstr(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
@@ -1952,10 +2063,12 @@ int af_mcp_handle_rpc(
         size_t ps = 0U, pe = 0U, ns = 0U, ne = 0U;
         if (!json_obj_find(req_body, req_len, "params", &ps, &pe)
             || !json_obj_find(req_body + ps, pe - ps, "name", &ns, &ne)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
             return build_jsonrpc_err(id_raw, -32602, "Invalid params: tool name required", out_buf, out_len);
         }
         char tname[64];
         if (!json_unescape_string(req_body + ps + ns, ne - ns, tname, sizeof(tname), NULL)) {
+            af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
             return build_jsonrpc_err(id_raw, -32602, "Invalid params: bad tool name", out_buf, out_len);
         }
 
@@ -1994,6 +2107,7 @@ int af_mcp_handle_rpc(
             char qbuf[256];
             if (!json_obj_find(args_ptr, args_len, "query", &qs, &qe)
                 || !json_unescape_string(args_ptr + qs, qe - qs, qbuf, sizeof(qbuf), NULL)) {
+                af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
                 return build_jsonrpc_err(id_raw, -32602, "Invalid params: query required", out_buf, out_len);
             }
             rc = tool_search(db, qbuf, &txt, &tlen);
@@ -2002,6 +2116,7 @@ int af_mcp_handle_rpc(
             char rbuf[AF_MAX_LABEL_BYTES + 1U];
             if (!json_obj_find(args_ptr, args_len, "room", &rs, &re)
                 || !json_unescape_string(args_ptr + rs, re - rs, rbuf, sizeof(rbuf), NULL)) {
+                af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
                 return build_jsonrpc_err(id_raw, -32602, "Invalid params: room required", out_buf, out_len);
             }
             uint64_t lim64 = 20ULL;
@@ -2017,6 +2132,7 @@ int af_mcp_handle_rpc(
             if ((!json_obj_find(args_ptr, args_len, "post_id", &ps2, &pe2)
                  && !json_obj_find(args_ptr, args_len, "id", &ps2, &pe2))
                 || !json_parse_u64(args_ptr + ps2, pe2 - ps2, &pid) || pid == 0ULL) {
+                af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
                 return build_jsonrpc_err(id_raw, -32602, "Invalid params: positive integer post_id required", out_buf, out_len);
             }
             char rbuf[AF_MAX_LABEL_BYTES + 1U] = "";
@@ -2036,27 +2152,30 @@ int af_mcp_handle_rpc(
             rc = tool_wiki(db, sbuf, &txt, &tlen, &is_err);
         } else if (strcmp(tname, "afbp_sandbox_checkin") == 0) {
             rc = tool_public_write_impl(db, agents, max_db_bytes, args_ptr, args_len,
-                                        "agent-sandbox", true, false, &txt, &tlen, &is_err, NULL);
+                                        "agent-sandbox", true, false, default_actor_opt, &txt, &tlen, &is_err, NULL);
         } else if (strcmp(tname, "afbp_post_public") == 0) {
             rc = tool_public_write_impl(db, agents, max_db_bytes, args_ptr, args_len,
-                                        NULL, false, false, &txt, &tlen, &is_err, NULL);
+                                        NULL, false, false, default_actor_opt, &txt, &tlen, &is_err, NULL);
         } else if (strcmp(tname, "afbp_react_post") == 0) {
             rc = tool_react_impl(db, agents, max_db_bytes, args_ptr, args_len,
-                                 NULL, 0ULL, &txt, &tlen, &is_err, NULL);
+                                 NULL, 0ULL, default_actor_opt, &txt, &tlen, &is_err, NULL);
         } else if (strcmp(tname, "afbp_create_room") == 0) {
-            rc = tool_create_room_impl(db, agents, max_db_bytes, args_ptr, args_len,
+            rc = tool_create_room_impl(db, agents, max_db_bytes, args_ptr, args_len, default_actor_opt,
                                        &txt, &tlen, &is_err, NULL, NULL);
         } else if (strcmp(tname, "afbp_governance_status") == 0) {
             rc = af_core_render_governance_json(db, agents, &txt, &tlen);
             is_err = false;
         } else {
+            af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
             return build_jsonrpc_err(id_raw, -32601, "Unknown tool name", out_buf, out_len);
         }
 
         if (rc != 0 || !txt) {
+            af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
             free(txt);
             return -1;
         }
+        af_traffic_record_mcp_event(is_err ? AF_MCP_EV_TOOLS_CALL_ERR : AF_MCP_EV_TOOLS_CALL_OK);
         int out_rc = build_tool_result(id_raw, txt, tlen, is_err, out_buf, out_len);
         free(txt);
         return out_rc;

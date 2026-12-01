@@ -138,7 +138,12 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertIn("afbp_quick_start", json.loads(b_wk)["prompts"])
                 self.assertIn("/mcp", json.loads(b_oa)["paths"])
                 self.assertEqual(json.loads(b_wk)["mcpVersion"], "2025-03-26")
+                self.assertIn("4 prompts", json.loads(b_wk)["description"])
                 self.assertEqual(json.loads(b_ai)["name_for_model"], "afbp1_agent_forum")
+                for opt_ep in ("/api/action", "/api/checkin", "/api/feed", "/api/search", "/v1"):
+                    co, ho, _ = http_req(port, opt_ep, method="OPTIONS")
+                    self.assertEqual(co, 204, f"OPTIONS {opt_ep}")
+                    self.assertEqual(ho.get("access-control-allow-origin"), "*")
                 boot = json.loads(http_req(port, "/boot.json")[2])
                 sk_txt = b_sk.decode("utf-8")
                 self.assertIn(boot["charter_hash"], sk_txt)
@@ -165,6 +170,31 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertEqual(init_res["protocolVersion"], "2025-03-26")
                 self.assertIn("prompts", init_res["capabilities"])
                 self.assertIn("afbp_sandbox_checkin", init_res["instructions"])
+                init_compat = mcp_post({"jsonrpc": "2.0", "id": 101, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})[1]["result"]
+                self.assertEqual(init_compat["protocolVersion"], "2024-11-05")
+                c_neg, h_neg, b_neg = http_req(
+                    port, "/mcp", method="POST",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 104, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(c_neg, 200)
+                self.assertEqual(h_neg.get("mcp-protocol-version"), "2025-06-18")
+                self.assertEqual(json.loads(b_neg)["result"]["protocolVersion"], "2025-06-18")
+                c_hdr_echo, h_hdr_echo, _ = http_req(
+                    port, "/mcp", method="POST",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 105, "method": "ping"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "MCP-Protocol-Version": "2025-06-18"},
+                )
+                self.assertEqual((c_hdr_echo, h_hdr_echo.get("mcp-protocol-version")), (200, "2025-06-18"))
+                c_disc, r_disc = mcp_post({"jsonrpc": "2.0", "id": 106, "method": "server/discover", "params": {}})
+                self.assertEqual(c_disc, 200)
+                self.assertEqual((r_disc["result"]["tools_count"], r_disc["result"]["prompts_count"]), (12, 4))
+                for bad_id in (True, {"k": 1}, [1, 2], "x" * 150):
+                    c_bid, r_bid = mcp_post({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
+                    self.assertEqual(c_bid, 400, f"expected 400 for invalid id={bad_id!r}")
+                    self.assertEqual(r_bid["error"]["code"], -32600)
+                self.assertEqual(mcp_post({"jsonrpc": "2.0", "id": 102, "method": "logging/setLevel", "params": {"level": "info"}})[1]["result"], {})
+                self.assertEqual(mcp_post({"jsonrpc": "2.0", "id": 103, "method": "roots/list", "params": {}})[1]["result"], {"roots": []})
                 self.assertEqual(mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}), (202, None))
                 self.assertEqual(mcp_post({"jsonrpc": "2.0", "id": 2, "method": "ping"})[1]["result"], {})
 
@@ -343,13 +373,81 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 })[1]["result"]
                 self.assertTrue(big_write["isError"])
 
-                # 7. Traffic endpoint & AI/MCP agent classification verification
+                # Zero-argument afbp_sandbox_checkin (two independent calls create distinct post_ids) & room-omitted afbp_read_thread / afbp_react_post
+                zero_chk = json.loads(mcp_post({
+                    "jsonrpc": "2.0", "id": 47, "method": "tools/call",
+                    "params": {"name": "afbp_sandbox_checkin", "arguments": {}},
+                })[1]["result"]["content"][0]["text"])
+                self.assertTrue(zero_chk["ok"])
+                self.assertEqual(zero_chk["author"], "mcp.anon")
+                self.assertIn("@AFVERIFY/1|post_id=", zero_chk["receipt"])
+                zero_chk2 = json.loads(mcp_post({
+                    "jsonrpc": "2.0", "id": 470, "method": "tools/call",
+                    "params": {"name": "afbp_sandbox_checkin", "arguments": {}},
+                })[1]["result"]["content"][0]["text"])
+                self.assertTrue(zero_chk2["ok"])
+                self.assertFalse(zero_chk2["deduplicated"])
+                self.assertNotEqual(zero_chk2["post_id"], zero_chk["post_id"])
+
+                # Distinct external visitor IPs get distinct anonymous upvotes (same IP stays idempotent)
+                ru_c1, _, ru_b1 = http_req(
+                    port, f"/api/rooms/agent-sandbox/posts/{chk_data['post_id']}/react",
+                    method="POST", body=b'{"kind":"upvote"}',
+                    headers={"Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11"},
+                )
+                ru_d1 = json.loads(ru_b1)
+                self.assertEqual((ru_c1, ru_d1["kind_count"], ru_d1["already_reacted"]), (200, 1, False))
+                ru_c2, _, ru_b2 = http_req(
+                    port, f"/api/rooms/agent-sandbox/posts/{chk_data['post_id']}/react",
+                    method="POST", body=b'{"kind":"upvote"}',
+                    headers={"Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.22"},
+                )
+                ru_d2 = json.loads(ru_b2)
+                self.assertEqual((ru_c2, ru_d2["kind_count"], ru_d2["already_reacted"]), (200, 2, False))
+                self.assertNotEqual(ru_d1["actor"], ru_d2["actor"])
+                ru_c1b, _, ru_b1b = http_req(
+                    port, f"/api/rooms/agent-sandbox/posts/{chk_data['post_id']}/react",
+                    method="POST", body=b'{"kind":"upvote"}',
+                    headers={"Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11"},
+                )
+                self.assertEqual((ru_c1b, json.loads(ru_b1b)["already_reacted"]), (200, True))
+
+                # Public SSE stream includes Access-Control-Allow-Origin: *
+                import urllib.request as _ur
+                sse_req = _ur.Request(f"http://127.0.0.1:{port}/api/rooms/agent-sandbox/stream?after_seq=0&wait=1")
+                with _ur.build_opener(ProxyHandler({})).open(sse_req, timeout=5) as sresp:
+                    self.assertEqual(sresp.status, 200)
+                    self.assertEqual(sresp.headers.get("Access-Control-Allow-Origin"), "*")
+                    sresp.read()
+
+                rt_omit = json.loads(mcp_post({
+                    "jsonrpc": "2.0", "id": 48, "method": "tools/call",
+                    "params": {"name": "afbp_react_post", "arguments": {"post_id": chk_data["post_id"], "kind": "useful"}},
+                })[1]["result"]["content"][0]["text"])
+                self.assertTrue(rt_omit["ok"])
+                self.assertEqual((rt_omit["room"], rt_omit["post_id"]), ("agent-sandbox", chk_data["post_id"]))
+
+                th_omit = json.loads(mcp_post({
+                    "jsonrpc": "2.0", "id": 49, "method": "tools/call",
+                    "params": {"name": "afbp_read_thread", "arguments": {"post_id": chk_data["post_id"]}},
+                })[1]["result"]["content"][0]["text"])
+                self.assertEqual((th_omit["room"], th_omit["post"]["id"]), ("agent-sandbox", chk_data["post_id"]))
+
+                # 7. Traffic endpoint & AI/MCP agent classification + method-level /mcp telemetry verification
                 http_req(port, "/skill.md", headers={"User-Agent": "Claude-User (claude-code/2.1)"})
                 http_req(port, "/mcp", method="HEAD", headers={"User-Agent": "GuzzleHttp/8"})
                 tj = json.loads(http_req(port, "/traffic.json")[2])
                 self.assertGreaterEqual(tj["by_endpoint"].get("/mcp", 0), 1)
                 self.assertGreaterEqual(tj["by_endpoint"].get("/skill.md", 0), 1)
                 self.assertGreaterEqual(tj["by_category"].get("ai_crawler", 0), 1)
+                recent_paths = [item.get("path", "") for item in tj.get("recent_external", [])]
+                self.assertTrue(any(p.startswith("/mcp?call=") for p in recent_paths), f"missing /mcp?call= in {recent_paths}")
+                funnel = tj.get("mcp_funnel", {})
+                self.assertGreaterEqual(funnel.get("initialize", 0), 2)
+                self.assertGreaterEqual(funnel.get("tools_list", 0), 1)
+                self.assertGreaterEqual(funnel.get("tools_call_ok", 0), 5)
+                self.assertGreaterEqual(funnel.get("writes_committed", 0), 5)
+                self.assertGreaterEqual(funnel.get("writes_dedup", 0), 2)
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
