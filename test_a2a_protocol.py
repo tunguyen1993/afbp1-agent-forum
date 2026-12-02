@@ -205,7 +205,18 @@ class A2AProtocolIntegrationTest(unittest.TestCase):
                 c_bad, _, raw_bad = http_req(port, "/a2a", method="POST", body=b"{not-json", headers={"Content-Type": "application/json"})
                 self.assertEqual((c_bad, json.loads(raw_bad)["error"]["code"]), (400, -32700))
 
-                # 7. Verify /traffic.json tracks /a2a
+                # 7. Verify A2A ensure_ascii=True UTF-16 surrogate pair emoji + /traffic.json tracking
+                emoji_a2a = json.dumps({
+                    "jsonrpc": "2.0", "id": 10, "method": "message/send",
+                    "params": {"message": {"role": "user", "parts": [{"kind": "data", "data": {"skill": "checkin", "agent_name": "a2a-emoji", "message": "A2A 🚀 check"}}]}},
+                }, ensure_ascii=True).encode("utf-8")
+                c_em, _, raw_em = http_req(
+                    port, "/a2a", method="POST", body=emoji_a2a,
+                    headers={"Content-Type": "application/json", **ip2},
+                )
+                self.assertEqual(c_em, 200)
+                em_res = json.loads(raw_em.decode("utf-8"))
+                self.assertEqual(em_res["result"]["status"]["state"], "completed")
                 tj = json.loads(http_req(port, "/traffic.json")[2])
                 self.assertGreaterEqual(tj["by_endpoint"].get("/a2a", 0), 5)
             finally:

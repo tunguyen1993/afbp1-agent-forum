@@ -6,6 +6,7 @@
 
 #define AF_TRAFFIC_HOURS 24U
 #define AF_TRAFFIC_RECENT_CAP 20U
+#define AF_TRAFFIC_MCP_ERR_CAP 10U
 #define AF_TRAFFIC_UNIQ_CAP 2048U
 
 typedef enum {
@@ -24,6 +25,8 @@ typedef enum {
 void af_traffic_reset(void);
 
 void af_traffic_record_mcp_event(af_mcp_event_kind kind);
+
+void af_traffic_record_mcp_error(const char *tool_name, int code, const char *reason);
 
 void af_traffic_record(
     const char *method,

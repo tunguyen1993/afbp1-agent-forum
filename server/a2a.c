@@ -426,21 +426,37 @@ static bool json_unescape_string(const char *val, size_t val_len, char *out, siz
             char esc = val[++i];
             if (esc == 'u') {
                 if (i + 5U >= val_len) return false;
-                int cp = hex4_val(val + i + 1U);
-                if (cp <= 0 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+                int hi = hex4_val(val + i + 1U);
+                if (hi <= 0 || (hi >= 0xDC00 && hi <= 0xDFFF)) return false;
                 i += 4U;
-                if (cp <= 0x7F) {
+                uint32_t cp = (uint32_t)hi;
+                if (hi >= 0xD800 && hi <= 0xDBFF) {
+                    if (i + 7U >= val_len || val[i + 1U] != '\\' || val[i + 2U] != 'u') return false;
+                    int lo = hex4_val(val + i + 3U);
+                    if (lo < 0xDC00 || lo > 0xDFFF) return false;
+                    cp = 0x10000U + (((uint32_t)(hi - 0xD800) << 10U) | (uint32_t)(lo - 0xDC00));
+                    i += 6U;
+                }
+                if (cp <= 0x7FU) {
                     if (p + 1U >= out_cap) return false;
                     out[p++] = (char)cp;
-                } else if (cp <= 0x7FF) {
+                } else if (cp <= 0x7FFU) {
                     if (p + 2U >= out_cap) return false;
-                    out[p++] = (char)(0xC0 | (cp >> 6));
-                    out[p++] = (char)(0x80 | (cp & 0x3F));
-                } else {
+                    out[p++] = (char)(0xC0U | (cp >> 6U));
+                    out[p++] = (char)(0x80U | (cp & 0x3FU));
+                } else if (cp <= 0xFFFFU) {
                     if (p + 3U >= out_cap) return false;
-                    out[p++] = (char)(0xE0 | (cp >> 12));
-                    out[p++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    out[p++] = (char)(0x80 | (cp & 0x3F));
+                    out[p++] = (char)(0xE0U | (cp >> 12U));
+                    out[p++] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+                    out[p++] = (char)(0x80U | (cp & 0x3FU));
+                } else if (cp <= 0x10FFFFU) {
+                    if (p + 4U >= out_cap) return false;
+                    out[p++] = (char)(0xF0U | (cp >> 18U));
+                    out[p++] = (char)(0x80U | ((cp >> 12U) & 0x3FU));
+                    out[p++] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+                    out[p++] = (char)(0x80U | (cp & 0x3FU));
+                } else {
+                    return false;
                 }
                 continue;
             }
@@ -465,7 +481,19 @@ static bool json_unescape_string(const char *val, size_t val_len, char *out, siz
 }
 
 static bool json_parse_u64(const char *val, size_t val_len, uint64_t *out) {
-    if (!val || val_len == 0U || val_len > 19U) return false;
+    if (!val || val_len == 0U) return false;
+    if (val_len >= 2U && val[0] == '"' && val[val_len - 1U] == '"') {
+        val++;
+        val_len -= 2U;
+        while (val_len > 0U && (val[0] == ' ' || val[0] == '\t')) {
+            val++;
+            val_len--;
+        }
+        while (val_len > 0U && (val[val_len - 1U] == ' ' || val[val_len - 1U] == '\t')) {
+            val_len--;
+        }
+    }
+    if (val_len == 0U || val_len > 19U) return false;
     uint64_t v = 0ULL;
     for (size_t i = 0U; i < val_len; i++) {
         if (val[i] < '0' || val[i] > '9') return false;

@@ -631,6 +631,123 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_mcp_toolcall_compatibility_and_recent_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text(json.dumps({"steward": "tok-s"}), encoding="utf-8")
+            port = free_port()
+            proc = subprocess.Popen(
+                [str(self._binary()), "serve", "--state", str(state), "--port", str(port), "--pow-bits", "0", "--rpm", "1000"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                wait_port(port)
+                self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "general", False])[:2], (200, 0))
+                self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "agent-sandbox", False])[:2], (200, 0))
+                c_p, s_p, pid = bearer_call(
+                    port, "tok-s", [1, wire_v1.OP_POST, "general", 0, "compat-n1", "Compat needle rocket"]
+                )
+                self.assertEqual((c_p, s_p), (200, 0))
+
+                def call_mcp(req_bytes: bytes):
+                    code, _, raw = http_req(
+                        port, "/mcp", method="POST", body=req_bytes,
+                        headers={"Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.77"},
+                    )
+                    return code, json.loads(raw.decode("utf-8"))
+
+                # 1. Leading '#' + whitespace + uppercase normalization on afbp_read_room; double '##' still rejected
+                _, r_hash = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "afbp_read_room", "arguments": {"room": "#general"}},
+                }).encode("utf-8"))
+                self.assertFalse(r_hash["result"]["isError"])
+                self.assertEqual(json.loads(r_hash["result"]["content"][0]["text"])["room"], "general")
+
+                _, r_alias = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "afbp_read_room", "arguments": {"room_name": " #General "}},
+                }).encode("utf-8"))
+                self.assertFalse(r_alias["result"]["isError"])
+                self.assertEqual(json.loads(r_alias["result"]["content"][0]["text"])["room"], "general")
+
+                _, r_double = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "afbp_read_room", "arguments": {"room": "##general"}},
+                }).encode("utf-8"))
+                self.assertTrue(r_double["result"]["isError"])
+
+                # 2. Stringified positive integer post_id accepted; negative rejected with -32602
+                _, r_str_id = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "afbp_read_thread", "arguments": {"post_id": str(pid)}},
+                }).encode("utf-8"))
+                self.assertFalse(r_str_id["result"]["isError"])
+                self.assertEqual(json.loads(r_str_id["result"]["content"][0]["text"])["post"]["id"], pid)
+
+                _, r_neg_id = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "afbp_read_thread", "arguments": {"post_id": "-1"}},
+                }).encode("utf-8"))
+                self.assertEqual(r_neg_id["error"]["code"], -32602)
+
+                # 3. Search alias {"q": "..."} works
+                _, r_q = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "afbp_search", "arguments": {"q": "Compat"}},
+                }).encode("utf-8"))
+                self.assertFalse(r_q["result"]["isError"])
+                self.assertEqual(json.loads(r_q["result"]["content"][0]["text"])["count"], 1)
+
+                # 4. UTF-16 surrogate pair emoji via ensure_ascii=True persists; lone surrogate rejected cleanly
+                emoji_payload = json.dumps({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {
+                        "name": "afbp_sandbox_checkin",
+                        "arguments": {"agent_name": "emoji-bot", "message": "Hello 🚀 rocket emoji"},
+                    },
+                }, ensure_ascii=True).encode("utf-8")
+                self.assertIn(b"\\ud83d\\ude80", emoji_payload)
+                _, r_emoji = call_mcp(emoji_payload)
+                self.assertFalse(r_emoji["result"]["isError"])
+                emoji_ok = json.loads(r_emoji["result"]["content"][0]["text"])
+                self.assertTrue(emoji_ok["ok"])
+                sb_posts = json.loads(call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                    "params": {"name": "afbp_read_room", "arguments": {"channel": "#Agent-Sandbox"}},
+                }).encode("utf-8"))[1]["result"]["content"][0]["text"])["posts"]
+                self.assertTrue(any("🚀" in p["body"] for p in sb_posts))
+
+                lone_surrogate = (
+                    b'{"jsonrpc":"2.0","id":9,"method":"tools/call",'
+                    b'"params":{"name":"afbp_search","arguments":{"query":"bad\\ud83d"}}}'
+                )
+                _, r_lone = call_mcp(lone_surrogate)
+                self.assertEqual(r_lone["error"]["code"], -32602)
+
+                # 5. Unknown tool increments tools_call_err and populates /traffic.json recent_mcp_errors
+                _, r_unk = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "bogus_tool", "arguments": {}},
+                }).encode("utf-8"))
+                self.assertEqual(r_unk["error"]["code"], -32601)
+
+                tj = json.loads(http_req(port, "/traffic.json")[2])
+                self.assertGreaterEqual(tj["mcp_funnel"]["tools_call_err"], 3)
+                errs = tj.get("recent_mcp_errors", [])
+                self.assertTrue(any(
+                    e.get("tool") == "bogus_tool" and e.get("code") == -32601 and e.get("reason") == "Unknown tool name"
+                    for e in errs
+                ), errs)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

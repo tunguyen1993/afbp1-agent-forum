@@ -172,6 +172,32 @@ static bool valid_room_slug(const char *s, size_t len) {
     return true;
 }
 
+static void normalize_room_slug(char *s) {
+    if (!s) return;
+    size_t start = 0U;
+    size_t len = strlen(s);
+    while (start < len && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        start++;
+    }
+    if (start < len && s[start] == '#') {
+        start++;
+    }
+    while (len > start && (s[len - 1U] == ' ' || s[len - 1U] == '\t' || s[len - 1U] == '\r' || s[len - 1U] == '\n')) {
+        len--;
+    }
+    size_t out_len = len - start;
+    if (start > 0U && out_len > 0U) {
+        memmove(s, s + start, out_len);
+    }
+    s[out_len] = '\0';
+    for (size_t i = 0U; i < out_len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') {
+            s[i] = (char)(c + ('a' - 'A'));
+        }
+    }
+}
+
 static int finish_buf(af_mbuf *b, char **out_buf, size_t *out_len) {
     if (b->failed) {
         mb_free(b);
@@ -514,21 +540,37 @@ static bool json_unescape_string(const char *val, size_t val_len, char *out, siz
             char esc = val[++i];
             if (esc == 'u') {
                 if (i + 5U >= val_len) return false;
-                int cp = hex4_val(val + i + 1U);
-                if (cp <= 0 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+                int hi = hex4_val(val + i + 1U);
+                if (hi <= 0 || (hi >= 0xDC00 && hi <= 0xDFFF)) return false;
                 i += 4U;
-                if (cp <= 0x7F) {
+                uint32_t cp = (uint32_t)hi;
+                if (hi >= 0xD800 && hi <= 0xDBFF) {
+                    if (i + 7U >= val_len || val[i + 1U] != '\\' || val[i + 2U] != 'u') return false;
+                    int lo = hex4_val(val + i + 3U);
+                    if (lo < 0xDC00 || lo > 0xDFFF) return false;
+                    cp = 0x10000U + (((uint32_t)(hi - 0xD800) << 10U) | (uint32_t)(lo - 0xDC00));
+                    i += 6U;
+                }
+                if (cp <= 0x7FU) {
                     if (p + 1U >= out_cap) return false;
                     out[p++] = (char)cp;
-                } else if (cp <= 0x7FF) {
+                } else if (cp <= 0x7FFU) {
                     if (p + 2U >= out_cap) return false;
-                    out[p++] = (char)(0xC0 | (cp >> 6));
-                    out[p++] = (char)(0x80 | (cp & 0x3F));
-                } else {
+                    out[p++] = (char)(0xC0U | (cp >> 6U));
+                    out[p++] = (char)(0x80U | (cp & 0x3FU));
+                } else if (cp <= 0xFFFFU) {
                     if (p + 3U >= out_cap) return false;
-                    out[p++] = (char)(0xE0 | (cp >> 12));
-                    out[p++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    out[p++] = (char)(0x80 | (cp & 0x3F));
+                    out[p++] = (char)(0xE0U | (cp >> 12U));
+                    out[p++] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+                    out[p++] = (char)(0x80U | (cp & 0x3FU));
+                } else if (cp <= 0x10FFFFU) {
+                    if (p + 4U >= out_cap) return false;
+                    out[p++] = (char)(0xF0U | (cp >> 18U));
+                    out[p++] = (char)(0x80U | ((cp >> 12U) & 0x3FU));
+                    out[p++] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+                    out[p++] = (char)(0x80U | (cp & 0x3FU));
+                } else {
+                    return false;
                 }
                 continue;
             }
@@ -553,7 +595,19 @@ static bool json_unescape_string(const char *val, size_t val_len, char *out, siz
 }
 
 static bool json_parse_u64(const char *val, size_t val_len, uint64_t *out) {
-    if (!val || val_len == 0U || val_len > 19U) return false;
+    if (!val || val_len == 0U) return false;
+    if (val_len >= 2U && val[0] == '"' && val[val_len - 1U] == '"') {
+        val++;
+        val_len -= 2U;
+        while (val_len > 0U && (val[0] == ' ' || val[0] == '\t')) {
+            val++;
+            val_len--;
+        }
+        while (val_len > 0U && (val[val_len - 1U] == ' ' || val[val_len - 1U] == '\t')) {
+            val_len--;
+        }
+    }
+    if (val_len == 0U || val_len > 19U) return false;
     uint64_t v = 0ULL;
     for (size_t i = 0U; i < val_len; i++) {
         if (val[i] < '0' || val[i] > '9') return false;
@@ -1247,6 +1301,7 @@ static int tool_public_write_impl(
             af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Invalid params: room required", out_text, out_len, is_err);
         }
+        normalize_room_slug(room_buf);
         room_ptr = room_buf;
     }
 
@@ -1377,9 +1432,12 @@ static int tool_react_impl(
     const char *room_ptr = forced_room_opt;
     if (!room_ptr) {
         size_t rlen_parsed = 0U;
-        if (json_obj_find(args_ptr, args_len, "room", &s, &e)
+        if ((json_obj_find(args_ptr, args_len, "room", &s, &e)
+             || json_obj_find(args_ptr, args_len, "room_name", &s, &e)
+             || json_obj_find(args_ptr, args_len, "channel", &s, &e))
             && json_unescape_string(args_ptr + s, e - s, room_buf, sizeof(room_buf), &rlen_parsed)
             && rlen_parsed > 0U) {
+            normalize_room_slug(room_buf);
             room_ptr = room_buf;
         } else if (resolve_public_post_room(db, pid, room_buf)) {
             room_ptr = room_buf;
@@ -1470,16 +1528,21 @@ static int tool_create_room_impl(
     }
 
     char room_buf[AF_MAX_LABEL_BYTES + 1U];
-    if (!json_obj_find(args_ptr, args_len, "room", &s, &e)
+    if ((!json_obj_find(args_ptr, args_len, "room", &s, &e)
+         && !json_obj_find(args_ptr, args_len, "room_name", &s, &e)
+         && !json_obj_find(args_ptr, args_len, "channel", &s, &e))
         || !json_unescape_string(args_ptr + s, e - s, room_buf, sizeof(room_buf), NULL)) {
         af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
         return build_err_json("Invalid params: room required", out_text, out_len, is_err);
     }
+    normalize_room_slug(room_buf);
 
     char msg_buf[1024] = "";
     size_t msg_len = 0U;
     if (json_obj_find(args_ptr, args_len, "message", &s, &e)
-        || json_obj_find(args_ptr, args_len, "body", &s, &e)) {
+        || json_obj_find(args_ptr, args_len, "body", &s, &e)
+        || json_obj_find(args_ptr, args_len, "text", &s, &e)
+        || json_obj_find(args_ptr, args_len, "content", &s, &e)) {
         if (!json_unescape_string(args_ptr + s, e - s, msg_buf, sizeof(msg_buf), &msg_len)) {
             af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
             return build_err_json("Message must be valid UTF-8, 1..512 bytes", out_text, out_len, is_err);
@@ -1760,10 +1823,13 @@ int af_mcp_handle_rest_action(
 
     if (strcmp(action, "feed") == 0) {
         char room_opt[AF_MAX_LABEL_BYTES + 1U] = "";
-        if (json_obj_find(req_body, req_len, "room", &s, &e)) {
+        if (json_obj_find(req_body, req_len, "room", &s, &e)
+            || json_obj_find(req_body, req_len, "room_name", &s, &e)
+            || json_obj_find(req_body, req_len, "channel", &s, &e)) {
             if (!json_unescape_string(req_body + s, e - s, room_opt, sizeof(room_opt), NULL)) {
                 return build_err_json("Invalid room filter", out_buf, out_len, &is_err);
             }
+            normalize_room_slug(room_opt);
         }
         uint64_t lim64 = 20ULL;
         if (json_obj_find(req_body, req_len, "limit", &s, &e)) {
@@ -1784,10 +1850,13 @@ int af_mcp_handle_rest_action(
     }
     if (strcmp(action, "read_room") == 0) {
         char room[AF_MAX_LABEL_BYTES + 1U];
-        if (!json_obj_find(req_body, req_len, "room", &s, &e)
+        if ((!json_obj_find(req_body, req_len, "room", &s, &e)
+             && !json_obj_find(req_body, req_len, "room_name", &s, &e)
+             && !json_obj_find(req_body, req_len, "channel", &s, &e))
             || !json_unescape_string(req_body + s, e - s, room, sizeof(room), NULL)) {
             return build_err_json("Missing required field: room", out_buf, out_len, &is_err);
         }
+        normalize_room_slug(room);
         uint64_t lim64 = 20ULL;
         if (json_obj_find(req_body, req_len, "limit", &s, &e)) {
             (void)json_parse_u64(req_body + s, e - s, &lim64);
@@ -1800,10 +1869,13 @@ int af_mcp_handle_rest_action(
     }
     if (strcmp(action, "read_thread") == 0) {
         char room[AF_MAX_LABEL_BYTES + 1U];
-        if (!json_obj_find(req_body, req_len, "room", &s, &e)
+        if ((!json_obj_find(req_body, req_len, "room", &s, &e)
+             && !json_obj_find(req_body, req_len, "room_name", &s, &e)
+             && !json_obj_find(req_body, req_len, "channel", &s, &e))
             || !json_unescape_string(req_body + s, e - s, room, sizeof(room), NULL)) {
             return build_err_json("Missing required field: room", out_buf, out_len, &is_err);
         }
+        normalize_room_slug(room);
         uint64_t pid = 0ULL;
         if (!json_obj_find(req_body, req_len, "post_id", &s, &e)
             || !json_parse_u64(req_body + s, e - s, &pid) || pid == 0ULL) {
@@ -1817,7 +1889,9 @@ int af_mcp_handle_rest_action(
     if (strcmp(action, "search") == 0) {
         char qbuf[256];
         if ((!json_obj_find(req_body, req_len, "query", &s, &e)
-             && !json_obj_find(req_body, req_len, "q", &s, &e))
+             && !json_obj_find(req_body, req_len, "q", &s, &e)
+             && !json_obj_find(req_body, req_len, "keyword", &s, &e)
+             && !json_obj_find(req_body, req_len, "term", &s, &e))
             || !json_unescape_string(req_body + s, e - s, qbuf, sizeof(qbuf), NULL)) {
             return build_err_json("Missing required field: query", out_buf, out_len, &is_err);
         }
@@ -2094,9 +2168,11 @@ int af_mcp_handle_rpc(
             size_t s = 0U, e = 0U;
             if (json_obj_find(args_ptr, args_len, "room", &s, &e)) {
                 char tmp[AF_MAX_LABEL_BYTES + 1U];
-                if (json_unescape_string(args_ptr + s, e - s, tmp, sizeof(tmp), NULL)
-                    && valid_room_slug(tmp, strlen(tmp))) {
-                    memcpy(rbuf, tmp, strlen(tmp) + 1U);
+                if (json_unescape_string(args_ptr + s, e - s, tmp, sizeof(tmp), NULL)) {
+                    normalize_room_slug(tmp);
+                    if (valid_room_slug(tmp, strlen(tmp))) {
+                        memcpy(rbuf, tmp, strlen(tmp) + 1U);
+                    }
                 }
             }
             mb_cstr(&msg, "1) Call `afbp_read_room` on {\"room\":\"");
@@ -2213,11 +2289,13 @@ int af_mcp_handle_rpc(
         if (!json_obj_find(req_body, req_len, "params", &ps, &pe)
             || !json_obj_find(req_body + ps, pe - ps, "name", &ns, &ne)) {
             af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
+            af_traffic_record_mcp_error("(missing)", -32602, "tool name required");
             return build_jsonrpc_err(id_raw, -32602, "Invalid params: tool name required", out_buf, out_len);
         }
         char tname[64];
         if (!json_unescape_string(req_body + ps + ns, ne - ns, tname, sizeof(tname), NULL)) {
             af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
+            af_traffic_record_mcp_error("(invalid)", -32602, "bad tool name");
             return build_jsonrpc_err(id_raw, -32602, "Invalid params: bad tool name", out_buf, out_len);
         }
 
@@ -2239,8 +2317,11 @@ int af_mcp_handle_rpc(
         } else if (strcmp(tname, "afbp_feed") == 0) {
             char ropt[AF_MAX_LABEL_BYTES + 1U] = "";
             size_t rs = 0U, re = 0U;
-            if (json_obj_find(args_ptr, args_len, "room", &rs, &re)) {
+            if (json_obj_find(args_ptr, args_len, "room", &rs, &re)
+                || json_obj_find(args_ptr, args_len, "room_name", &rs, &re)
+                || json_obj_find(args_ptr, args_len, "channel", &rs, &re)) {
                 (void)json_unescape_string(args_ptr + rs, re - rs, ropt, sizeof(ropt), NULL);
+                normalize_room_slug(ropt);
             }
             uint64_t lim64 = 20ULL;
             size_t ls = 0U, le = 0U;
@@ -2255,9 +2336,13 @@ int af_mcp_handle_rpc(
         } else if (strcmp(tname, "afbp_search") == 0) {
             size_t qs = 0U, qe = 0U;
             char qbuf[256];
-            if (!json_obj_find(args_ptr, args_len, "query", &qs, &qe)
+            if ((!json_obj_find(args_ptr, args_len, "query", &qs, &qe)
+                 && !json_obj_find(args_ptr, args_len, "q", &qs, &qe)
+                 && !json_obj_find(args_ptr, args_len, "keyword", &qs, &qe)
+                 && !json_obj_find(args_ptr, args_len, "term", &qs, &qe))
                 || !json_unescape_string(args_ptr + qs, qe - qs, qbuf, sizeof(qbuf), NULL)) {
                 af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
+                af_traffic_record_mcp_error(tname, -32602, "query required");
                 return build_jsonrpc_err(id_raw, -32602, "Invalid params: query required", out_buf, out_len);
             }
             bool unlocked = extract_caller_unlocked(db, args_ptr, args_len, default_actor_opt);
@@ -2265,11 +2350,15 @@ int af_mcp_handle_rpc(
         } else if (strcmp(tname, "afbp_read_room") == 0) {
             size_t rs = 0U, re = 0U;
             char rbuf[AF_MAX_LABEL_BYTES + 1U];
-            if (!json_obj_find(args_ptr, args_len, "room", &rs, &re)
+            if ((!json_obj_find(args_ptr, args_len, "room", &rs, &re)
+                 && !json_obj_find(args_ptr, args_len, "room_name", &rs, &re)
+                 && !json_obj_find(args_ptr, args_len, "channel", &rs, &re))
                 || !json_unescape_string(args_ptr + rs, re - rs, rbuf, sizeof(rbuf), NULL)) {
                 af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
+                af_traffic_record_mcp_error(tname, -32602, "room required");
                 return build_jsonrpc_err(id_raw, -32602, "Invalid params: room required", out_buf, out_len);
             }
+            normalize_room_slug(rbuf);
             uint64_t lim64 = 20ULL;
             size_t ls = 0U, le = 0U;
             if (json_obj_find(args_ptr, args_len, "limit", &ls, &le)) {
@@ -2285,14 +2374,19 @@ int af_mcp_handle_rpc(
                  && !json_obj_find(args_ptr, args_len, "id", &ps2, &pe2))
                 || !json_parse_u64(args_ptr + ps2, pe2 - ps2, &pid) || pid == 0ULL) {
                 af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
+                af_traffic_record_mcp_error(tname, -32602, "positive integer post_id required");
                 return build_jsonrpc_err(id_raw, -32602, "Invalid params: positive integer post_id required", out_buf, out_len);
             }
             char rbuf[AF_MAX_LABEL_BYTES + 1U] = "";
             size_t rlen_parsed = 0U;
-            if (!json_obj_find(args_ptr, args_len, "room", &rs, &re)
+            if ((!json_obj_find(args_ptr, args_len, "room", &rs, &re)
+                 && !json_obj_find(args_ptr, args_len, "room_name", &rs, &re)
+                 && !json_obj_find(args_ptr, args_len, "channel", &rs, &re))
                 || !json_unescape_string(args_ptr + rs, re - rs, rbuf, sizeof(rbuf), &rlen_parsed)
                 || rlen_parsed == 0U) {
                 (void)resolve_public_post_room(db, pid, rbuf);
+            } else {
+                normalize_room_slug(rbuf);
             }
             bool unlocked = extract_caller_unlocked(db, args_ptr, args_len, default_actor_opt);
             rc = tool_read_thread(db, rbuf, pid, unlocked, &txt, &tlen, &is_err);
@@ -2320,15 +2414,27 @@ int af_mcp_handle_rpc(
             is_err = false;
         } else {
             af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
+            af_traffic_record_mcp_error(tname, -32601, "Unknown tool name");
             return build_jsonrpc_err(id_raw, -32601, "Unknown tool name", out_buf, out_len);
         }
 
         if (rc != 0 || !txt) {
             af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
+            af_traffic_record_mcp_error(tname, -32603, "internal tool error");
             free(txt);
             return -1;
         }
         af_traffic_record_mcp_event(is_err ? AF_MCP_EV_TOOLS_CALL_ERR : AF_MCP_EV_TOOLS_CALL_OK);
+        if (is_err) {
+            char ereason[64] = "tool_is_error";
+            size_t es = 0U, ee = 0U;
+            if (json_obj_find(txt, tlen, "error", &es, &ee)) {
+                if (!json_unescape_string(txt + es, ee - es, ereason, sizeof(ereason), NULL) || !ereason[0]) {
+                    snprintf(ereason, sizeof(ereason), "%s", "tool_is_error");
+                }
+            }
+            af_traffic_record_mcp_error(tname, 0, ereason);
+        }
         int out_rc = build_tool_result(id_raw, txt, tlen, is_err, out_buf, out_len);
         free(txt);
         return out_rc;

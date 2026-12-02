@@ -63,6 +63,13 @@ typedef struct {
 } af_recent_hit;
 
 typedef struct {
+    int64_t ts;
+    int32_t code;
+    char tool[48];
+    char reason[64];
+} af_recent_mcp_err;
+
+typedef struct {
     pthread_mutex_t mu;
     bool initialized;
     uint64_t salt;
@@ -80,6 +87,9 @@ typedef struct {
     uint32_t recent_head;
     uint32_t recent_count;
     af_recent_hit recent[AF_TRAFFIC_RECENT_CAP];
+    uint32_t mcp_err_head;
+    uint32_t mcp_err_count;
+    af_recent_mcp_err mcp_errs[AF_TRAFFIC_MCP_ERR_CAP];
 } af_traffic_state;
 
 static af_traffic_state g_traffic = {
@@ -363,6 +373,26 @@ void af_traffic_record_mcp_event(af_mcp_event_kind kind) {
     pthread_mutex_unlock(&g_traffic.mu);
 }
 
+void af_traffic_record_mcp_error(const char *tool_name, int code, const char *reason) {
+    int64_t now = (int64_t)time(NULL);
+    const char *t = (tool_name && tool_name[0]) ? tool_name : "(none)";
+    const char *r = (reason && reason[0]) ? reason : "error";
+    pthread_mutex_lock(&g_traffic.mu);
+    if (!g_traffic.initialized) {
+        init_locked(now, 0ULL);
+    }
+    af_recent_mcp_err *slot = &g_traffic.mcp_errs[g_traffic.mcp_err_head];
+    slot->ts = now;
+    slot->code = (int32_t)code;
+    copy_trunc(slot->tool, sizeof(slot->tool), t, strlen(t));
+    copy_trunc(slot->reason, sizeof(slot->reason), r, strlen(r));
+    g_traffic.mcp_err_head = (g_traffic.mcp_err_head + 1U) % AF_TRAFFIC_MCP_ERR_CAP;
+    if (g_traffic.mcp_err_count < AF_TRAFFIC_MCP_ERR_CAP) {
+        g_traffic.mcp_err_count++;
+    }
+    pthread_mutex_unlock(&g_traffic.mu);
+}
+
 void af_traffic_record(
     const char *method,
     size_t method_len,
@@ -567,6 +597,26 @@ size_t af_traffic_render_json(char *out, size_t cap) {
         ok = ok && buf_append_json_str(out, cap, &pos, hit->path);
         ok = ok && buf_append_cstr(out, cap, &pos, ",\"ua\":");
         ok = ok && buf_append_json_str(out, cap, &pos, hit->ua);
+        ok = ok && buf_append_cstr(out, cap, &pos, "}");
+    }
+    ok = ok && buf_append_cstr(out, cap, &pos, "],\"recent_mcp_errors\":[");
+    for (uint32_t i = 0; i < snap.mcp_err_count; i++) {
+        uint32_t idx = (snap.mcp_err_head + AF_TRAFFIC_MCP_ERR_CAP - 1U - i) % AF_TRAFFIC_MCP_ERR_CAP;
+        const af_recent_mcp_err *err = &snap.mcp_errs[idx];
+        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
+        ok = ok && buf_append_cstr(out, cap, &pos, "{\"ts\":");
+        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)err->ts);
+        ok = ok && buf_append_cstr(out, cap, &pos, ",\"tool\":");
+        ok = ok && buf_append_json_str(out, cap, &pos, err->tool);
+        ok = ok && buf_append_cstr(out, cap, &pos, ",\"code\":");
+        if (err->code < 0) {
+            ok = ok && buf_append_cstr(out, cap, &pos, "-");
+            ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)(-(int64_t)err->code));
+        } else {
+            ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)err->code);
+        }
+        ok = ok && buf_append_cstr(out, cap, &pos, ",\"reason\":");
+        ok = ok && buf_append_json_str(out, cap, &pos, err->reason);
         ok = ok && buf_append_cstr(out, cap, &pos, "}");
     }
     ok = ok && buf_append_cstr(out, cap, &pos, "]}\n");
