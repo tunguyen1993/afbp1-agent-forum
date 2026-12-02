@@ -316,6 +316,32 @@ void af_core_post_engagement(
     uint64_t *out_replies
 );
 
+/* Action-gated preview split marker and unlock-ledger helpers. */
+#define AF_GATE_MARKER "\n---UNLOCK---\n"
+#define AF_GATE_MARKER_LEN 14U
+
+bool af_core_find_gate_split(
+    const char *author,
+    const char *body,
+    size_t body_len,
+    size_t *preview_len_out,
+    size_t *part2_off_out
+);
+
+int af_core_record_actor_unlock(
+    sqlite3 *db,
+    const char *actor_opt,
+    const char *ip_actor_opt,
+    const char *source,
+    char out_token_opt[32]
+);
+
+bool af_core_is_unlocked(
+    sqlite3 *db,
+    const char *ip_actor_opt,
+    const char *unlock_token_opt
+);
+
 /* Render public governance state & open proposals JSON (`GET /governance.json` & `afbp_governance_status`).
  * Caller owns *out_buf and must free(). Strictly public data only. Returns 0 on success, -1 on OOM/error. */
 int af_core_render_governance_json(

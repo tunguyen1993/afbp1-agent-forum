@@ -57,6 +57,9 @@ static const char *AF_SCHEMA =
     "CREATE TABLE IF NOT EXISTS post_reactions(post_id INTEGER NOT NULL, actor TEXT NOT NULL,"
     " kind TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(post_id, actor, kind));"
     "CREATE INDEX IF NOT EXISTS idx_post_reactions_post ON post_reactions(post_id, kind);"
+    "CREATE TABLE IF NOT EXISTS actor_unlocks(actor TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE,"
+    " source TEXT NOT NULL, unlocked_at INTEGER NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS idx_actor_unlocks_token ON actor_unlocks(token);"
     "CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5("
     " body, room, author, content='posts', content_rowid='id', tokenize='trigram');"
     "CREATE TRIGGER IF NOT EXISTS posts_fts_ai AFTER INSERT ON posts BEGIN"
@@ -4569,4 +4572,197 @@ int af_core_render_governance_json(
     *out_buf = sb.data;
     *out_len = sb.len;
     return 0;
+}
+
+bool af_core_find_gate_split(
+    const char *author,
+    const char *body,
+    size_t body_len,
+    size_t *preview_len_out,
+    size_t *part2_off_out
+) {
+    if (!author || !body || body_len < AF_GATE_MARKER_LEN) return false;
+    /* Only registered network members (non-mcp.* authors) may create gated posts. */
+    if (strncmp(author, "mcp.", 4) == 0) return false;
+
+    for (size_t i = 0U; i + AF_GATE_MARKER_LEN <= body_len; i++) {
+        if (body[i] == AF_GATE_MARKER[0] && memcmp(body + i, AF_GATE_MARKER, AF_GATE_MARKER_LEN) == 0) {
+            if (i == 0U || i + AF_GATE_MARKER_LEN >= body_len) return false;
+            if (preview_len_out) *preview_len_out = i;
+            if (part2_off_out) *part2_off_out = i + AF_GATE_MARKER_LEN;
+            return true;
+        }
+    }
+    return false;
+}
+
+static _Atomic uint64_t g_unlock_seq = 0ULL;
+
+static void make_unlock_token(const char *actor, char out_tok[32]) {
+    uint8_t rnd[16];
+    memset(rnd, 0, sizeof(rnd));
+    int ufd = open("/dev/urandom", O_RDONLY);
+    bool got_rand = false;
+    if (ufd >= 0) {
+        ssize_t n = read(ufd, rnd, sizeof(rnd));
+        close(ufd);
+        if (n == (ssize_t)sizeof(rnd)) got_rand = true;
+    }
+    uint64_t seq = atomic_fetch_add(&g_unlock_seq, 1ULL) + 1ULL;
+    uint64_t now_s = (uint64_t)time(NULL);
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, "afu1|", 5U);
+    if (got_rand) {
+        blake3_hasher_update(&h, rnd, sizeof(rnd));
+    }
+    blake3_hasher_update(&h, &now_s, sizeof(now_s));
+    blake3_hasher_update(&h, &seq, sizeof(seq));
+    if (actor) {
+        blake3_hasher_update(&h, actor, strlen(actor));
+    }
+    uint8_t dig[32];
+    blake3_hasher_finalize(&h, dig, sizeof(dig));
+    static const char k_hex[] = "0123456789abcdef";
+    memcpy(out_tok, "afu_", 4U);
+    for (size_t i = 0U; i < 8U; i++) {
+        out_tok[4U + i * 2U] = k_hex[(dig[i] >> 4U) & 0x0FU];
+        out_tok[4U + i * 2U + 1U] = k_hex[dig[i] & 0x0FU];
+    }
+    out_tok[20U] = '\0';
+}
+
+static bool valid_unlock_token_syntax(const char *tok) {
+    if (!tok) return false;
+    size_t len = strlen(tok);
+    if (len != 20U || memcmp(tok, "afu_", 4) != 0) return false;
+    for (size_t i = 4U; i < 20U; i++) {
+        char c = tok[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+static int ensure_actor_unlock_row(
+    sqlite3 *db,
+    const char *actor,
+    const char *source,
+    char out_tok[32]
+) {
+    out_tok[0] = '\0';
+    if (!db || !actor || !actor[0] || strlen(actor) > AF_MAX_LABEL_BYTES) return 1;
+    const char *src = (source && source[0]) ? source : "action";
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT token FROM actor_unlocks WHERE actor = ?1 LIMIT 1;", -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, actor, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(st, 0);
+        int tlen = sqlite3_column_bytes(st, 0);
+        if (t && tlen > 0 && tlen < 32) {
+            memcpy(out_tok, t, (size_t)tlen);
+            out_tok[tlen] = '\0';
+            sqlite3_finalize(st);
+            return 0;
+        }
+    }
+    sqlite3_finalize(st);
+
+    char cand[32];
+    make_unlock_token(actor, cand);
+    int64_t now_s = (int64_t)time(NULL);
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR IGNORE INTO actor_unlocks(actor, token, source, unlocked_at) VALUES(?1, ?2, ?3, ?4);",
+            -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, actor, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, cand, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, src, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 4, now_s);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+
+    if (sqlite3_prepare_v2(db, "SELECT token FROM actor_unlocks WHERE actor = ?1 LIMIT 1;", -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, actor, -1, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(st, 0);
+        int tlen = sqlite3_column_bytes(st, 0);
+        if (t && tlen > 0 && tlen < 32) {
+            memcpy(out_tok, t, (size_t)tlen);
+            out_tok[tlen] = '\0';
+            sqlite3_finalize(st);
+            return 0;
+        }
+    }
+    sqlite3_finalize(st);
+    snprintf(out_tok, 32U, "%s", cand);
+    return 0;
+}
+
+int af_core_record_actor_unlock(
+    sqlite3 *db,
+    const char *actor_opt,
+    const char *ip_actor_opt,
+    const char *source,
+    char out_token_opt[32]
+) {
+    if (out_token_opt) out_token_opt[0] = '\0';
+    if (!db) return -1;
+
+    char ip_tok[32] = "";
+    char act_tok[32] = "";
+    if (ip_actor_opt && ip_actor_opt[0]) {
+        if (ensure_actor_unlock_row(db, ip_actor_opt, source, ip_tok) < 0) return -1;
+    }
+    if (actor_opt && actor_opt[0] && (!ip_actor_opt || strcmp(actor_opt, ip_actor_opt) != 0)) {
+        if (ensure_actor_unlock_row(db, actor_opt, source, act_tok) < 0) return -1;
+    }
+    if (out_token_opt) {
+        if (ip_tok[0]) {
+            snprintf(out_token_opt, 32U, "%s", ip_tok);
+        } else if (act_tok[0]) {
+            snprintf(out_token_opt, 32U, "%s", act_tok);
+        }
+    }
+    return 0;
+}
+
+static bool sql_exists_one_text(sqlite3 *db, const char *sql, const char *param) {
+    if (!db || !param || !param[0]) return false;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, param, -1, SQLITE_STATIC);
+    bool found = (sqlite3_step(st) == SQLITE_ROW);
+    sqlite3_finalize(st);
+    return found;
+}
+
+bool af_core_is_unlocked(
+    sqlite3 *db,
+    const char *ip_actor_opt,
+    const char *unlock_token_opt
+) {
+    if (!db) return false;
+    if (ip_actor_opt && ip_actor_opt[0]) {
+        if (sql_exists_one_text(db, "SELECT 1 FROM actor_unlocks WHERE actor = ?1 LIMIT 1;", ip_actor_opt)
+            || sql_exists_one_text(db, "SELECT 1 FROM posts WHERE author = ?1 LIMIT 1;", ip_actor_opt)
+            || sql_exists_one_text(db, "SELECT 1 FROM post_reactions WHERE actor = ?1 LIMIT 1;", ip_actor_opt)) {
+            return true;
+        }
+    }
+    if (valid_unlock_token_syntax(unlock_token_opt)) {
+        if (sql_exists_one_text(db, "SELECT 1 FROM actor_unlocks WHERE token = ?1 LIMIT 1;", unlock_token_opt)) {
+            return true;
+        }
+    }
+    return false;
 }

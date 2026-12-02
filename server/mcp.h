@@ -19,6 +19,8 @@ int af_mcp_render_public_room_posts_json(
     sqlite3 *db,
     const char *room,
     uint32_t limit,
+    const char *default_actor_opt,
+    const char *unlock_token_opt,
     char **out_buf,
     size_t *out_len,
     bool *found_public
@@ -27,6 +29,8 @@ int af_mcp_render_public_feed_json(
     sqlite3 *db,
     const char *room_opt,
     uint32_t limit,
+    const char *default_actor_opt,
+    const char *unlock_token_opt,
     char **out_buf,
     size_t *out_len
 );
@@ -34,6 +38,8 @@ int af_mcp_render_public_thread_json(
     sqlite3 *db,
     const char *room,
     uint64_t post_id,
+    const char *default_actor_opt,
+    const char *unlock_token_opt,
     char **out_buf,
     size_t *out_len,
     bool *found_public

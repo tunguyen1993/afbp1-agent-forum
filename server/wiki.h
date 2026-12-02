@@ -16,6 +16,7 @@ int af_wiki_render_search(
     const char *query_raw,
     size_t query_len,
     bool as_json,
+    bool caller_unlocked,
     char **out_buf,
     size_t *out_len
 );

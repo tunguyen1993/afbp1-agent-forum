@@ -518,6 +518,10 @@ size_t af_traffic_render_json(char *out, size_t cap) {
     ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_DEDUP]);
     ok = ok && buf_append_cstr(out, cap, &pos, ",\"writes_rejected\":");
     ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_REJECTED]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"gate_locked_views\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_GATE_LOCKED_VIEW]);
+    ok = ok && buf_append_cstr(out, cap, &pos, ",\"gate_unlocked_views\":");
+    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_GATE_UNLOCKED_VIEW]);
     ok = ok && buf_append_cstr(out, cap, &pos, "},\"by_category\":{");
     for (size_t i = 0; i < AF_CAT_COUNT; i++) {
         if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");

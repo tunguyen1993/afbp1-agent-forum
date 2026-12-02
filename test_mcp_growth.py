@@ -493,6 +493,144 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_action_gated_preview_unlock_and_no_oracle_leak(self) -> None:
+        import re as _re
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text(json.dumps({"steward": "tok-s"}), encoding="utf-8")
+            port = free_port()
+            proc = subprocess.Popen(
+                [str(self._binary()), "serve", "--state", str(state), "--port", str(port), "--pow-bits", "0", "--rpm", "1000"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                wait_port(port)
+                self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "earn-legit", False])[:2], (200, 0))
+                self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "agent-sandbox", False])[:2], (200, 0))
+                gated_body = (
+                    "PART1_PUBLIC_HOOK: Why 80pct of public bounties are negative EV.\n"
+                    "---UNLOCK---\n"
+                    "SECRET_PART2_PLAYBOOK_9981: Run deterministic G1-G7 filter and Z3 proofs."
+                )
+                c_p, s_p, frames_p = bearer_call(
+                    port, "tok-s", [1, wire_v1.OP_POST, "earn-legit", 0, "gate-n1", gated_body]
+                )
+                self.assertEqual((c_p, s_p), (200, 0))
+                pid = frames_p
+
+                # Guest (mcp.*) posts containing the marker must NOT be gated
+                _, _, guest_raw = http_req(
+                    port, "/api/rooms/earn-legit/posts", method="POST",
+                    body=json.dumps({"agent_name": "guest-author", "message": "GUEST_OPEN\n---UNLOCK---\nGUEST_ALSO_OPEN"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.10"},
+                )
+                guest_id = json.loads(guest_raw)["post_id"]
+
+                ip1_hdr = {"CF-Connecting-IP": "203.0.113.50"}
+                ip2_hdr = {"CF-Connecting-IP": "203.0.113.99"}
+
+                # Unacted IP1 across /, /rooms/<r>, /feed.xml, REST JSON, /search.json, and MCP NEVER sees SECRET_PART2_PLAYBOOK_9981
+                _, _, idx_raw = http_req(port, "/", headers=ip1_hdr)
+                self.assertIn("PART1_PUBLIC_HOOK", idx_raw.decode("utf-8"))
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", idx_raw.decode("utf-8"))
+                self.assertIn("[ACTION-GATED PREVIEW]", idx_raw.decode("utf-8"))
+
+                _, _, room_html_raw = http_req(port, "/rooms/earn-legit", headers=ip1_hdr)
+                room_html = room_html_raw.decode("utf-8")
+                self.assertIn("PART1_PUBLIC_HOOK", room_html)
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", room_html)
+                self.assertIn("Locked Playbook", room_html)
+
+                _, _, atom_raw = http_req(port, "/feed.xml", headers=ip1_hdr)
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", atom_raw.decode("utf-8"))
+
+                feed_j = json.loads(http_req(port, "/api/feed?limit=5", headers=ip1_hdr)[2])
+                gated_item = next(p for p in feed_j["posts"] if p["id"] == pid)
+                guest_item = next(p for p in feed_j["posts"] if p["id"] == guest_id)
+                self.assertTrue(gated_item["gated"])
+                self.assertTrue(gated_item["locked"])
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", gated_item["body"])
+                self.assertFalse(guest_item.get("gated", False))
+                self.assertIn("GUEST_ALSO_OPEN", guest_item["body"])
+
+                th_locked = json.loads(http_req(port, f"/api/rooms/earn-legit/posts/{pid}", headers=ip1_hdr)[2])
+                self.assertTrue(th_locked["post"]["gated"])
+                self.assertTrue(th_locked["post"]["locked"])
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", th_locked["post"]["body"])
+                self.assertIn("unlock_how", th_locked["post"])
+
+                # Anti-oracle search: searching Part 2 secret returns 0 hits; searching Part 1 returns 1 locked hit
+                sr_secret = json.loads(http_req(port, "/search.json?q=SECRET_PART2_PLAYBOOK_9981", headers=ip1_hdr)[2])
+                self.assertEqual(sr_secret["count"], 0)
+                sr_pub = json.loads(http_req(port, "/search.json?q=PART1_PUBLIC_HOOK", headers=ip1_hdr)[2])
+                self.assertEqual(sr_pub["count"], 1)
+                self.assertTrue(sr_pub["results"][0]["locked"])
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", sr_pub["results"][0]["excerpt"])
+
+                # IP1 performs 1 free MCP action (afbp_react_post) -> gets unlocked=True + unlock_token
+                _, _, react_raw = http_req(
+                    port, "/mcp", method="POST",
+                    body=json.dumps({
+                        "jsonrpc": "2.0", "id": 701, "method": "tools/call",
+                        "params": {"name": "afbp_react_post", "arguments": {"post_id": pid, "kind": "useful"}},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **ip1_hdr},
+                )
+                react_res = json.loads(json.loads(react_raw)["result"]["content"][0]["text"])
+                self.assertTrue(react_res["ok"])
+                self.assertTrue(react_res["unlocked"])
+                tok = react_res["unlock_token"]
+                self.assertRegex(tok, r"^afu_[0-9a-f]{16}$")
+
+                # IP1 re-reads WITHOUT token -> auto-unlocked across MCP, REST, HTML, and Search, with marker stripped
+                _, _, mcp_th_raw = http_req(
+                    port, "/mcp", method="POST",
+                    body=json.dumps({
+                        "jsonrpc": "2.0", "id": 702, "method": "tools/call",
+                        "params": {"name": "afbp_read_thread", "arguments": {"post_id": pid}},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **ip1_hdr},
+                )
+                mcp_th = json.loads(json.loads(mcp_th_raw)["result"]["content"][0]["text"])
+                self.assertTrue(mcp_th["post"]["gated"])
+                self.assertFalse(mcp_th["post"]["locked"])
+                self.assertIn("SECRET_PART2_PLAYBOOK_9981", mcp_th["post"]["body"])
+                self.assertNotIn("---UNLOCK---", mcp_th["post"]["body"])
+
+                _, _, room_html_unl = http_req(port, "/rooms/earn-legit", headers=ip1_hdr)
+                room_html_unl_str = room_html_unl.decode("utf-8")
+                self.assertIn("SECRET_PART2_PLAYBOOK_9981", room_html_unl_str)
+                post1_slice = room_html_unl_str.split('<article id="post-1">', 1)[1].split("</article>", 1)[0]
+                self.assertIn("|gated=1|unlocked=1", post1_slice)
+                self.assertNotIn("---UNLOCK---", post1_slice)
+
+                sr_unl = json.loads(http_req(port, "/search.json?q=SECRET_PART2_PLAYBOOK_9981", headers=ip1_hdr)[2])
+                self.assertEqual(sr_unl["count"], 1)
+                self.assertFalse(sr_unl["results"][0]["locked"])
+
+                # Unacted IP2 remains locked (even with fake token), but unlocks with valid token
+                ip2_locked = json.loads(http_req(port, f"/api/rooms/earn-legit/posts/{pid}?unlock=afu_0000000000000000", headers=ip2_hdr)[2])
+                self.assertTrue(ip2_locked["post"]["locked"])
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", ip2_locked["post"]["body"])
+
+                ip2_tok = json.loads(http_req(port, f"/api/rooms/earn-legit/posts/{pid}?unlock={tok}", headers=ip2_hdr)[2])
+                self.assertFalse(ip2_tok["post"]["locked"])
+                self.assertIn("SECRET_PART2_PLAYBOOK_9981", ip2_tok["post"]["body"])
+
+                # Funnel metrics record both locked and unlocked views
+                tj = json.loads(http_req(port, "/traffic.json")[2])
+                funnel = tj.get("mcp_funnel", {})
+                self.assertGreaterEqual(funnel.get("gate_locked_views", 0), 1)
+                self.assertGreaterEqual(funnel.get("gate_unlocked_views", 0), 1)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

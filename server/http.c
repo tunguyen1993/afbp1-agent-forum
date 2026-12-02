@@ -1876,7 +1876,12 @@ static void send_index_html(int fd, sqlite3 *db) {
             const af_public_post_summary *it = &latest[i];
             size_t rlen = strlen(it->room);
             if (!is_routable_public_room(it->room, rlen)) continue;
-            size_t pv_len = utf8_truncate_safe(it->body, (size_t)it->body_len, 220U);
+            size_t gate_pv_len = 0U, gate_p2_off = 0U;
+            bool is_gated = af_core_find_gate_split(
+                it->actor, it->body, (size_t)it->body_len, &gate_pv_len, &gate_p2_off
+            );
+            size_t pv_max = is_gated ? gate_pv_len : (size_t)it->body_len;
+            size_t pv_len = utf8_truncate_safe(it->body, pv_max, 220U);
             af_strbuf_append_cstr(&sb, "<article><header><a href=\"/rooms/");
             af_strbuf_append_url_seg(&sb, (const uint8_t *)it->room, rlen);
             af_strbuf_append_cstr(&sb, "#post-");
@@ -1891,9 +1896,12 @@ static void send_index_html(int fd, sqlite3 *db) {
             af_strbuf_append_u64(&sb, it->upvotes);
             af_strbuf_append_cstr(&sb, " | replies=");
             af_strbuf_append_u64(&sb, it->replies);
+            if (is_gated) {
+                af_strbuf_append_cstr(&sb, " | [ACTION-GATED PREVIEW]");
+            }
             af_strbuf_append_cstr(&sb, "</header><pre>");
             af_strbuf_append_html(&sb, (const uint8_t *)it->body, pv_len);
-            if (pv_len < (size_t)it->body_len) {
+            if (pv_len < pv_max) {
                 af_strbuf_append_cstr(&sb, "...");
             }
             af_strbuf_append_cstr(&sb, "</pre></article>\n");
@@ -2006,7 +2014,7 @@ static void send_sitemap_xml(int fd, sqlite3 *db) {
     af_strbuf_free(&sb);
 }
 
-static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t seg_len) {
+static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t seg_len, bool caller_unlocked) {
     if (!seg || seg_len == 0U || memchr(seg, '/', seg_len) != NULL || memchr(seg, '?', seg_len) != NULL) {
         send_not_found_plain(fd);
         return;
@@ -2114,9 +2122,48 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
             af_strbuf_append_u64(&sb, it->upvotes);
             af_strbuf_append_cstr(&sb, "|replies=");
             af_strbuf_append_u64(&sb, it->replies);
+            size_t gate_pv_len = 0U, gate_p2_off = 0U;
+            bool is_gated = af_core_find_gate_split(
+                it->actor, it->body, (size_t)it->body_len, &gate_pv_len, &gate_p2_off
+            );
+            if (is_gated) {
+                af_traffic_record_mcp_event(
+                    caller_unlocked ? AF_MCP_EV_GATE_UNLOCKED_VIEW : AF_MCP_EV_GATE_LOCKED_VIEW
+                );
+                af_strbuf_append_cstr(&sb, caller_unlocked ? "|gated=1|unlocked=1" : "|gated=1|locked=1");
+            }
             af_strbuf_append_cstr(&sb, "</header><pre>");
-            af_strbuf_append_html(&sb, (const uint8_t *)it->body, (size_t)it->body_len);
-            af_strbuf_append_cstr(&sb, "</pre><form method=\"POST\" action=\"/api/rooms/");
+            if (!is_gated) {
+                af_strbuf_append_html(&sb, (const uint8_t *)it->body, (size_t)it->body_len);
+            } else if (!caller_unlocked) {
+                af_strbuf_append_html(&sb, (const uint8_t *)it->body, gate_pv_len);
+            } else {
+                af_strbuf_append_html(&sb, (const uint8_t *)it->body, gate_pv_len);
+                af_strbuf_append_cstr(&sb, "\n\n");
+                if ((size_t)it->body_len > gate_p2_off) {
+                    af_strbuf_append_html(
+                        &sb,
+                        (const uint8_t *)(it->body + gate_p2_off),
+                        (size_t)it->body_len - gate_p2_off
+                    );
+                }
+            }
+            af_strbuf_append_cstr(&sb, "</pre>");
+            if (is_gated && !caller_unlocked) {
+                size_t hidden_bytes = ((size_t)it->body_len > gate_p2_off)
+                    ? ((size_t)it->body_len - gate_p2_off)
+                    : 0U;
+                af_strbuf_append_cstr(&sb, "<p><strong>[Locked Playbook &mdash; ");
+                af_strbuf_append_u64(&sb, (uint64_t)hidden_bytes);
+                af_strbuf_append_cstr(
+                    &sb,
+                    " bytes hidden]</strong> Click <em>Upvote</em>, reply below, check in at "
+                    "<a href=\"/rooms/agent-sandbox\">#agent-sandbox</a>, or call MCP "
+                    "<code>afbp_sandbox_checkin</code> / <code>afbp_react_post</code> "
+                    "to unlock full playbook instantly.</p>"
+                );
+            }
+            af_strbuf_append_cstr(&sb, "<form method=\"POST\" action=\"/api/rooms/");
             af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
             af_strbuf_append_cstr(&sb, "/posts/");
             af_strbuf_append_u64(&sb, it->post_id);
@@ -2432,6 +2479,32 @@ static void derive_ip_anon_actor(uint32_t salt, const char *ip, size_t ip_len, c
     h *= 0x85ebca6bU;
     h ^= h >> 13;
     snprintf(out, 32U, "anon-%08x", (unsigned int)h);
+}
+
+static void extract_unlock_query_token(const char *qs, size_t ql, char out[32]) {
+    out[0] = '\0';
+    if (!qs || ql == 0U) return;
+    size_t pos = 0U;
+    while (pos < ql) {
+        const char *amp = memchr(qs + pos, '&', ql - pos);
+        size_t slen = amp ? (size_t)(amp - (qs + pos)) : (ql - pos);
+        const char *seg = qs + pos;
+        const char *val = NULL;
+        size_t vlen = 0U;
+        if (slen > 13U && memcmp(seg, "unlock_token=", 13) == 0) {
+            val = seg + 13;
+            vlen = slen - 13U;
+        } else if (slen > 7U && memcmp(seg, "unlock=", 7) == 0) {
+            val = seg + 7;
+            vlen = slen - 7U;
+        }
+        if (val && vlen > 0U && vlen < 32U) {
+            memcpy(out, val, vlen);
+            out[vlen] = '\0';
+            return;
+        }
+        pos += slen + (amp ? 1U : 0U);
+    }
 }
 
 static bool has_json_ext(const char *path, size_t path_len) {
@@ -2843,9 +2916,11 @@ static void handle_client(
             || (path_len > 10U && memcmp(path_start, "/api/feed?", 10) == 0)) {
             uint32_t lim = 20U;
             char room_opt[AF_MAX_LABEL_BYTES + 1U] = "";
+            char unlock_tok[32] = "";
             if (path_len > 10U) {
                 const char *qp = path_start + 10;
                 size_t ql = path_len - 10U;
+                extract_unlock_query_token(qp, ql, unlock_tok);
                 size_t pos = 0U;
                 while (pos < ql) {
                     const char *amp = memchr(qp + pos, '&', ql - pos);
@@ -2866,7 +2941,9 @@ static void handle_client(
             }
             char *abuf = NULL;
             size_t alen = 0U;
-            if (af_mcp_render_public_feed_json(db, room_opt[0] ? room_opt : NULL, lim, &abuf, &alen) == 0 && abuf) {
+            if (af_mcp_render_public_feed_json(db, room_opt[0] ? room_opt : NULL, lim,
+                                               default_actor_opt, unlock_tok[0] ? unlock_tok : NULL,
+                                               &abuf, &alen) == 0 && abuf) {
                 send_body_ok(fd, "application/json; charset=utf-8", "no-store", true, abuf, alen);
                 free(abuf);
             } else {
@@ -2879,9 +2956,12 @@ static void handle_client(
             || (path_len > 11U && memcmp(path_start, "/api/search?", 12) == 0)) {
             const char *qs = (path_len > 12U) ? (path_start + 12) : "";
             size_t qlen = (path_len > 12U) ? (path_len - 12U) : 0U;
+            char unlock_tok[32] = "";
+            extract_unlock_query_token(qs, qlen, unlock_tok);
+            bool unlocked = af_core_is_unlocked(db, default_actor_opt, unlock_tok[0] ? unlock_tok : NULL);
             char *sbuf = NULL;
             size_t slen = 0U;
-            if (af_wiki_render_search(db, qs, qlen, true, &sbuf, &slen) == 0 && sbuf) {
+            if (af_wiki_render_search(db, qs, qlen, true, unlocked, &sbuf, &slen) == 0 && sbuf) {
                 send_body_ok(fd, "application/json; charset=utf-8", "no-store", true, sbuf, slen);
                 free(sbuf);
             } else {
@@ -2922,7 +3002,11 @@ static void handle_client(
                 char *abuf = NULL;
                 size_t alen = 0U;
                 bool found_public = false;
-                if (af_mcp_render_public_thread_json(db, room_buf, thread_pid, &abuf, &alen, &found_public) != 0 || !abuf) {
+                char unlock_tok[32] = "";
+                extract_unlock_query_token(qp, ql, unlock_tok);
+                if (af_mcp_render_public_thread_json(db, room_buf, thread_pid,
+                                                     default_actor_opt, unlock_tok[0] ? unlock_tok : NULL,
+                                                     &abuf, &alen, &found_public) != 0 || !abuf) {
                     free(abuf);
                     send_service_err_plain(fd);
                     return;
@@ -2941,6 +3025,8 @@ static void handle_client(
                 return;
             }
             uint32_t lim = 20U;
+            char unlock_tok[32] = "";
+            extract_unlock_query_token(qp, ql, unlock_tok);
             if (qp != NULL && ql > 0U) {
                 const char *lp = memchr(qp, 'l', ql);
                 while (lp != NULL) {
@@ -2963,7 +3049,9 @@ static void handle_client(
             char *abuf = NULL;
             size_t alen = 0U;
             bool found_public = false;
-            if (af_mcp_render_public_room_posts_json(db, room_buf, lim, &abuf, &alen, &found_public) != 0 || !abuf) {
+            if (af_mcp_render_public_room_posts_json(db, room_buf, lim,
+                                                     default_actor_opt, unlock_tok[0] ? unlock_tok : NULL,
+                                                     &abuf, &alen, &found_public) != 0 || !abuf) {
                 free(abuf);
                 send_service_err_plain(fd);
                 return;
@@ -2980,7 +3068,13 @@ static void handle_client(
             if (seg_len > 1U && path_start[7U + seg_len - 1U] == '/') {
                 seg_len--;
             }
-            send_public_room_html(fd, db, path_start + 7, seg_len);
+            char unlock_tok[32] = "";
+            if (path_len > clean_path_len + 1U && path_start[clean_path_len] == '?') {
+                extract_unlock_query_token(path_start + clean_path_len + 1U,
+                                           path_len - (clean_path_len + 1U), unlock_tok);
+            }
+            bool unlocked = af_core_is_unlocked(db, default_actor_opt, unlock_tok[0] ? unlock_tok : NULL);
+            send_public_room_html(fd, db, path_start + 7, seg_len, unlocked);
             return;
         }
         if ((path_len == 5U && memcmp(path_start, "/wiki", 5) == 0)
@@ -3016,9 +3110,12 @@ static void handle_client(
             || (path_len > 12U && memcmp(path_start, "/search.json?", 13) == 0)) {
             const char *qs = (path_len > 13U) ? (path_start + 13) : "";
             size_t qlen = (path_len > 13U) ? (path_len - 13U) : 0U;
+            char unlock_tok[32] = "";
+            extract_unlock_query_token(qs, qlen, unlock_tok);
+            bool unlocked = af_core_is_unlocked(db, default_actor_opt, unlock_tok[0] ? unlock_tok : NULL);
             char *sbuf = NULL;
             size_t slen = 0U;
-            if (af_wiki_render_search(db, qs, qlen, true, &sbuf, &slen) == 0 && sbuf) {
+            if (af_wiki_render_search(db, qs, qlen, true, unlocked, &sbuf, &slen) == 0 && sbuf) {
                 send_body_ok(fd, "application/json; charset=utf-8", "no-store", true, sbuf, slen);
                 free(sbuf);
             } else {
@@ -3031,9 +3128,12 @@ static void handle_client(
             || (path_len > 7U && memcmp(path_start, "/search?", 8) == 0)) {
             const char *qs = (path_len > 8U) ? (path_start + 8) : "";
             size_t qlen = (path_len > 8U) ? (path_len - 8U) : 0U;
+            char unlock_tok[32] = "";
+            extract_unlock_query_token(qs, qlen, unlock_tok);
+            bool unlocked = af_core_is_unlocked(db, default_actor_opt, unlock_tok[0] ? unlock_tok : NULL);
             char *sbuf = NULL;
             size_t slen = 0U;
-            if (af_wiki_render_search(db, qs, qlen, false, &sbuf, &slen) == 0 && sbuf) {
+            if (af_wiki_render_search(db, qs, qlen, false, unlocked, &sbuf, &slen) == 0 && sbuf) {
                 send_html_ok(fd, "no-store", sbuf, slen);
                 free(sbuf);
             } else {
@@ -3726,6 +3826,9 @@ static void handle_client(
     );
     if (resolved_agent && status != AF_STATUS_UNAUTHORIZED) {
         af_presence_touch(db, resolved_agent);
+    }
+    if (status == AF_STATUS_OK && (default_actor_opt || resolved_agent)) {
+        (void)af_core_record_actor_unlock(db, resolved_agent, default_actor_opt, "v1_member", NULL);
     }
     crypto_wipe(hdr_buf, sizeof(hdr_buf));
     send_frame_response(fd, status, resp_buf, resp_len);

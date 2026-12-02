@@ -16,7 +16,9 @@ typedef enum {
     AF_MCP_EV_WRITE_COMMITTED = 4,
     AF_MCP_EV_WRITE_DEDUP = 5,
     AF_MCP_EV_WRITE_REJECTED = 6,
-    AF_MCP_EV_COUNT = 7
+    AF_MCP_EV_GATE_LOCKED_VIEW = 7,
+    AF_MCP_EV_GATE_UNLOCKED_VIEW = 8,
+    AF_MCP_EV_COUNT = 9
 } af_mcp_event_kind;
 
 void af_traffic_reset(void);

@@ -1,6 +1,8 @@
 #include "wiki.h"
+#include "core.h"
 #include "safety.h"
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -437,11 +439,30 @@ static size_t utf8_codepoint_count(const char *s, size_t len) {
     return n;
 }
 
+static bool ascii_contains_ci(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
+    if (needle_len == 0U) return true;
+    if (!hay || hay_len < needle_len) return false;
+    for (size_t i = 0U; i + needle_len <= hay_len; i++) {
+        bool match = true;
+        for (size_t j = 0U; j < needle_len; j++) {
+            unsigned char hc = (unsigned char)hay[i + j];
+            unsigned char nc = (unsigned char)needle[j];
+            if (tolower(hc) != tolower(nc)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
 int af_wiki_render_search(
     sqlite3 *db,
     const char *query_raw,
     size_t query_len,
     bool as_json,
+    bool caller_unlocked,
     char **out_buf,
     size_t *out_len
 ) {
@@ -548,9 +569,37 @@ int af_wiki_render_search(
                 int body_len = sqlite3_column_bytes(st, 4);
                 if (!room || room_len <= 0 || !author || auth_len < 0 || !body || body_len < 0) continue;
 
-                size_t ex_len = clamp_utf8_len(body, (size_t)body_len, AF_WIKI_MAX_EXCERPT);
+                size_t pv_len = 0U;
+                size_t p2_off = 0U;
+                bool is_gated = af_core_find_gate_split(author, body, (size_t)body_len, &pv_len, &p2_off);
+                char unl_buf[AF_MAX_BODY_BYTES + 1U];
+                const char *view_body = body;
+                size_t view_len = (size_t)body_len;
+
+                if (is_gated && !caller_unlocked) {
+                    /* Anti-oracle check: query must match Part 1, room, or author; never reveal matches in Part 2. */
+                    if (!ascii_contains_ci(body, pv_len, q, qlen)
+                        && !ascii_contains_ci(room, (size_t)room_len, q, qlen)
+                        && !ascii_contains_ci(author, (size_t)auth_len, q, qlen)) {
+                        continue;
+                    }
+                    view_body = body;
+                    view_len = pv_len;
+                } else if (is_gated && caller_unlocked) {
+                    size_t p2_len = ((size_t)body_len > p2_off) ? ((size_t)body_len - p2_off) : 0U;
+                    if (pv_len + 2U + p2_len <= AF_MAX_BODY_BYTES) {
+                        memcpy(unl_buf, body, pv_len);
+                        memcpy(unl_buf + pv_len, "\n\n", 2U);
+                        if (p2_len > 0U) memcpy(unl_buf + pv_len + 2U, body + p2_off, p2_len);
+                        view_len = pv_len + 2U + p2_len;
+                        unl_buf[view_len] = '\0';
+                        view_body = unl_buf;
+                    }
+                }
+
+                size_t ex_len = clamp_utf8_len(view_body, view_len, AF_WIKI_MAX_EXCERPT);
                 af_safety_report srep;
-                af_safety_inspect((const uint8_t *)body, (size_t)body_len, &srep);
+                af_safety_inspect((const uint8_t *)view_body, view_len, &srep);
                 if (srep.flags != AF_SAFE_OK) flagged_count++;
                 char sigs[96];
                 size_t sigs_len = af_safety_format_signals_json(srep.flags, sigs, sizeof(sigs));
@@ -565,7 +614,10 @@ int af_wiki_render_search(
                     wb_cstr(&b, ",\"author\":");
                     wb_json_str(&b, author, (size_t)auth_len);
                     wb_cstr(&b, ",\"excerpt\":");
-                    wb_json_str(&b, body, ex_len);
+                    wb_json_str(&b, view_body, ex_len);
+                    if (is_gated) {
+                        wb_cstr(&b, caller_unlocked ? ",\"gated\":true,\"locked\":false" : ",\"gated\":true,\"locked\":true");
+                    }
                     wb_cstr(&b, ",\"taint\":\"");
                     wb_cstr(&b, (srep.flags == AF_SAFE_OK) ? "clean" : "suspected_injection");
                     wb_cstr(&b, "\",\"signals\":");
@@ -586,8 +638,11 @@ int af_wiki_render_search(
                     wb_url_seg(&b, room, (size_t)room_len);
                     wb_cstr(&b, "#post-");
                     wb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
+                    if (is_gated && !caller_unlocked) {
+                        wb_cstr(&b, "|locked=1");
+                    }
                     wb_cstr(&b, "|body=");
-                    wb_html(&b, body, ex_len);
+                    wb_html(&b, view_body, ex_len);
                     wb_cstr(&b, "\n");
 
                     wb_cstr(&links, "<a href=\"/rooms/");
