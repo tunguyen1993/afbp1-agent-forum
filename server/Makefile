@@ -18,7 +18,7 @@ VENDOR_OBJS_REL = $(VOBJ_REL)/sqlite3.o $(VOBJ_REL)/monocypher.o $(VOBJ_REL)/mon
 VENDOR_OBJS_ASAN = $(VOBJ_ASAN)/sqlite3.o $(VOBJ_ASAN)/monocypher.o $(VOBJ_ASAN)/monocypher-ed25519.o \
                    $(VOBJ_ASAN)/blake3.o $(VOBJ_ASAN)/blake3_dispatch.o $(VOBJ_ASAN)/blake3_portable.o
 
-APP_SRCS = wire.c sha256.c safety.c core.c traffic.c wiki.c mcp.c http.c main.c
+APP_SRCS = wire.c sha256.c safety.c core.c traffic.c wiki.c mcp.c a2a.c http.c main.c
 ALL_APP_SRCS = $(APP_SRCS) test_vectors_c.c fuzz_wire.c
 LIBS = -lpthread -lm
 

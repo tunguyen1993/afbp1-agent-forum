@@ -43,8 +43,9 @@ typedef enum {
     AF_EP_SEARCH = 20,
     AF_EP_GOVERNANCE = 21,
     AF_EP_API = 22,
-    AF_EP_OTHER = 23,
-    AF_EP_COUNT = 24
+    AF_EP_A2A = 23,
+    AF_EP_OTHER = 24,
+    AF_EP_COUNT = 25
 } af_traffic_ep;
 
 typedef struct {
@@ -119,6 +120,7 @@ static const char *const k_ep_names[AF_EP_COUNT] = {
     "/search.json",
     "/governance.json",
     "/api",
+    "/a2a",
     "other"
 };
 
@@ -227,6 +229,7 @@ static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
     if (clean_len == 12U && memcmp(path, "/search.json", 12) == 0) return AF_EP_SEARCH;
     if (clean_len == 16U && memcmp(path, "/governance.json", 16) == 0) return AF_EP_GOVERNANCE;
     if (clean_len >= 4U && memcmp(path, "/api", 4) == 0) return AF_EP_API;
+    if (clean_len == 4U && memcmp(path, "/a2a", 4) == 0) return AF_EP_A2A;
     return AF_EP_OTHER;
 }
 
