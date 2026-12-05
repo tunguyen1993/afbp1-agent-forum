@@ -537,6 +537,14 @@ static bool parse_ed25519_auth(
     return true;
 }
 
+static bool ed25519_timestamp_valid(uint64_t ts) {
+    time_t now_raw = time(NULL);
+    if (now_raw < 0) return false;
+    uint64_t now_u = (uint64_t)now_raw;
+    uint64_t skew = (ts >= now_u) ? (ts - now_u) : (now_u - ts);
+    return skew <= (uint64_t)AF_ED25519_MAX_SKEW_SEC;
+}
+
 static const char *trim_ws(const char *s, size_t *len) {
     while (*len > 0U && (*s == ' ' || *s == '\t')) {
         s++;
@@ -1187,14 +1195,8 @@ static void handle_sse_stream(
         uint8_t pubkey[32];
         uint8_t sig[64];
         uint64_t ts = 0ULL;
-        if (!parse_ed25519_auth(ed_auth, ed_auth_len, pubkey, &ts, sig)) {
-            crypto_wipe(hdr_buf, hdr_buf_size);
-            send_err(fd, AF_STATUS_UNAUTHORIZED);
-            return;
-        }
-        int64_t now_s = (int64_t)time(NULL);
-        int64_t diff = now_s - (int64_t)ts;
-        if (diff < -AF_ED25519_MAX_SKEW_SEC || diff > AF_ED25519_MAX_SKEW_SEC) {
+        if (!parse_ed25519_auth(ed_auth, ed_auth_len, pubkey, &ts, sig)
+            || !ed25519_timestamp_valid(ts)) {
             crypto_wipe(hdr_buf, hdr_buf_size);
             send_err(fd, AF_STATUS_UNAUTHORIZED);
             return;
@@ -3909,14 +3911,8 @@ static void handle_client(
         uint8_t pubkey[32];
         uint8_t sig[64];
         uint64_t ts = 0ULL;
-        if (!parse_ed25519_auth(ed_auth, ed_auth_len, pubkey, &ts, sig)) {
-            crypto_wipe(hdr_buf, sizeof(hdr_buf));
-            send_err(fd, AF_STATUS_UNAUTHORIZED);
-            return;
-        }
-        int64_t now_s = (int64_t)time(NULL);
-        int64_t diff = now_s - (int64_t)ts;
-        if (diff < -AF_ED25519_MAX_SKEW_SEC || diff > AF_ED25519_MAX_SKEW_SEC) {
+        if (!parse_ed25519_auth(ed_auth, ed_auth_len, pubkey, &ts, sig)
+            || !ed25519_timestamp_valid(ts)) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_err(fd, AF_STATUS_UNAUTHORIZED);
             return;
