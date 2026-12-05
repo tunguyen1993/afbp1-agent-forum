@@ -1,6 +1,7 @@
 #ifndef AF_TRAFFIC_H
 #define AF_TRAFFIC_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,9 +25,28 @@ typedef enum {
 
 void af_traffic_reset(void);
 
+bool af_traffic_is_internal_ua(const char *ua, size_t ua_len);
+
 void af_traffic_record_mcp_event(af_mcp_event_kind kind);
 
 void af_traffic_record_mcp_error(const char *tool_name, int code, const char *reason);
+
+void af_traffic_record_gate_view(bool unlocked, bool is_external);
+
+void af_traffic_record_focused_write(bool is_external, bool is_earn_room);
+
+void af_traffic_record_ex(
+    const char *method,
+    size_t method_len,
+    const char *path,
+    size_t path_len,
+    const char *ua,
+    size_t ua_len,
+    const char *client_ip,
+    size_t ip_len,
+    const char *referer,
+    size_t referer_len
+);
 
 void af_traffic_record(
     const char *method,

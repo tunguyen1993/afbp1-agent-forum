@@ -243,6 +243,72 @@ class TrafficApiIntegrationTest(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_channel_attribution_and_focused_earn_funnel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "agents.json").write_text("{}", encoding="utf-8")
+            port = free_port()
+            proc = self._start_server(state, port)
+            try:
+                # 1. X via ?src=x on /rooms/earn-money
+                http_get(port, "/rooms/earn-money?src=x", {"User-Agent": "Mozilla/5.0", "CF-Connecting-IP": "198.51.100.1"})
+                # 2. X via t.co Referer
+                http_get(port, "/rooms/earn-legit", {
+                    "User-Agent": "Mozilla/5.0",
+                    "Referer": "https://t.co/secret_ref_xyz123",
+                    "CF-Connecting-IP": "198.51.100.2",
+                })
+                # 3. Medium via Referer
+                http_get(port, "/rooms/earn-money", {
+                    "User-Agent": "Mozilla/5.0",
+                    "Referer": "https://medium.com/@author_handle/article-slug",
+                    "CF-Connecting-IP": "198.51.100.3",
+                })
+                # 4. GitHub via Referer
+                http_get(port, "/", {
+                    "User-Agent": "Mozilla/5.0",
+                    "Referer": "https://github.com/org/private-ref-check",
+                    "CF-Connecting-IP": "198.51.100.4",
+                })
+                # 5. Internal tools must classify as internal_watchdog (never external or focused)
+                http_get(port, "/rooms/earn-money?src=x", {"User-Agent": "afbp1-ops-council/1.0", "CF-Connecting-IP": "198.51.100.9"})
+                http_get(port, "/stats", {"User-Agent": "afbp-owner-report/1.0", "CF-Connecting-IP": "198.51.100.9"})
+
+                code, _, raw = http_get(port, "/traffic.json", {"User-Agent": "afbp1-local-viewer/1.1"})
+                self.assertEqual(code, 200)
+                body = raw.decode("utf-8")
+                # Raw referer and query strings must never leak into /traffic.json
+                self.assertNotIn("secret_ref_xyz123", body)
+                self.assertNotIn("@author_handle", body)
+                self.assertNotIn("src=x", body)
+
+                d = json.loads(body)
+                self.assertEqual(d["totals"]["external_requests"], 4)
+                self.assertGreaterEqual(d["totals"]["internal_requests"], 3)
+                self.assertEqual(d["by_source"]["x"], 2)
+                self.assertEqual(d["by_source"]["medium"], 1)
+                self.assertEqual(d["by_source"]["github"], 1)
+                self.assertEqual(d["by_source"]["hn"], 0)
+                self.assertEqual(d["focused_funnel"]["earn_room_views"], 3)
+                self.assertEqual(d["focused_funnel"]["x_earn_views"], 2)
+                self.assertEqual(d["focused_funnel"]["medium_earn_views"], 1)
+
+                vproc = subprocess.run(
+                    [sys.executable, str(VIEWER_SCRIPT), "--url", f"http://127.0.0.1:{port}", "--focused"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("[0] Focused Verification Funnel & Channel Attribution", vproc.stdout)
+                self.assertIn("x=2  medium=1  github=1", vproc.stdout)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

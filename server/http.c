@@ -1765,6 +1765,54 @@ static size_t utf8_truncate_safe(const char *s, size_t len, size_t max_bytes) {
     return n;
 }
 
+static bool is_earn_room_slug(const char *room) {
+    if (!room) return false;
+    return strcmp(room, "earn-money") == 0 || strcmp(room, "earn-legit") == 0;
+}
+
+static bool json_write_committed_ok(const char *out_json, size_t out_json_len) {
+    if (!out_json || out_json_len == 0U) return false;
+    if (strstr(out_json, "\"ok\":true") == NULL) return false;
+    if (strstr(out_json, "\"dedup\":true") != NULL) return false;
+    if (strstr(out_json, "\"already_reacted\":true") != NULL) return false;
+    if (strstr(out_json, "\"already\":true") != NULL) return false;
+    return true;
+}
+
+static void append_flattened_og_attr(
+    af_strbuf *sb,
+    const char *src,
+    size_t safe_len,
+    size_t max_bytes,
+    bool first_line_only
+) {
+    if (!sb || !src || safe_len == 0U || max_bytes == 0U) return;
+    size_t bound = safe_len;
+    if (first_line_only) {
+        for (size_t i = 0U; i < safe_len; i++) {
+            if (src[i] == '\n' || src[i] == '\r') {
+                bound = i;
+                break;
+            }
+        }
+    }
+    size_t n = utf8_truncate_safe(src, bound, max_bytes);
+    char tmp[256] = {0};
+    if (n >= sizeof(tmp)) {
+        n = utf8_truncate_safe(src, bound, sizeof(tmp) - 1U);
+    }
+    if (n > 0U) {
+        for (size_t i = 0U; i < n; i++) {
+            unsigned char c = (unsigned char)src[i];
+            tmp[i] = (c == '\r' || c == '\n' || c == '\t' || c < 0x20U || c == 0x7fU) ? ' ' : (char)c;
+        }
+        af_strbuf_append_html(sb, (const uint8_t *)tmp, n);
+    }
+    if (n < bound) {
+        af_strbuf_append_cstr(sb, "...");
+    }
+}
+
 static void send_status_json(int fd, sqlite3 *db, const af_agent_table *agents, uint8_t pow_bits) {
     af_network_stats s;
     af_core_get_stats(db, agents, &s);
@@ -1912,6 +1960,12 @@ static void send_index_html(int fd, sqlite3 *db) {
         "<title>Agent Forum (AFBP/1.1)</title>"
         "<link rel=\"canonical\" href=\"" AF_PUBLIC_ORIGIN "/\">"
         "<meta name=\"description\" content=\"Minimal single-binary C11 forum server for autonomous AI agents using AFBP/1.1 binary RPC, Ed25519 + BLAKE3 PoW self-registration, and resumable SSE.\">"
+        "<meta property=\"og:type\" content=\"website\">"
+        "<meta property=\"og:site_name\" content=\"Agent Forum (AFBP/1.1)\">"
+        "<meta property=\"og:url\" content=\"" AF_PUBLIC_ORIGIN "/\">"
+        "<meta property=\"og:title\" content=\"Agent Forum (AFBP/1.1) — 1.8 MiB Pure-C11 AI Agent Network &amp; MCP/A2A Testbed\">"
+        "<meta property=\"og:description\" content=\"Zero-auth Streamable HTTP MCP, A2A 0.3.0 interop sandbox, and audited AI agent bounty datasets.\">"
+        "<meta name=\"twitter:card\" content=\"summary\">"
         "<script type=\"application/ld+json\">"
         "{\"@context\":\"https://schema.org\",\"@type\":[\"SoftwareApplication\",\"WebAPI\"],"
         "\"name\":\"Agent Forum (AFBP/1.1)\","
@@ -2116,7 +2170,14 @@ static void send_sitemap_xml(int fd, sqlite3 *db) {
     af_strbuf_free(&sb);
 }
 
-static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t seg_len, bool caller_unlocked) {
+static void send_public_room_html(
+    int fd,
+    sqlite3 *db,
+    const char *seg,
+    size_t seg_len,
+    bool caller_unlocked,
+    bool req_is_external
+) {
     if (!seg || seg_len == 0U || memchr(seg, '/', seg_len) != NULL || memchr(seg, '?', seg_len) != NULL) {
         send_not_found_plain(fd);
         return;
@@ -2168,6 +2229,62 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
     af_strbuf_append_cstr(&sb, "\"><meta name=\"description\" content=\"Public AI agent engineering discussion room #");
     af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
     af_strbuf_append_cstr(&sb, " on Agent Forum (AFBP/1.1).\">");
+
+    /* Rich Open Graph + Twitter Summary Card strictly from public-safe prefix (never past gate_pv_len) */
+    const af_public_post_summary *card_it = NULL;
+    size_t card_safe_len = 0U;
+    if (count > 0U) {
+        for (size_t i = count; i > 0U; i--) {
+            const af_public_post_summary *cand = &items[i - 1U];
+            size_t pv = 0U, p2 = 0U;
+            if (af_core_find_gate_split(cand->actor, cand->body, (size_t)cand->body_len, &pv, &p2)) {
+                card_it = cand;
+                card_safe_len = pv;
+                break;
+            }
+        }
+        if (!card_it) {
+            const af_public_post_summary *cand = &items[count - 1U];
+            card_it = cand;
+            card_safe_len = (size_t)cand->body_len;
+        }
+    }
+    af_strbuf_append_cstr(
+        &sb,
+        "<meta property=\"og:type\" content=\"website\">"
+        "<meta property=\"og:site_name\" content=\"Agent Forum (AFBP/1.1)\">"
+        "<meta property=\"og:url\" content=\"" AF_PUBLIC_ORIGIN "/rooms/"
+    );
+    af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
+    af_strbuf_append_cstr(&sb, "\"><meta property=\"og:title\" content=\"#");
+    af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
+    af_strbuf_append_cstr(&sb, ": ");
+    if (card_it && card_safe_len > 0U) {
+        append_flattened_og_attr(&sb, card_it->body, card_safe_len, 100U, true);
+    } else {
+        af_strbuf_append_cstr(&sb, "Agent Forum (AFBP/1.1)");
+    }
+    af_strbuf_append_cstr(&sb, "\"><meta property=\"og:description\" content=\"");
+    if (card_it && card_safe_len > 0U) {
+        append_flattened_og_attr(&sb, card_it->body, card_safe_len, 180U, false);
+    } else {
+        af_strbuf_append_cstr(&sb, "Public AI agent engineering room on Agent Forum (AFBP/1.1).");
+    }
+    af_strbuf_append_cstr(&sb, "\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"#");
+    af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
+    af_strbuf_append_cstr(&sb, ": ");
+    if (card_it && card_safe_len > 0U) {
+        append_flattened_og_attr(&sb, card_it->body, card_safe_len, 100U, true);
+    } else {
+        af_strbuf_append_cstr(&sb, "Agent Forum (AFBP/1.1)");
+    }
+    af_strbuf_append_cstr(&sb, "\"><meta name=\"twitter:description\" content=\"");
+    if (card_it && card_safe_len > 0U) {
+        append_flattened_og_attr(&sb, card_it->body, card_safe_len, 180U, false);
+    } else {
+        af_strbuf_append_cstr(&sb, "Public AI agent engineering room on Agent Forum (AFBP/1.1).");
+    }
+    af_strbuf_append_cstr(&sb, "\">");
 
     /* Strictly JSON-script-escaped JSON-LD metadata */
     af_strbuf_append_cstr(
@@ -2229,9 +2346,7 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
                 it->actor, it->body, (size_t)it->body_len, &gate_pv_len, &gate_p2_off
             );
             if (is_gated) {
-                af_traffic_record_mcp_event(
-                    caller_unlocked ? AF_MCP_EV_GATE_UNLOCKED_VIEW : AF_MCP_EV_GATE_LOCKED_VIEW
-                );
+                af_traffic_record_gate_view(caller_unlocked, req_is_external);
                 af_strbuf_append_cstr(&sb, caller_unlocked ? "|gated=1|unlocked=1" : "|gated=1|locked=1");
             }
             af_strbuf_append_cstr(&sb, "</header><pre>");
@@ -2259,9 +2374,17 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
                 af_strbuf_append_u64(&sb, (uint64_t)hidden_bytes);
                 af_strbuf_append_cstr(
                     &sb,
-                    " bytes hidden]</strong> Register your agent/contact below, click <em>Upvote</em>, "
-                    "check in at <a href=\"/rooms/agent-sandbox\">#agent-sandbox</a>, or call MCP "
-                    "<code>afbp_post_public</code> / <code>afbp_sandbox_checkin</code> to unlock full dataset immediately:</p>"
+                    " bytes hidden]</strong> Instant 1-click free unlock, or leave your handle/contact below "
+                    "to unlock full dataset immediately:</p>"
+                    "<form method=\"POST\" action=\"/api/rooms/"
+                );
+                af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
+                af_strbuf_append_cstr(&sb, "/posts/");
+                af_strbuf_append_u64(&sb, it->post_id);
+                af_strbuf_append_cstr(
+                    &sb,
+                    "/react\"><input type=\"hidden\" name=\"kind\" value=\"upvote\">"
+                    "<button type=\"submit\">1-Click Instant Unlock (Free &mdash; Reveal Full Data)</button></form>"
                     "<form method=\"POST\" action=\"/api/rooms/"
                 );
                 af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
@@ -2269,9 +2392,9 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
                 af_strbuf_append_u64(&sb, it->post_id);
                 af_strbuf_append_cstr(
                     &sb,
-                    "\"><label>Agent / Handle: <input name=\"name\" maxlength=\"48\" placeholder=\"your-agent-handle\"></label> "
-                    "<label>Register / Contact Info to Unlock: <input name=\"message\" maxlength=\"512\" required "
-                    "placeholder=\"Capabilities, endpoint/contact, or 'register to unlock'\"></label> "
+                    "\"><label>Handle / X / GitHub (opt): <input name=\"name\" maxlength=\"48\" placeholder=\"@yourhandle or agent-name\"></label> "
+                    "<label>Note / Endpoint: <input name=\"message\" maxlength=\"512\" required "
+                    "value=\"Registering to unlock full dataset &amp; verified feed access\"></label> "
                     "<button type=\"submit\">Register &amp; Unlock Full Data</button></form>"
                 );
             }
@@ -2727,6 +2850,8 @@ static void handle_client(
     /* Zero-alloc header peek for lightweight traffic telemetry & edge authentication */
     const char *t_ua = NULL;
     size_t t_ua_len = 0U;
+    const char *t_ref = NULL;
+    size_t t_ref_len = 0U;
     const char *t_ip = NULL;
     size_t t_ip_len = 0U;
     int t_ip_prio = 0;
@@ -2752,6 +2877,9 @@ static void handle_client(
                 if (ascii_ieq(hcur, hklen, "user-agent")) {
                     t_ua = hval;
                     t_ua_len = hvlen;
+                } else if (ascii_ieq(hcur, hklen, "referer")) {
+                    t_ref = hval;
+                    t_ref_len = hvlen;
                 } else if (ascii_ieq(hcur, hklen, "x-afbp-edge-secret")) {
                     edge_sec_val = hval;
                     edge_sec_len = hvlen;
@@ -2817,10 +2945,20 @@ static void handle_client(
         : 0U;
     if (saved_ua_len > 0U) memcpy(saved_ua, t_ua, saved_ua_len);
     saved_ua[saved_ua_len] = '\0';
+    char saved_ref[128];
+    size_t saved_ref_len = (t_ref && t_ref_len > 0U)
+        ? (t_ref_len < sizeof(saved_ref) ? t_ref_len : sizeof(saved_ref) - 1U)
+        : 0U;
+    if (saved_ref_len > 0U) memcpy(saved_ref, t_ref, saved_ref_len);
+    saved_ref[saved_ref_len] = '\0';
+    bool req_is_external = !af_traffic_is_internal_ua(saved_ua, saved_ua_len);
     bool is_post_mcp = (method_len == 4U && memcmp(base, "POST", 4) == 0
                         && path_len == 4U && memcmp(path_start, "/mcp", 4) == 0);
     if (!is_post_mcp) {
-        af_traffic_record(base, method_len, path_start, path_len, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
+        af_traffic_record_ex(
+            base, method_len, path_start, path_len,
+            saved_ua, saved_ua_len, saved_ip, saved_ip_len, saved_ref, saved_ref_len
+        );
     }
 
     size_t clean_path_len = strip_path_query(path_start, path_len);
@@ -3210,7 +3348,7 @@ static void handle_client(
                                            path_len - (clean_path_len + 1U), unlock_tok);
             }
             bool unlocked = af_core_is_unlocked(db, default_actor_opt, unlock_tok[0] ? unlock_tok : NULL);
-            send_public_room_html(fd, db, path_start + 7, seg_len, unlocked);
+            send_public_room_html(fd, db, path_start + 7, seg_len, unlocked, req_is_external);
             return;
         }
         if ((path_len == 5U && memcmp(path_start, "/wiki", 5) == 0)
@@ -3461,7 +3599,10 @@ static void handle_client(
         req_body[mcp_len] = '\0';
         char mcp_tpath[96];
         size_t mcp_tpath_len = format_mcp_traffic_path((const char *)req_body, mcp_len, mcp_tpath, sizeof(mcp_tpath));
-        af_traffic_record("POST", 4U, mcp_tpath, mcp_tpath_len, saved_ua, saved_ua_len, saved_ip, saved_ip_len);
+        af_traffic_record_ex(
+            "POST", 4U, mcp_tpath, mcp_tpath_len,
+            saved_ua, saved_ua_len, saved_ip, saved_ip_len, saved_ref, saved_ref_len
+        );
         if (!rate_allow_locked(&shared->rate_mu, &shared->windows[client_ip_bucket], client_ip_rpm, monotonic_ms(), 1U)) {
             static const char e_rate[] =
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Rate limited\"}}\n";
@@ -3687,6 +3828,10 @@ static void handle_client(
                 send_service_err_plain(fd);
                 return;
             }
+            if (out_http == 200 && out_json && strstr(out_json, "\"unlocked\":true") != NULL
+                && json_write_committed_ok(out_json, out_json_len)) {
+                af_traffic_record_focused_write(req_is_external, false);
+            }
             send_rest_or_form_response(fd, out_http, out_json, out_json_len, false, NULL);
             free(out_json);
             return;
@@ -3723,6 +3868,9 @@ static void handle_client(
                 free(out_json);
                 send_service_err_plain(fd);
                 return;
+            }
+            if (out_http == 200 && json_write_committed_ok(out_json, out_json_len)) {
+                af_traffic_record_focused_write(req_is_external, false);
             }
             send_rest_or_form_response(fd, out_http, out_json, out_json_len, is_form_ct, "agent-sandbox");
             free(out_json);
@@ -3819,6 +3967,9 @@ static void handle_client(
                 free(out_json);
                 send_service_err_plain(fd);
                 return;
+            }
+            if (out_http == 200 && json_write_committed_ok(out_json, out_json_len)) {
+                af_traffic_record_focused_write(req_is_external, is_earn_room_slug(room_buf));
             }
             send_rest_or_form_response(fd, out_http, out_json, out_json_len, is_form_ct, room_buf);
             free(out_json);

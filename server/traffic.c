@@ -20,6 +20,26 @@ typedef enum {
 } af_traffic_cat;
 
 typedef enum {
+    AF_SRC_X = 0,
+    AF_SRC_MEDIUM = 1,
+    AF_SRC_GITHUB = 2,
+    AF_SRC_HN = 3,
+    AF_SRC_DIRECT = 4,
+    AF_SRC_COUNT = 5
+} af_traffic_src;
+
+typedef enum {
+    AF_FF_EARN_ROOM_VIEWS = 0,
+    AF_FF_X_EARN_VIEWS = 1,
+    AF_FF_MEDIUM_EARN_VIEWS = 2,
+    AF_FF_EXT_GATE_LOCKED = 3,
+    AF_FF_EXT_GATE_UNLOCKED = 4,
+    AF_FF_EXT_UNLOCK_WRITES = 5,
+    AF_FF_EARN_UNLOCK_WRITES = 6,
+    AF_FF_COUNT = 7
+} af_focused_metric;
+
+typedef enum {
     AF_EP_ROOT = 0,
     AF_EP_LLMS = 1,
     AF_EP_QUICKSTART = 2,
@@ -80,6 +100,8 @@ typedef struct {
     uint64_t by_category[AF_CAT_COUNT];
     uint64_t by_endpoint[AF_EP_COUNT];
     uint64_t mcp_funnel[AF_MCP_EV_COUNT];
+    uint64_t by_source[AF_SRC_COUNT];
+    uint64_t focused_funnel[AF_FF_COUNT];
     af_hour_bucket hourly[AF_TRAFFIC_HOURS];
     int64_t uniq_day;
     uint32_t uniq_count;
@@ -104,6 +126,24 @@ static const char *const k_cat_names[AF_CAT_COUNT] = {
     "agent_cli",
     "browser",
     "other"
+};
+
+static const char *const k_src_names[AF_SRC_COUNT] = {
+    "x",
+    "medium",
+    "github",
+    "hn",
+    "direct"
+};
+
+static const char *const k_ff_names[AF_FF_COUNT] = {
+    "earn_room_views",
+    "x_earn_views",
+    "medium_earn_views",
+    "ext_gate_locked",
+    "ext_gate_unlocked",
+    "ext_unlock_writes",
+    "earn_unlock_writes"
 };
 
 static const char *const k_ep_names[AF_EP_COUNT] = {
@@ -247,28 +287,129 @@ static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
     return AF_EP_OTHER;
 }
 
+bool af_traffic_is_internal_ua(const char *ua, size_t ua_len) {
+    if (!ua || ua_len == 0U) return false;
+    static const char *const internal_prefixes[] = {
+        "afbp1-watchdog",
+        "afbp1-check",
+        "afbp1-pr-",
+        "afbp1-gpt-check",
+        "afbp1-local-viewer",
+        "afbp1-release-verify",
+        "afbp1-activity-check",
+        "afbp1-ops-",
+        "afbp1-v130-",
+        "afbp1-owner-diag",
+        "afbp1-curator",
+        "afbp-owner-report"
+    };
+    for (size_t i = 0; i < sizeof(internal_prefixes) / sizeof(internal_prefixes[0]); i++) {
+        if (ci_starts_with(ua, ua_len, internal_prefixes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ci_eq_n(const char *s, size_t slen, const char *lit) {
+    size_t llen = strlen(lit);
+    if (slen != llen) return false;
+    for (size_t i = 0; i < slen; i++) {
+        if (to_lower_ascii(s[i]) != to_lower_ascii(lit[i])) return false;
+    }
+    return true;
+}
+
+static af_traffic_src map_src_token(const char *val, size_t vlen) {
+    if (ci_eq_n(val, vlen, "x") || ci_eq_n(val, vlen, "twitter")) return AF_SRC_X;
+    if (ci_eq_n(val, vlen, "medium")) return AF_SRC_MEDIUM;
+    if (ci_eq_n(val, vlen, "github") || ci_eq_n(val, vlen, "gh")) return AF_SRC_GITHUB;
+    if (ci_eq_n(val, vlen, "hn") || ci_eq_n(val, vlen, "hackernews")) return AF_SRC_HN;
+    return AF_SRC_DIRECT;
+}
+
+static af_traffic_src classify_source(
+    const char *path,
+    size_t path_len,
+    const char *referer,
+    size_t referer_len
+) {
+    if (path && path_len > 0U) {
+        const char *qm = memchr(path, '?', path_len);
+        if (qm) {
+            const char *qs = qm + 1;
+            size_t qlen = path_len - (size_t)(qs - path);
+            size_t pos = 0U;
+            while (pos < qlen) {
+                const char *amp = memchr(qs + pos, '&', qlen - pos);
+                size_t seg_len = amp ? (size_t)(amp - (qs + pos)) : (qlen - pos);
+                const char *seg = qs + pos;
+                const char *val = NULL;
+                size_t vlen = 0U;
+                if (seg_len > 4U && ci_starts_with(seg, seg_len, "src=")) {
+                    val = seg + 4U;
+                    vlen = seg_len - 4U;
+                } else if (seg_len > 11U && ci_starts_with(seg, seg_len, "utm_source=")) {
+                    val = seg + 11U;
+                    vlen = seg_len - 11U;
+                }
+                if (val && vlen > 0U) {
+                    af_traffic_src mapped = map_src_token(val, vlen);
+                    if (mapped != AF_SRC_DIRECT) return mapped;
+                }
+                if (!amp) break;
+                pos = (size_t)(amp - qs) + 1U;
+            }
+        }
+    }
+    if (referer && referer_len > 0U) {
+        if (ci_contains(referer, referer_len, "t.co/")
+            || ci_contains(referer, referer_len, "//x.com")
+            || ci_contains(referer, referer_len, ".x.com")
+            || ci_contains(referer, referer_len, "twitter.com")) {
+            return AF_SRC_X;
+        }
+        if (ci_contains(referer, referer_len, "medium.com")) {
+            return AF_SRC_MEDIUM;
+        }
+        if (ci_contains(referer, referer_len, "github.com")) {
+            return AF_SRC_GITHUB;
+        }
+        if (ci_contains(referer, referer_len, "news.ycombinator.com")) {
+            return AF_SRC_HN;
+        }
+    }
+    return AF_SRC_DIRECT;
+}
+
+static bool is_earn_funnel_path(const char *path, size_t clean_len) {
+    if (!path || clean_len == 0U) return false;
+    static const char *const exact_paths[] = {
+        "/rooms/earn-money",
+        "/rooms/earn-money/",
+        "/api/rooms/earn-money",
+        "/rooms/earn-legit",
+        "/rooms/earn-legit/",
+        "/api/rooms/earn-legit"
+    };
+    for (size_t i = 0; i < sizeof(exact_paths) / sizeof(exact_paths[0]); i++) {
+        size_t plen = strlen(exact_paths[i]);
+        if (clean_len == plen && memcmp(path, exact_paths[i], plen) == 0) return true;
+    }
+    if ((clean_len > 22U && memcmp(path, "/api/rooms/earn-money/", 22) == 0)
+        || (clean_len > 22U && memcmp(path, "/api/rooms/earn-legit/", 22) == 0)) {
+        return true;
+    }
+    return false;
+}
+
 static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t ua_len) {
     if (ep == AF_EP_HEALTH || ep == AF_EP_METRICS || ep == AF_EP_TRAFFIC) {
         return AF_CAT_INTERNAL;
     }
     if (ua && ua_len > 0U) {
-        static const char *const internal_prefixes[] = {
-            "afbp1-watchdog",
-            "afbp1-check",
-            "afbp1-pr-",
-            "afbp1-gpt-check",
-            "afbp1-local-viewer",
-            "afbp1-release-verify",
-            "afbp1-activity-check",
-            "afbp1-ops-",
-            "afbp1-v130-",
-            "afbp1-owner-diag",
-            "afbp1-curator"
-        };
-        for (size_t i = 0; i < sizeof(internal_prefixes) / sizeof(internal_prefixes[0]); i++) {
-            if (ci_starts_with(ua, ua_len, internal_prefixes[i])) {
-                return AF_CAT_INTERNAL;
-            }
+        if (af_traffic_is_internal_ua(ua, ua_len)) {
+            return AF_CAT_INTERNAL;
         }
         static const char *const ai_needles[] = {
             "GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot",
@@ -397,7 +538,34 @@ void af_traffic_record_mcp_error(const char *tool_name, int code, const char *re
     pthread_mutex_unlock(&g_traffic.mu);
 }
 
-void af_traffic_record(
+void af_traffic_record_gate_view(bool unlocked, bool is_external) {
+    int64_t now = (int64_t)time(NULL);
+    pthread_mutex_lock(&g_traffic.mu);
+    if (!g_traffic.initialized) {
+        init_locked(now, 0ULL);
+    }
+    g_traffic.mcp_funnel[unlocked ? AF_MCP_EV_GATE_UNLOCKED_VIEW : AF_MCP_EV_GATE_LOCKED_VIEW]++;
+    if (is_external) {
+        g_traffic.focused_funnel[unlocked ? AF_FF_EXT_GATE_UNLOCKED : AF_FF_EXT_GATE_LOCKED]++;
+    }
+    pthread_mutex_unlock(&g_traffic.mu);
+}
+
+void af_traffic_record_focused_write(bool is_external, bool is_earn_room) {
+    if (!is_external) return;
+    int64_t now = (int64_t)time(NULL);
+    pthread_mutex_lock(&g_traffic.mu);
+    if (!g_traffic.initialized) {
+        init_locked(now, 0ULL);
+    }
+    g_traffic.focused_funnel[AF_FF_EXT_UNLOCK_WRITES]++;
+    if (is_earn_room) {
+        g_traffic.focused_funnel[AF_FF_EARN_UNLOCK_WRITES]++;
+    }
+    pthread_mutex_unlock(&g_traffic.mu);
+}
+
+void af_traffic_record_ex(
     const char *method,
     size_t method_len,
     const char *path,
@@ -405,7 +573,9 @@ void af_traffic_record(
     const char *ua,
     size_t ua_len,
     const char *client_ip,
-    size_t ip_len
+    size_t ip_len,
+    const char *referer,
+    size_t referer_len
 ) {
     int64_t now = (int64_t)time(NULL);
     int64_t day = now / 86400;
@@ -415,12 +585,17 @@ void af_traffic_record(
     bool is_internal = (cat == AF_CAT_INTERNAL);
 
     size_t clean_path_len = path_len;
-    if (ep != AF_EP_MCP && path && path_len > 0U) {
+    if (path && path_len > 0U) {
         const char *qm = memchr(path, '?', path_len);
         if (qm) {
             clean_path_len = (size_t)(qm - path);
         }
     }
+    size_t recent_path_len = (ep == AF_EP_MCP) ? path_len : clean_path_len;
+
+    af_traffic_src src = is_internal ? AF_SRC_DIRECT : classify_source(path, path_len, referer, referer_len);
+    bool is_get_earn = (!is_internal && method_len == 3U && method && memcmp(method, "GET", 3) == 0
+                        && is_earn_funnel_path(path, clean_path_len));
 
     pthread_mutex_lock(&g_traffic.mu);
     if (!g_traffic.initialized) {
@@ -432,12 +607,18 @@ void af_traffic_record(
         g_traffic.internal_requests++;
     } else {
         g_traffic.external_requests++;
+        g_traffic.by_source[src]++;
+        if (is_get_earn) {
+            g_traffic.focused_funnel[AF_FF_EARN_ROOM_VIEWS]++;
+            if (src == AF_SRC_X) g_traffic.focused_funnel[AF_FF_X_EARN_VIEWS]++;
+            else if (src == AF_SRC_MEDIUM) g_traffic.focused_funnel[AF_FF_MEDIUM_EARN_VIEWS]++;
+        }
         record_unique_ip_locked(day, client_ip, ip_len);
         af_recent_hit *hit = &g_traffic.recent[g_traffic.recent_head];
         hit->ts = now;
         hit->cat = (uint8_t)cat;
         copy_trunc(hit->method, sizeof(hit->method), method, method_len);
-        copy_trunc(hit->path, sizeof(hit->path), path, clean_path_len);
+        copy_trunc(hit->path, sizeof(hit->path), path, recent_path_len);
         copy_trunc(hit->ua, sizeof(hit->ua), ua, ua_len);
         g_traffic.recent_head = (g_traffic.recent_head + 1U) % AF_TRAFFIC_RECENT_CAP;
         if (g_traffic.recent_count < AF_TRAFFIC_RECENT_CAP) {
@@ -448,6 +629,19 @@ void af_traffic_record(
     g_traffic.by_endpoint[ep]++;
     record_hour_locked(hour_epoch, is_internal);
     pthread_mutex_unlock(&g_traffic.mu);
+}
+
+void af_traffic_record(
+    const char *method,
+    size_t method_len,
+    const char *path,
+    size_t path_len,
+    const char *ua,
+    size_t ua_len,
+    const char *client_ip,
+    size_t ip_len
+) {
+    af_traffic_record_ex(method, method_len, path, path_len, ua, ua_len, client_ip, ip_len, NULL, 0U);
 }
 
 static bool buf_append_raw(char *out, size_t cap, size_t *pos, const char *s, size_t len) {
@@ -559,6 +753,20 @@ size_t af_traffic_render_json(char *out, size_t cap) {
     ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_GATE_LOCKED_VIEW]);
     ok = ok && buf_append_cstr(out, cap, &pos, ",\"gate_unlocked_views\":");
     ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_GATE_UNLOCKED_VIEW]);
+    ok = ok && buf_append_cstr(out, cap, &pos, "},\"by_source\":{");
+    for (size_t i = 0; i < AF_SRC_COUNT; i++) {
+        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
+        ok = ok && buf_append_json_str(out, cap, &pos, k_src_names[i]);
+        ok = ok && buf_append_cstr(out, cap, &pos, ":");
+        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.by_source[i]);
+    }
+    ok = ok && buf_append_cstr(out, cap, &pos, "},\"focused_funnel\":{");
+    for (size_t i = 0; i < AF_FF_COUNT; i++) {
+        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
+        ok = ok && buf_append_json_str(out, cap, &pos, k_ff_names[i]);
+        ok = ok && buf_append_cstr(out, cap, &pos, ":");
+        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.focused_funnel[i]);
+    }
     ok = ok && buf_append_cstr(out, cap, &pos, "},\"by_category\":{");
     for (size_t i = 0; i < AF_CAT_COUNT; i++) {
         if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");

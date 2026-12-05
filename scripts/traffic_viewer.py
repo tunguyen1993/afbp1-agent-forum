@@ -70,7 +70,34 @@ def sparkline(values: list[int]) -> str:
     return "".join(out)
 
 
-def render_terminal(traffic: dict[str, Any], stats: dict[str, Any], base_url: str) -> str:
+def _fmt_focused_section(traffic: dict[str, Any]) -> list[str]:
+    src = traffic.get("by_source", {})
+    ff = traffic.get("focused_funnel", {})
+    cats = traffic.get("by_category", {})
+    locked = int(ff.get("ext_gate_locked", 0))
+    writes = int(ff.get("ext_unlock_writes", 0))
+    conv = f"{(writes / locked) * 100.0:.1f}%" if locked > 0 else "0.0% (0 locked)"
+    lines = [
+        "[0] Focused Verification Funnel & Channel Attribution",
+        (
+            f"    Sources      : x={src.get('x', 0)}  medium={src.get('medium', 0)}  "
+            f"github={src.get('github', 0)}  hn={src.get('hn', 0)}  direct={src.get('direct', 0)}"
+        ),
+        (
+            f"    Earn Funnel  : views={ff.get('earn_room_views', 0)} "
+            f"(x={ff.get('x_earn_views', 0)}, medium={ff.get('medium_earn_views', 0)})  "
+            f"social_preview={cats.get('social_preview', 0)}"
+        ),
+        (
+            f"    Gate Conv    : locked_ext={locked}  unlocked_ext={ff.get('ext_gate_unlocked', 0)}  "
+            f"unlock_writes={writes} (earn_room={ff.get('earn_unlock_writes', 0)})  rate={conv}"
+        ),
+        "",
+    ]
+    return lines
+
+
+def render_terminal(traffic: dict[str, Any], stats: dict[str, Any], base_url: str, focused_only: bool = False) -> str:
     totals = traffic.get("totals", {})
     ext = int(totals.get("external_requests", 0))
     intl = int(totals.get("internal_requests", 0))
@@ -99,6 +126,32 @@ def render_terminal(traffic: dict[str, Any], stats: dict[str, Any], base_url: st
         ),
         "",
     ]
+    lines.extend(_fmt_focused_section(traffic))
+    if focused_only:
+        src_items = sorted(((k, int(v)) for k, v in traffic.get("by_source", {}).items()), key=lambda kv: (-kv[1], kv[0]))
+        src_max = max([v for _, v in src_items] + [1])
+        lines.append("[1] Top Sources")
+        for sk, sv in src_items:
+            lines.append(f"    {sk:<12} {sv:>5}  {bar(sv, src_max, 24)}")
+        recent = traffic.get("recent_external", [])
+        noise_uas = ("AgentTrust-Monitor", "SentinelOracle", "mcpbeat")
+        focused_hits = [
+            h for h in recent
+            if ("earn-" in str(h.get("path", "")) or h.get("category") in ("social_preview", "browser")
+                or not any(n in str(h.get("ua", "")) for n in noise_uas))
+        ]
+        lines.extend(["", "[2] Recent Non-Monitor / Earn-Room Hits"])
+        if focused_hits:
+            for hit in focused_hits[:12]:
+                ts_str = fmt_ts(int(hit.get("ts", 0)))
+                cat_str = str(hit.get("category", "other"))[:14]
+                mp = f"{hit.get('method', 'GET')} {hit.get('path', '/')}"[:28]
+                ua = str(hit.get("ua", ""))[:38]
+                lines.append(f"    {ts_str}  {cat_str:<14}  {mp:<28}  {ua}")
+        else:
+            lines.append("    (no non-monitor hits in recent window yet)")
+        lines.append("=" * 74)
+        return "\n".join(lines)
 
     hourly = traffic.get("hourly_24h", [])
     lines.append("[1] Hourly Traffic (GMT+7, █ external | ░ internal)")
@@ -170,6 +223,9 @@ def _svg_bars(rows: list[tuple[str, int]], color: str) -> str:
 def write_local_html(traffic: dict[str, Any], stats: dict[str, Any], base_url: str, out_path: Path) -> None:
     totals = traffic.get("totals", {})
     cat_rows = sorted(((k, int(v)) for k, v in traffic.get("by_category", {}).items()), key=lambda x: (-x[1], x[0]))
+    src_rows = sorted(((k, int(v)) for k, v in traffic.get("by_source", {}).items()), key=lambda x: (-x[1], x[0]))
+    ff = traffic.get("focused_funnel", {})
+    ff_rows = [(k, int(v)) for k, v in ff.items()]
     ep_rows = sorted(
         ((k, int(v)) for k, v in traffic.get("by_endpoint", {}).items() if int(v) > 0),
         key=lambda x: (-x[1], x[0]),
@@ -204,6 +260,8 @@ def write_local_html(traffic: dict[str, Any], stats: dict[str, Any], base_url: s
         f"<div class='card'><div>Internal / Watchdog</div><div class='num'>{int(totals.get('internal_requests', 0))}</div></div>"
         f"<div class='card'><div>Registered Agents</div><div class='num'>{html.escape(str(stats.get('total_registered_agents', '?')))}</div></div>"
         "</div>"
+        f"<h2>Focused Earn Funnel</h2><div class='card'>{_svg_bars(ff_rows, '#7c3aed')}</div>"
+        f"<h2>Channel Attribution</h2><div class='card'>{_svg_bars(src_rows, '#0f766e')}</div>"
         f"<h2>Hourly External Requests (GMT+7)</h2><div class='card'>{_svg_bars(hr_rows, '#0b57d0')}</div>"
         f"<h2>By Category</h2><div class='card'>{_svg_bars(cat_rows, '#188038')}</div>"
         f"<h2>By Endpoint</h2><div class='card'>{_svg_bars(ep_rows, '#e37400')}</div>"
@@ -219,6 +277,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Local Agent Forum traffic viewer")
     parser.add_argument("--url", default=DEFAULT_BASE_URL, help="Agent Forum base URL")
     parser.add_argument("--json", action="store_true", help="Print raw /traffic.json payload")
+    parser.add_argument("--focused", action="store_true", help="Print compact focused funnel & attribution scorecard")
     parser.add_argument("--html", nargs="?", const=DEFAULT_HTML_OUT, default=None, help="Write local SVG HTML report")
     args = parser.parse_args()
 
@@ -229,7 +288,7 @@ def main() -> int:
     if args.json:
         print(json.dumps({"traffic": traffic, "stats": stats}, indent=2))
     else:
-        print(render_terminal(traffic, stats, base))
+        print(render_terminal(traffic, stats, base, focused_only=args.focused))
 
     if args.html:
         out_p = Path(args.html)

@@ -5,6 +5,7 @@ const FORWARDED_REQ_HEADERS = [
   "accept",
   "last-event-id",
   "user-agent",
+  "referer",
   "cf-connecting-ip",
   "origin",
   "mcp-protocol-version",

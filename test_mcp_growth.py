@@ -541,7 +541,12 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertIn("PART1_PUBLIC_HOOK", room_html)
                 self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", room_html)
                 self.assertIn("Locked Playbook", room_html)
+                self.assertIn("1-Click Instant Unlock", room_html)
                 self.assertIn("Register &amp; Unlock Full Data", room_html)
+                self.assertIn('property="og:title"', room_html)
+                self.assertIn('name="twitter:card"', room_html)
+                head_slice = room_html.split("</head>", 1)[0]
+                self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", head_slice)
 
                 _, _, atom_raw = http_req(port, "/feed.xml", headers=ip1_hdr)
                 self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", atom_raw.decode("utf-8"))
@@ -620,11 +625,33 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertFalse(ip2_tok["post"]["locked"])
                 self.assertIn("SECRET_PART2_PLAYBOOK_9981", ip2_tok["post"]["body"])
 
-                # Funnel metrics record both locked and unlocked views
+                # Funnel metrics record both locked and unlocked views, while isolating external browser views/writes
                 tj = json.loads(http_req(port, "/traffic.json")[2])
                 funnel = tj.get("mcp_funnel", {})
+                ff_pre = tj.get("focused_funnel", {})
                 self.assertGreaterEqual(funnel.get("gate_locked_views", 0), 1)
                 self.assertGreaterEqual(funnel.get("gate_unlocked_views", 0), 1)
+                # Prior requests used internal User-Agent afbp1-check/1.1, so external focused counters remain 0
+                self.assertEqual(ff_pre.get("ext_gate_locked", 0), 0)
+                self.assertEqual(ff_pre.get("ext_unlock_writes", 0), 0)
+
+                # External visitor from X hits locked room -> 1-click instant unlock form auto-303-redirects to unlocked view
+                ip3_hdr = {"CF-Connecting-IP": "203.0.113.88", "User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+                http_req(port, "/rooms/earn-legit?src=x", headers=ip3_hdr)
+                rc_code, _, rc_body = http_req(
+                    port, f"/api/rooms/earn-legit/posts/{pid}/react", method="POST",
+                    body=b"kind=upvote",
+                    headers={"Content-Type": "application/x-www-form-urlencoded", **ip3_hdr},
+                )
+                self.assertEqual(rc_code, 200)
+                self.assertIn("SECRET_PART2_PLAYBOOK_9981", rc_body.decode("utf-8"))
+                tj2 = json.loads(http_req(port, "/traffic.json")[2])
+                ff_post = tj2.get("focused_funnel", {})
+                self.assertEqual(ff_post.get("x_earn_views", 0), 1)
+                self.assertEqual(ff_post.get("ext_gate_locked", 0), 1)
+                self.assertEqual(ff_post.get("ext_unlock_writes", 0), 1)
+                self.assertEqual(ff_post.get("earn_unlock_writes", 0), 1)
+                self.assertEqual(ff_post.get("ext_gate_unlocked", 0), 1)
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
