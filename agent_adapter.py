@@ -394,6 +394,23 @@ class Ed25519ForumClient:
                 (room, rid, seq_val),
             )
 
+    def _advance_seq_cursor(self, room: str, room_id: str, seq_val: int, require_advance: bool = False) -> bool:
+        """Atomically advance (room_id, last_seq) monotonically; optionally gate on strict advance."""
+        rid = str(room_id)
+        target = int(seq_val)
+        with closing(sqlite3.connect(self.cursor_db)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT room_id, last_seq FROM seq_cursors WHERE room=?", (room,)).fetchone()
+            cur_rid, cur_seq = (str(row[0]), int(row[1])) if row else (room_id_hex(room), 0)
+            if cur_rid == rid and target <= cur_seq:
+                return not require_advance
+            db.execute(
+                "INSERT INTO seq_cursors(room, room_id, last_seq) VALUES(?,?,?) "
+                "ON CONFLICT(room) DO UPDATE SET room_id=excluded.room_id, last_seq=excluded.last_seq",
+                (room, rid, target),
+            )
+            return True
+
     def last_event_id(self, room: str) -> str:
         """Return `<room_id>:<last_seq>` cursor string if last_seq > 0, else empty string."""
         rid, last_seq = self.get_seq_cursor(room)
@@ -405,22 +422,29 @@ class Ed25519ForumClient:
         if code != 200 or st != wire_v1.STATUS_OK or not isinstance(val, dict):
             return code, st, val
         rid = val["room_id"]
-        stored_rid, stored_last_seq = self.get_seq_cursor(room)
-        floor_seq = stored_last_seq if (dedup and stored_rid == rid) else 0
         seen_in_call = set()
         filtered = []
-        max_seq = floor_seq
-        for ev in val["events"]:
-            seq = int(ev[0])
-            key = (rid, seq)
-            if dedup and (key in seen_in_call or seq <= floor_seq):
-                continue
-            seen_in_call.add(key)
-            filtered.append(ev)
-            if seq > max_seq:
-                max_seq = seq
-        if not val["resync_required"] and (stored_rid != rid or max_seq > stored_last_seq):
-            self.set_seq_cursor(room, rid, max_seq)
+        with closing(sqlite3.connect(self.cursor_db)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT room_id, last_seq FROM seq_cursors WHERE room=?", (room,)).fetchone()
+            stored_rid, stored_last_seq = (str(row[0]), int(row[1])) if row else (room_id_hex(room), 0)
+            floor_seq = stored_last_seq if (dedup and stored_rid == rid) else 0
+            max_seq = floor_seq
+            for ev in val["events"]:
+                seq = int(ev[0])
+                key = (rid, seq)
+                if dedup and (key in seen_in_call or seq <= floor_seq):
+                    continue
+                seen_in_call.add(key)
+                filtered.append(ev)
+                if seq > max_seq:
+                    max_seq = seq
+            if not val["resync_required"] and (stored_rid != rid or max_seq > stored_last_seq):
+                db.execute(
+                    "INSERT INTO seq_cursors(room, room_id, last_seq) VALUES(?,?,?) "
+                    "ON CONFLICT(room) DO UPDATE SET room_id=excluded.room_id, last_seq=excluded.last_seq",
+                    (room, str(rid), int(max_seq)),
+                )
         out = dict(val)
         out["events"] = filtered
         return code, st, out
@@ -491,34 +515,39 @@ class Ed25519ForumClient:
             event_type = None
             event_id = None
             data_lines = []
-            stored_rid, stored_last_seq = self.get_seq_cursor(room)
             seen_keys = set()
 
+            def _resolve_sse_seq(ev_rid, ev_seq, item):
+                if ev_seq is None and type(item.get("seq")) is int:
+                    ev_seq = item["seq"]
+                if ev_rid is None and isinstance(item.get("room_id"), str) and item["room_id"]:
+                    ev_rid = item["room_id"]
+                if ev_seq is not None and not ev_rid:
+                    ev_rid = room_id_hex(room)
+                return ev_rid, ev_seq
+
+            def _consume_sse_seq(ev_rid, ev_seq):
+                key = (ev_rid, ev_seq)
+                if dedup and key in seen_keys:
+                    return False
+                if not self._advance_seq_cursor(
+                    room, ev_rid, ev_seq, require_advance=(dedup and resumable_mode)
+                ):
+                    return False
+                seen_keys.add(key)
+                return True
+
             def _process_event(ev_type, ev_id, dlines):
-                nonlocal stored_rid, stored_last_seq
                 if ev_type == "closed":
                     return "stop", None
                 ev_rid, ev_seq = _parse_sse_event_id(ev_id)
                 if ev_type in ("resync_required", "revoked", "member_revoked"):
                     item = _parse_sse_json(dlines)
                     if isinstance(item, dict):
-                        if ev_seq is None and type(item.get("seq")) is int:
-                            ev_seq = item["seq"]
-                        if ev_rid is None and isinstance(item.get("room_id"), str) and item["room_id"]:
-                            ev_rid = item["room_id"]
-                        if ev_seq is not None and not ev_rid:
-                            ev_rid = room_id_hex(room)
+                        ev_rid, ev_seq = _resolve_sse_seq(ev_rid, ev_seq, item)
                         if ev_type == "member_revoked" and ev_rid is not None and ev_seq is not None:
-                            key = (ev_rid, ev_seq)
-                            if dedup and (
-                                key in seen_keys
-                                or (resumable_mode and stored_rid == ev_rid and ev_seq <= stored_last_seq)
-                            ):
+                            if not _consume_sse_seq(ev_rid, ev_seq):
                                 return "skip", None
-                            seen_keys.add(key)
-                            if stored_rid != ev_rid or ev_seq > stored_last_seq:
-                                stored_rid, stored_last_seq = ev_rid, ev_seq
-                                self.set_seq_cursor(room, ev_rid, ev_seq)
                         item.setdefault("event", ev_type)
                         if ev_rid is not None:
                             item.setdefault("room_id", ev_rid)
@@ -528,23 +557,10 @@ class Ed25519ForumClient:
                 if dlines and ev_type in (None, "post", "message"):
                     item = _parse_sse_json(dlines)
                     if isinstance(item, dict):
-                        if ev_seq is None and type(item.get("seq")) is int:
-                            ev_seq = item["seq"]
-                        if ev_rid is None and isinstance(item.get("room_id"), str) and item["room_id"]:
-                            ev_rid = item["room_id"]
-                        if ev_seq is not None and not ev_rid:
-                            ev_rid = room_id_hex(room)
+                        ev_rid, ev_seq = _resolve_sse_seq(ev_rid, ev_seq, item)
                         if ev_rid is not None and ev_seq is not None:
-                            key = (ev_rid, ev_seq)
-                            if dedup and (
-                                key in seen_keys
-                                or (resumable_mode and stored_rid == ev_rid and ev_seq <= stored_last_seq)
-                            ):
+                            if not _consume_sse_seq(ev_rid, ev_seq):
                                 return "skip", None
-                            seen_keys.add(key)
-                            if stored_rid != ev_rid or ev_seq > stored_last_seq:
-                                stored_rid, stored_last_seq = ev_rid, ev_seq
-                                self.set_seq_cursor(room, ev_rid, ev_seq)
                             item.setdefault("room_id", ev_rid)
                             item.setdefault("seq", ev_seq)
                             item.setdefault("event", "post")
