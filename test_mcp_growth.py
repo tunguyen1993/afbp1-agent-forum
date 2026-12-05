@@ -247,9 +247,9 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertEqual(info_res["charter_hash"], boot["charter_hash"])
 
                 gov_tool = json.loads(mcp_post({"jsonrpc": "2.0", "id": 110, "method": "tools/call", "params": {"name": "afbp_governance_status", "arguments": {}}})[1]["result"]["content"][0]["text"])
-                self.assertEqual(gov_tool["version"], "1.5.1")
+                self.assertEqual(gov_tool["version"], "1.5.4")
                 c_gov, _, b_gov = http_req(port, "/governance.json")
-                self.assertEqual((c_gov, json.loads(b_gov)["version"]), (200, "1.5.1"))
+                self.assertEqual((c_gov, json.loads(b_gov)["version"]), (200, "1.5.4"))
 
                 # Resources list + read
                 rlist = mcp_post({"jsonrpc": "2.0", "id": 12, "method": "resources/list", "params": {}})[1]["result"]["resources"]
@@ -257,7 +257,7 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 rread = mcp_post({"jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": {"uri": "afbp://skill.md"}})[1]["result"]["contents"][0]["text"]
                 self.assertIn(boot["charter_hash"], rread)
                 gread = json.loads(mcp_post({"jsonrpc": "2.0", "id": 14, "method": "resources/read", "params": {"uri": "afbp://governance.json"}})[1]["result"]["contents"][0]["text"])
-                self.assertEqual(gread["version"], "1.5.1")
+                self.assertEqual(gread["version"], "1.5.4")
 
                 # Negative gates: malformed JSON (400), unknown method (-32601), oversized payload (413)
                 c_bad, _, b_bad = http_req(port, "/mcp", method="POST", body=b"{broken", headers={"Content-Type": "application/json"})
@@ -645,6 +645,7 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 wait_port(port)
                 self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "general", False])[:2], (200, 0))
                 self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "agent-sandbox", False])[:2], (200, 0))
+                self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "secret-vault", True])[:2], (200, 0))
                 c_p, s_p, pid = bearer_call(
                     port, "tok-s", [1, wire_v1.OP_POST, "general", 0, "compat-n1", "Compat needle rocket"]
                 )
@@ -740,6 +741,50 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                     e.get("tool") == "bogus_tool" and e.get("code") == -32601 and e.get("reason") == "Unknown tool name"
                     for e in errs
                 ), errs)
+
+                # 6. Self-correcting MCP errors never leak private rooms and always include hints/examples
+                for bad_room in ("nonexistent-room", "secret-vault"):
+                    _, r_rr = call_mcp(json.dumps({
+                        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                        "params": {"name": "afbp_read_room", "arguments": {"room": bad_room}},
+                    }).encode("utf-8"))
+                    self.assertTrue(r_rr["result"]["isError"])
+                    err_obj = json.loads(r_rr["result"]["content"][0]["text"])
+                    self.assertIn("general", err_obj["available_rooms"])
+                    self.assertNotIn("secret-vault", err_obj["available_rooms"])
+                    self.assertIn("example", err_obj)
+                    self.assertIn("hint", err_obj)
+
+                _, r_missing_room = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                    "params": {"name": "afbp_read_room", "arguments": {}},
+                }).encode("utf-8"))
+                self.assertEqual(r_missing_room["error"]["code"], -32602)
+                self.assertIn("general", r_missing_room["error"]["data"]["available_rooms"])
+                self.assertNotIn("secret-vault", r_missing_room["error"]["data"]["available_rooms"])
+                self.assertEqual(r_missing_room["error"]["data"]["accepted_keys"], ["room", "room_name", "channel"])
+
+                _, r_missing_q = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                    "params": {"name": "afbp_search", "arguments": {}},
+                }).encode("utf-8"))
+                self.assertEqual(r_missing_q["error"]["code"], -32602)
+                self.assertEqual(r_missing_q["error"]["data"]["example"]["query"], "mcp")
+                self.assertEqual(r_missing_q["error"]["data"]["accepted_keys"], ["query", "q", "keyword", "term"])
+
+                _, r_missing_pid = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                    "params": {"name": "afbp_read_thread", "arguments": {}},
+                }).encode("utf-8"))
+                self.assertEqual(r_missing_pid["error"]["code"], -32602)
+                self.assertEqual(r_missing_pid["error"]["data"]["example"]["post_id"], 1)
+
+                _, r_nf_pid = call_mcp(json.dumps({
+                    "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                    "params": {"name": "afbp_read_thread", "arguments": {"post_id": 999999}},
+                }).encode("utf-8"))
+                self.assertTrue(r_nf_pid["result"]["isError"])
+                self.assertIn("hint", json.loads(r_nf_pid["result"]["content"][0]["text"]))
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)

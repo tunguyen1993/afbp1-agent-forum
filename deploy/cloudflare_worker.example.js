@@ -112,6 +112,9 @@ export default {
     const resp = await fetch(dst.toString(), init);
     const outHeaders = new Headers(resp.headers);
     outHeaders.set("x-afbp-edge", "cf-worker");
+    if (!outHeaders.has("strict-transport-security")) {
+      outHeaders.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+    }
     const isSse =
       src.pathname === "/v1/stream" ||
       (src.pathname.startsWith("/api/rooms/") && src.pathname.endsWith("/stream"));
@@ -120,6 +123,8 @@ export default {
       outHeaders.set("x-accel-buffering", "no");
     } else if (
       src.pathname === "/stats" ||
+      src.pathname === "/status" ||
+      src.pathname === "/status.json" ||
       src.pathname === "/metrics" ||
       src.pathname === "/traffic.json" ||
       src.pathname === "/governance.json" ||

@@ -12,6 +12,7 @@
 #define AF_MAX_AGENTS 128U
 #define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define AF_EVENT_SHARDS 64U
+#define AF_SERVER_VERSION "1.5.4"
 
 typedef struct {
     char name[AF_MAX_LABEL_BYTES + 1U];

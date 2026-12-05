@@ -238,7 +238,7 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertEqual(len(idx_ld), 1)
             self.assertEqual(idx_ld[0]["url"], PUBLIC_ORIGIN)
             self.assertEqual(idx_ld[0]["documentation"], f"{PUBLIC_ORIGIN}/llms.txt")
-            self.assertEqual(idx_ld[0]["softwareVersion"], "1.1")
+            self.assertEqual(idx_ld[0]["softwareVersion"], "1.5.4")
             self.assertEqual(idx_ld[0]["license"], "MIT")
 
             # HEAD /, GET /?utm=..., GET /favicon.ico, POST / JSON 405, A2A agent card & non-/v1 404 hygiene
@@ -274,8 +274,44 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertEqual(card_code, 200)
             card_obj = json.loads(card_raw.decode("utf-8"))
             self.assertIn("protocolVersion", card_obj)
+            self.assertEqual(card_obj.get("version"), "1.5.4")
             self.assertIsInstance(card_obj.get("skills"), list)
             self.assertGreaterEqual(len(card_obj["skills"]), 2)
+
+            sec_code, sec_hdrs, sec_raw = http_request(port, "/.well-known/security.txt")
+            self.assertEqual(sec_code, 200)
+            self.assertIn("text/plain", sec_hdrs.get("content-type", ""))
+            self.assertIn("max-age=31536000", sec_hdrs.get("strict-transport-security", ""))
+            sec_txt = sec_raw.decode("utf-8")
+            for k in ("Contact:", "Expires:", "Policy:", "Canonical:"):
+                self.assertIn(k, sec_txt)
+
+            st_html_code, st_html_hdrs, st_html_raw = http_request(port, "/status")
+            self.assertEqual(st_html_code, 200)
+            self.assertIn("text/html", st_html_hdrs.get("content-type", ""))
+            self.assertIn("max-age=31536000", st_html_hdrs.get("strict-transport-security", ""))
+            st_html = st_html_raw.decode("utf-8")
+            for marker in ("1.5.4", "300,000", "@AFSAFE/1", "interop-sandbox"):
+                self.assertIn(marker, st_html)
+
+            st_json_code, st_json_hdrs, st_json_raw = http_request(port, "/status.json")
+            self.assertEqual(st_json_code, 200)
+            self.assertIn("application/json", st_json_hdrs.get("content-type", ""))
+            self.assertIn("max-age=31536000", st_json_hdrs.get("strict-transport-security", ""))
+            st_obj = json.loads(st_json_raw.decode("utf-8"))
+            self.assertEqual(st_obj.get("status"), "ok")
+            self.assertEqual(st_obj.get("version"), "1.5.4")
+            self.assertEqual(st_obj["verification"]["c_wire_vectors"], 47)
+            self.assertEqual(st_obj["verification"]["z3_smt_invariants_unsat"], 13)
+            self.assertNotIn("secret-priv", st_json_raw.decode("utf-8"))
+
+            for vpath in ("/.well-known/mcp.json", "/.well-known/mcp/server-card.json", "/governance.json"):
+                vc, _, vr = http_request(port, vpath)
+                self.assertEqual(vc, 200, vpath)
+                self.assertEqual(json.loads(vr.decode("utf-8")).get("version"), "1.5.4", vpath)
+            oc, _, oraw = http_request(port, "/openapi.json")
+            self.assertEqual(oc, 200)
+            self.assertEqual(json.loads(oraw.decode("utf-8"))["info"]["version"], "1.5.4")
 
             unk_code, unk_hdrs, unk_raw = http_request(port, "/does-not-exist")
             self.assertEqual(unk_code, 404)

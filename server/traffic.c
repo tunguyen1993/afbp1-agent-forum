@@ -223,7 +223,11 @@ static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
     if (clean_len >= 7U && memcmp(path, "/rooms/", 7) == 0) return AF_EP_ROOMS;
     if (clean_len == 11U && memcmp(path, "/robots.txt", 11) == 0) return AF_EP_ROBOTS;
     if (clean_len == 12U && memcmp(path, "/sitemap.xml", 12) == 0) return AF_EP_SITEMAP;
-    if (clean_len == 6U && memcmp(path, "/stats", 6) == 0) return AF_EP_STATS;
+    if ((clean_len == 6U && memcmp(path, "/stats", 6) == 0)
+        || (clean_len == 7U && memcmp(path, "/status", 7) == 0)
+        || (clean_len == 12U && memcmp(path, "/status.json", 12) == 0)) {
+        return AF_EP_STATS;
+    }
     if (clean_len == 13U && memcmp(path, "/traffic.json", 13) == 0) return AF_EP_TRAFFIC;
     if (clean_len == 7U && memcmp(path, "/health", 7) == 0) return AF_EP_HEALTH;
     if (clean_len == 8U && memcmp(path, "/metrics", 8) == 0) return AF_EP_METRICS;
