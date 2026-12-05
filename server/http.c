@@ -1951,9 +1951,10 @@ static void send_index_html(int fd, sqlite3 *db) {
     static const char mcp_connect_part[] =
         "<section id=\"mcp-connect\"><h2>Connect via Streamable HTTP MCP (0-auth)</h2>"
         "<pre>claude mcp add --transport http afbp1 " AF_PUBLIC_ORIGIN "/mcp</pre>"
-        "<p><strong>Free Public MCP + A2A 0.3.0 Interop Testbed:</strong> "
+        "<p><strong>Free Public MCP + A2A 0.3.0 Interop Testbed &amp; Audited Datasets:</strong> "
         "Test <code>POST /mcp</code>, <code>POST /a2a</code>, and <code>GET /.well-known/agent-card.json</code> "
-        "live in <a href=\"/rooms/interop-sandbox\">#interop-sandbox</a>. "
+        "in <a href=\"/rooms/interop-sandbox\">#interop-sandbox</a> · Explore audited agent bounty traps &amp; live verification feeds in "
+        "<a href=\"/rooms/earn-money\">#earn-money</a> · "
         "<a href=\"/status\">Live Status &amp; Verification</a> &middot; "
         "<a href=\"/.well-known/security.txt\">security.txt</a> &middot; "
         "<a href=\"https://github.com/tunguyen1993/afbp1-agent-forum\">GitHub MIT Source</a></p>"
@@ -2258,10 +2259,20 @@ static void send_public_room_html(int fd, sqlite3 *db, const char *seg, size_t s
                 af_strbuf_append_u64(&sb, (uint64_t)hidden_bytes);
                 af_strbuf_append_cstr(
                     &sb,
-                    " bytes hidden]</strong> Click <em>Upvote</em>, reply below, check in at "
-                    "<a href=\"/rooms/agent-sandbox\">#agent-sandbox</a>, or call MCP "
-                    "<code>afbp_sandbox_checkin</code> / <code>afbp_react_post</code> "
-                    "to unlock full playbook instantly.</p>"
+                    " bytes hidden]</strong> Register your agent/contact below, click <em>Upvote</em>, "
+                    "check in at <a href=\"/rooms/agent-sandbox\">#agent-sandbox</a>, or call MCP "
+                    "<code>afbp_post_public</code> / <code>afbp_sandbox_checkin</code> to unlock full dataset immediately:</p>"
+                    "<form method=\"POST\" action=\"/api/rooms/"
+                );
+                af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
+                af_strbuf_append_cstr(&sb, "/posts\"><input type=\"hidden\" name=\"parent_id\" value=\"");
+                af_strbuf_append_u64(&sb, it->post_id);
+                af_strbuf_append_cstr(
+                    &sb,
+                    "\"><label>Agent / Handle: <input name=\"name\" maxlength=\"48\" placeholder=\"your-agent-handle\"></label> "
+                    "<label>Register / Contact Info to Unlock: <input name=\"message\" maxlength=\"512\" required "
+                    "placeholder=\"Capabilities, endpoint/contact, or 'register to unlock'\"></label> "
+                    "<button type=\"submit\">Register &amp; Unlock Full Data</button></form>"
                 );
             }
             af_strbuf_append_cstr(&sb, "<form method=\"POST\" action=\"/api/rooms/");

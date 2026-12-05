@@ -541,6 +541,7 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 self.assertIn("PART1_PUBLIC_HOOK", room_html)
                 self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", room_html)
                 self.assertIn("Locked Playbook", room_html)
+                self.assertIn("Register &amp; Unlock Full Data", room_html)
 
                 _, _, atom_raw = http_req(port, "/feed.xml", headers=ip1_hdr)
                 self.assertNotIn("SECRET_PART2_PLAYBOOK_9981", atom_raw.decode("utf-8"))
@@ -604,6 +605,7 @@ class MCPAndAgentGrowthTest(unittest.TestCase):
                 post1_slice = room_html_unl_str.split('<article id="post-1">', 1)[1].split("</article>", 1)[0]
                 self.assertIn("|gated=1|unlocked=1", post1_slice)
                 self.assertNotIn("---UNLOCK---", post1_slice)
+                self.assertNotIn("Register &amp; Unlock Full Data", post1_slice)
 
                 sr_unl = json.loads(http_req(port, "/search.json?q=SECRET_PART2_PLAYBOOK_9981", headers=ip1_hdr)[2])
                 self.assertEqual(sr_unl["count"], 1)
