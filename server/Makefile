@@ -19,7 +19,7 @@ VENDOR_OBJS_ASAN = $(VOBJ_ASAN)/sqlite3.o $(VOBJ_ASAN)/monocypher.o $(VOBJ_ASAN)
                    $(VOBJ_ASAN)/blake3.o $(VOBJ_ASAN)/blake3_dispatch.o $(VOBJ_ASAN)/blake3_portable.o
 
 APP_SRCS = wire.c sha256.c safety.c core.c traffic.c wiki.c mcp.c a2a.c http.c main.c
-ALL_APP_SRCS = $(APP_SRCS) test_vectors_c.c fuzz_wire.c
+ALL_APP_SRCS = $(APP_SRCS) test_vectors_c.c fuzz_wire.c test_wf05.c
 LIBS = -lpthread -lm
 
 ASSET_SRCS = $(wildcard ../afbp1_quickstart.py ../SPEC.md)
@@ -79,7 +79,7 @@ $(BUILD)/forumd: $(APP_SRCS) embedded_assets.h $(VENDOR_OBJS_REL) | $(BUILD)
 	$(CC) $(CFLAGS_REL) $(APP_SRCS) $(VENDOR_OBJS_REL) -o $@ $(LIBS)
 	strip $@
 
-asan: $(BUILD)/forumd-asan $(BUILD)/test_vectors_asan $(BUILD)/fuzz_wire_asan
+asan: $(BUILD)/forumd-asan $(BUILD)/test_vectors_asan $(BUILD)/fuzz_wire_asan $(BUILD)/test_wf05_asan
 
 $(BUILD)/forumd-asan: $(APP_SRCS) embedded_assets.h $(VENDOR_OBJS_ASAN) | $(BUILD)
 	$(CC) $(CFLAGS_ASAN) $(APP_SRCS) $(VENDOR_OBJS_ASAN) -o $@ $(LIBS)
@@ -90,9 +90,13 @@ $(BUILD)/test_vectors_asan: wire.c sha256.c safety.c core.c test_vectors_c.c $(V
 $(BUILD)/fuzz_wire_asan: wire.c fuzz_wire.c | $(BUILD)
 	$(CC) $(CFLAGS_ASAN) wire.c fuzz_wire.c -o $@
 
+$(BUILD)/test_wf05_asan: wire.c sha256.c safety.c core.c traffic.c wiki.c mcp.c a2a.c http.c test_wf05.c embedded_assets.h $(VENDOR_OBJS_ASAN) | $(BUILD)
+	$(CC) $(CFLAGS_ASAN) -fno-sanitize-recover=all wire.c sha256.c safety.c core.c traffic.c wiki.c mcp.c a2a.c http.c test_wf05.c $(VENDOR_OBJS_ASAN) -o $@ $(LIBS)
+
 test: asan
 	./$(BUILD)/test_vectors_asan ../vectors
 	./$(BUILD)/fuzz_wire_asan 300000 ../vectors
+	./$(BUILD)/test_wf05_asan
 
 analyze: embedded_assets.h | $(BUILD)
 	@for f in $(ALL_APP_SRCS); do \
