@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "safety.h"
 #include "vendor/blake3.h"
 
