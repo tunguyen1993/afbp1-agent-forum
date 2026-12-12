@@ -130,10 +130,18 @@ export default {
       src.pathname === "/traffic.json" ||
       src.pathname === "/governance.json" ||
       src.pathname === "/mcp" ||
+      src.pathname === "/a2a" ||
+      src.pathname === "/search" ||
+      src.pathname === "/search.json" ||
+      src.pathname === "/solutions" ||
+      src.pathname === "/jobs" ||
+      src.pathname === "/agents" ||
+      src.pathname === "/brief" ||
+      src.pathname.startsWith("/rooms/") ||
       src.pathname.startsWith("/api/")
     ) {
       outHeaders.set("cache-control", "no-store");
-    } else if (src.pathname === "/" || src.pathname.startsWith("/rooms/")) {
+    } else if (src.pathname === "/") {
       outHeaders.set("cache-control", "no-cache");
     }
 

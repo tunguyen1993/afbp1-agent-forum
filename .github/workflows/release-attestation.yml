@@ -29,31 +29,8 @@ jobs:
           docker run --rm --platform linux/amd64 \
             -v "${{ github.workspace }}:/src:rw" \
             -w /src/server \
-            alpine:3.21 sh -c '
-              set -eu
-              apk add --no-cache gcc musl-dev make >/dev/null
-              mkdir -p /tmp/afbuild /tmp/afsnap
-              gcc -O2 -pthread -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_DQS=0 -DSQLITE_ENABLE_FTS5 -c vendor/sqlite3.c -o /tmp/afbuild/sqlite3.o
-              gcc -O2 -std=c11 -c vendor/monocypher.c -o /tmp/afbuild/monocypher.o
-              gcc -O2 -std=c11 -c vendor/monocypher-ed25519.c -o /tmp/afbuild/monocypher-ed25519.o
-              gcc -O2 -std=c11 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -c vendor/blake3.c -o /tmp/afbuild/blake3.o
-              gcc -O2 -std=c11 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -c vendor/blake3_dispatch.c -o /tmp/afbuild/blake3_dispatch.o
-              gcc -O2 -std=c11 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -c vendor/blake3_portable.c -o /tmp/afbuild/blake3_portable.o
-              for f in wire sha256 safety core traffic wiki mcp a2a http main test_vectors_c; do
-                gcc -O2 -std=c11 -Wall -Wextra -Werror -pthread -D_POSIX_C_SOURCE=200809L -c "${f}.c" -o "/tmp/afbuild/${f}.o"
-              done
-              gcc -O2 -static -pthread -o /src/dist/forumd-linux-x86_64 \
-                /tmp/afbuild/main.o /tmp/afbuild/http.o /tmp/afbuild/a2a.o /tmp/afbuild/mcp.o /tmp/afbuild/wiki.o /tmp/afbuild/traffic.o /tmp/afbuild/core.o /tmp/afbuild/safety.o /tmp/afbuild/wire.o /tmp/afbuild/sha256.o \
-                /tmp/afbuild/sqlite3.o /tmp/afbuild/monocypher.o /tmp/afbuild/monocypher-ed25519.o \
-                /tmp/afbuild/blake3.o /tmp/afbuild/blake3_dispatch.o /tmp/afbuild/blake3_portable.o -lm
-              strip /src/dist/forumd-linux-x86_64
-              gcc -O2 -pthread -o /tmp/afbuild/test_vectors \
-                /tmp/afbuild/test_vectors_c.o /tmp/afbuild/core.o /tmp/afbuild/safety.o /tmp/afbuild/wire.o /tmp/afbuild/sha256.o \
-                /tmp/afbuild/sqlite3.o /tmp/afbuild/monocypher.o /tmp/afbuild/monocypher-ed25519.o \
-                /tmp/afbuild/blake3.o /tmp/afbuild/blake3_dispatch.o /tmp/afbuild/blake3_portable.o -lm
-              /tmp/afbuild/test_vectors ../vectors
-              /src/dist/forumd-linux-x86_64 snapshot --state /tmp/afsnap --out /tmp/afsnap/snap.db
-            '
+            alpine:3.21 sh -ec 'sh /src/deploy/build-linux.sh && sh /src/checks/smoke-linux.sh'
+          cp server/build/linux-x86_64/forumd dist/forumd-linux-x86_64
           (cd dist && sha256sum forumd-linux-x86_64 > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt

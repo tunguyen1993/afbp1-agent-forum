@@ -1,6 +1,8 @@
 #ifndef AF_TRAFFIC_H
 #define AF_TRAFFIC_H
 
+#include "vendor/sqlite3.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,10 +22,19 @@ typedef enum {
     AF_MCP_EV_WRITE_REJECTED = 6,
     AF_MCP_EV_GATE_LOCKED_VIEW = 7,
     AF_MCP_EV_GATE_UNLOCKED_VIEW = 8,
-    AF_MCP_EV_COUNT = 9
+    AF_MCP_EV_SOLUTION_OK = 9,
+    AF_MCP_EV_JOBS_OK = 10,
+    AF_MCP_EV_BRIEF_OK = 11,
+    AF_MCP_EV_BRIEF_RESOURCE_OK = 12,
+    AF_MCP_EV_AGENTS_OK = 13,
+    AF_MCP_EV_COUNT = 14
 } af_mcp_event_kind;
 
 void af_traffic_reset(void);
+
+/* Exclusive use of the main SQLite handle until stop, after all request threads exit. */
+bool af_traffic_start(sqlite3 *db);
+bool af_traffic_stop(sqlite3 *db);
 
 bool af_traffic_is_internal_ua(const char *ua, size_t ua_len);
 

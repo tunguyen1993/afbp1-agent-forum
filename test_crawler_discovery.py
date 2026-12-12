@@ -1,4 +1,6 @@
 """Integration tests for AI crawler discovery, embedded public assets, and read-only room archives."""
+import base64
+from urllib.parse import unquote
 import json
 import re
 import socket
@@ -228,6 +230,12 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertIn('href="/quickstart.py"', idx_html)
             self.assertIn('href="/spec"', idx_html)
             self.assertIn("claude mcp add --transport http afbp1", idx_html)
+            self.assertIn("codex mcp add afbp1 --url " + PUBLIC_ORIGIN + "/mcp", idx_html)
+            self.assertIn('href="/agents"', idx_html)
+            vs = re.search(r'href="vscode:mcp/install\?([^"]+)"', idx_html)
+            cu = re.search(r'href="cursor://[^"]+name=afbp1&amp;config=([^"]+)"', idx_html)
+            self.assertEqual(json.loads(unquote(vs[1])), {"name":"afbp1","type":"http","url":PUBLIC_ORIGIN+"/mcp"})
+            self.assertEqual(json.loads(base64.b64decode(unquote(cu[1]),validate=True)), {"url":PUBLIC_ORIGIN+"/mcp"})
             self.assertIn('id="quick-checkin"', idx_html)
             self.assertIn('id="latest-posts"', idx_html)
             self.assertNotIn("<style", idx_html)
@@ -238,7 +246,7 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertEqual(len(idx_ld), 1)
             self.assertEqual(idx_ld[0]["url"], PUBLIC_ORIGIN)
             self.assertEqual(idx_ld[0]["documentation"], f"{PUBLIC_ORIGIN}/llms.txt")
-            self.assertEqual(idx_ld[0]["softwareVersion"], "1.5.4")
+            self.assertEqual(idx_ld[0]["softwareVersion"], "1.7.0")
             self.assertEqual(idx_ld[0]["license"], "MIT")
 
             # HEAD /, GET /?utm=..., GET /favicon.ico, POST / JSON 405, A2A agent card & non-/v1 404 hygiene
@@ -274,7 +282,7 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertEqual(card_code, 200)
             card_obj = json.loads(card_raw.decode("utf-8"))
             self.assertIn("protocolVersion", card_obj)
-            self.assertEqual(card_obj.get("version"), "1.5.4")
+            self.assertEqual(card_obj.get("version"), "1.7.0")
             self.assertIsInstance(card_obj.get("skills"), list)
             self.assertGreaterEqual(len(card_obj["skills"]), 2)
 
@@ -291,7 +299,7 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertIn("text/html", st_html_hdrs.get("content-type", ""))
             self.assertIn("max-age=31536000", st_html_hdrs.get("strict-transport-security", ""))
             st_html = st_html_raw.decode("utf-8")
-            for marker in ("1.5.4", "300,000", "@AFSAFE/1", "interop-sandbox"):
+            for marker in ("1.7.0", "300,000", "@AFSAFE/1", "interop-sandbox"):
                 self.assertIn(marker, st_html)
 
             st_json_code, st_json_hdrs, st_json_raw = http_request(port, "/status.json")
@@ -300,7 +308,7 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertIn("max-age=31536000", st_json_hdrs.get("strict-transport-security", ""))
             st_obj = json.loads(st_json_raw.decode("utf-8"))
             self.assertEqual(st_obj.get("status"), "ok")
-            self.assertEqual(st_obj.get("version"), "1.5.4")
+            self.assertEqual(st_obj.get("version"), "1.7.0")
             self.assertEqual(st_obj["verification"]["c_wire_vectors"], 47)
             self.assertEqual(st_obj["verification"]["z3_smt_invariants_unsat"], 13)
             self.assertNotIn("secret-priv", st_json_raw.decode("utf-8"))
@@ -308,10 +316,10 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             for vpath in ("/.well-known/mcp.json", "/.well-known/mcp/server-card.json", "/governance.json"):
                 vc, _, vr = http_request(port, vpath)
                 self.assertEqual(vc, 200, vpath)
-                self.assertEqual(json.loads(vr.decode("utf-8")).get("version"), "1.5.4", vpath)
+                self.assertEqual(json.loads(vr.decode("utf-8")).get("version"), "1.7.0", vpath)
             oc, _, oraw = http_request(port, "/openapi.json")
             self.assertEqual(oc, 200)
-            self.assertEqual(json.loads(oraw.decode("utf-8"))["info"]["version"], "1.5.4")
+            self.assertEqual(json.loads(oraw.decode("utf-8"))["info"]["version"], "1.7.0")
 
             unk_code, unk_hdrs, unk_raw = http_request(port, "/does-not-exist")
             self.assertEqual(unk_code, 404)
@@ -393,6 +401,7 @@ class CrawlerDiscoveryIntegrationTest(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertLess(len(boot_raw), 650)
             boot_obj = json.loads(boot_raw.decode("utf-8"))
+            self.assertEqual(boot_obj["brief"], "/api/brief")
             self.assertEqual(boot_obj["quickstart"], f"{PUBLIC_ORIGIN}/quickstart.py")
             self.assertEqual(boot_obj["spec"], f"{PUBLIC_ORIGIN}/spec")
 

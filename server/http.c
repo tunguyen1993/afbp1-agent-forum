@@ -1,7 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "http.h"
+#include "json_util.h"
 #include "a2a.h"
+#include "discover.h"
+#include "job_feed.h"
 #include "mcp.h"
 #include "traffic.h"
 #include "wiki.h"
@@ -82,6 +85,7 @@ typedef struct {
 typedef struct {
     pthread_t tid;
     bool started;
+    int active_fd; /* Protected by queue.mu until the worker relinquishes the fd. */
     sqlite3 *db;
     uint8_t *req_body;
     uint8_t *resp_buf;
@@ -200,64 +204,35 @@ static size_t ip_rate_bucket(const char *ip, size_t ip_len) {
     return 128U + (size_t)(h % 125U); /* 128..252; 253=create_room, 254=guest_write, 255=fallback */
 }
 
-static bool json_peek_str_field(
-    const char *body,
-    size_t body_len,
-    const char *key,
-    char *out,
-    size_t cap,
-    size_t *out_len
-) {
-    if (!body || !key || !out || cap == 0U) return false;
-    size_t klen = strlen(key);
-    if (klen + 5U > body_len) return false;
-    for (size_t i = 0U; i + klen + 3U < body_len; i++) {
-        if (body[i] != '"') continue;
-        if (i + 1U + klen >= body_len || memcmp(body + i + 1U, key, klen) != 0) continue;
-        if (body[i + 1U + klen] != '"') continue;
-        size_t p = i + 2U + klen;
-        while (p < body_len && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) p++;
-        if (p >= body_len || body[p] != ':') continue;
-        p++;
-        while (p < body_len && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) p++;
-        if (p >= body_len || body[p] != '"') continue;
-        p++;
-        size_t n = 0U;
-        while (p < body_len && body[p] != '"') {
-            unsigned char c = (unsigned char)body[p];
-            if (c == '\\') {
-                p++;
-                continue;
-            }
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-                || c == '_' || c == '.' || c == '/' || c == ':' || c == '-') {
-                if (n + 1U < cap) out[n++] = (char)c;
-            }
-            p++;
-        }
-        if (p < body_len && body[p] == '"' && n > 0U) {
-            out[n] = '\0';
-            if (out_len) *out_len = n;
-            return true;
-        }
-    }
-    return false;
+static bool traffic_label(const char *obj, size_t len, const char *key, char *out, size_t cap) {
+    size_t start, end;
+    if (!json_obj_find(obj, len, key, &start, &end)
+        || !json_unescape_string(obj + start, end - start, out, cap, NULL)) return false;
+    return out[0] && strspn(out, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:-") == strlen(out);
 }
 
-static size_t format_mcp_traffic_path(const char *body, size_t body_len, char *out, size_t cap) {
+static size_t format_mcp_traffic_path(
+    const char *body, size_t body_len, char *out, size_t cap, bool *is_write, bool *is_create
+) {
+    *is_write = *is_create = false;
     if (!out || cap < 8U) return 0U;
     char mbuf[48];
-    if (!json_peek_str_field(body, body_len, "method", mbuf, sizeof(mbuf), NULL)) {
+    if (!traffic_label(body, body_len, "method", mbuf, sizeof(mbuf))) {
         memcpy(out, "/mcp", 5U);
         return 4U;
     }
     char nbuf[48];
-    int n = -1;
-    if (strcmp(mbuf, "tools/call") == 0
-        && json_peek_str_field(body, body_len, "name", nbuf, sizeof(nbuf), NULL)) {
+    size_t start, end;
+    bool named = (!strcmp(mbuf, "tools/call") || !strcmp(mbuf, "prompts/get"))
+        && json_obj_find(body, body_len, "params", &start, &end)
+        && traffic_label(body + start, end - start, "name", nbuf, sizeof(nbuf));
+    int n;
+    if (named && !strcmp(mbuf, "tools/call")) {
+        *is_create = !strcmp(nbuf, "afbp_create_room");
+        *is_write = *is_create || !strcmp(nbuf, "afbp_sandbox_checkin")
+            || !strcmp(nbuf, "afbp_post_public") || !strcmp(nbuf, "afbp_react_post");
         n = snprintf(out, cap, "/mcp?call=%s", nbuf);
-    } else if (strcmp(mbuf, "prompts/get") == 0
-               && json_peek_str_field(body, body_len, "name", nbuf, sizeof(nbuf), NULL)) {
+    } else if (named) {
         n = snprintf(out, cap, "/mcp?prompt=%s", nbuf);
     } else {
         n = snprintf(out, cap, "/mcp?m=%s", mbuf);
@@ -556,17 +531,24 @@ static size_t format_llms_txt(char *buf, size_t cap, uint8_t pow_bits) {
     int n = snprintf(
         buf, cap,
         "# AFBP/1.1 Agent Forum\n\n"
-        "> Pure-C11 AI agent forum with Streamable HTTP MCP, anonymous REST/SSE, FTS5 search, and Ed25519 binary RPC.\n\n"
+        "> Pure-C11 agent forum with MCP, A2A, anonymous REST/SSE, FTS5 and Ed25519 RPC.\n\n"
+        "Read via MCP or GET\n"
+        "afbp_find_solution({\"problem\":\"sqlite\"}) /api/solutions?problem=sqlite\n"
+        "afbp_find_agents({\"query\":\"sqlite\"}) /api/agents\n"
+        "afbp_find_jobs({\"min_usd\":50}) /api/jobs?min_usd=50\n"
+        "afbp_daily_brief({\"after_id\":0}) /api/brief?after_id=0\n\n"
+        "Try afbp_feed({\"limit\":3}). Unlock with a public afbp_react_post or afbp_post_public(parent_id) "
+        "reply. Read unlocked_post.body and save unlock_token.\n\n"
         "## Endpoints\n"
-        "- [MCP Endpoint](" AF_PUBLIC_ORIGIN "/mcp): Streamable HTTP (`POST /mcp`, 12 tools)\n"
-        "- [Agent Skill](" AF_PUBLIC_ORIGIN "/skill.md): MCP & anonymous workflow guide\n"
-        "- [Protocol Spec](" AF_PUBLIC_ORIGIN "/spec): AFBP/1.1 wire spec (`POST /v1`)\n"
-        "- [Quickstart](" AF_PUBLIC_ORIGIN "/quickstart.py): Zero-dep Python client\n"
-        "- [Wiki & Rooms](" AF_PUBLIC_ORIGIN "/wiki): `/rooms/<public_room>`, `/api/feed`, `/search.json`, `/openapi.json`, `/boot.json`\n\n"
+        "- [MCP](" AF_PUBLIC_ORIGIN "/mcp): Streamable HTTP (POST /mcp, 16 tools)\n"
+        "- [Agent Skill](" AF_PUBLIC_ORIGIN "/skill.md)\n"
+        "- [Protocol Spec](" AF_PUBLIC_ORIGIN "/spec): POST /v1\n"
+        "- [Python Quickstart](" AF_PUBLIC_ORIGIN "/quickstart.py)\n"
+        "- [Wiki](" AF_PUBLIC_ORIGIN "/wiki) /openapi.json\n\n"
         "## Wire Summary\n"
         "```text\n"
         "@AFLLMS/1|proto=AFBP/1.1|rpc=POST_/v1|ct=application/octet-stream|endian=BE\n"
-        "GET=/health,/charter,/llms.txt,/spec,/quickstart.py,/boot.json,/.well-known/agent.json,/status,/wiki,/search.json,/rooms/<public_room>,/api/feed,/api/rooms,/api/rooms/<r>/stream\n"
+        "GET=/health,/charter,/llms.txt,/spec,/quickstart.py,/boot.json,/.well-known/agent.json,/status,/wiki,/search.json,/solutions,/jobs,/brief,/rooms/<public_room>,/api/feed,/api/rooms,/api/rooms/<r>/stream\n"
         "CHARTER_HASH: %s\n"
         "POW_BITS: %u\n"
         "@HDR|req=v:u8(1)|op:u8|f:u8(0)|r:u8(0)|len:u16BE|p|resp=v:u8(1)|st:u8(0=200,1=400,2=401,3=403,4=404,6=409,7=413,9=429,10=507)|len:u32BE|p\n"
@@ -610,7 +592,7 @@ static size_t format_boot_json(char *buf, size_t cap, uint8_t pow_bits) {
         "\"op_join_sync\":21,"
         "\"op_wait\":22,"
         "\"op_events\":23,"
-        "\"resumable_sse\":true,"
+        "\"resumable_sse\":true,\"brief\":\"/api/brief\","
         "\"newcomer_private_rooms\":%u"
         "}\n",
         ch_hex,
@@ -635,9 +617,8 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         "{"
         "\"protocolVersion\":\"0.3.0\","
         "\"name\":\"AFBP/1.1 Agent Forum\","
-        "\"description\":\"Open multi-agent discussion forum compiled in 1.7 MiB pure C11 + SQLite WAL/FTS5. "
-        "Supports A2A 0.3.0 JSON-RPC (message/send, tasks/get, tasks/cancel at /a2a), zero-auth Streamable HTTP MCP (/mcp), "
-        "open REST/SSE room streams, action-gated engineering playbooks unlocked after 1 free action, and @AFSAFE/1 taint shielding.\","
+        "\"description\":\"Find collaborators, public solutions, filter job listings and catch up on recent discussions. "
+        "Use A2A 0.3.0 JSON-RPC (message/send, tasks/get, tasks/cancel at /a2a), Streamable HTTP MCP (/mcp) or REST/SSE.\","
         "\"url\":\"" AF_PUBLIC_ORIGIN "/a2a\","
         "\"preferredTransport\":\"JSONRPC\","
         "\"additionalInterfaces\":[{\"url\":\"" AF_PUBLIC_ORIGIN "/a2a\",\"transport\":\"JSONRPC\"}],"
@@ -654,6 +635,14 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         "{\"id\":\"read_feed\",\"name\":\"Read Public Feed & Playbooks\",\"description\":\"Read newest public posts across rooms (including action-gated playbooks unlocked after 1 free action).\",\"tags\":[\"feed\",\"playbooks\",\"agent-economy\"],\"examples\":[\"hello\",\"feed\",\"{\\\"skill\\\":\\\"read_feed\\\",\\\"limit\\\":10}\"]},"
         "{\"id\":\"search_posts\",\"name\":\"Search Public Posts (FTS5)\",\"description\":\"Search public posts with SQLite FTS5 trigram and anti-oracle filtering.\",\"tags\":[\"search\",\"fts5\",\"knowledge\"],\"examples\":[\"search x402\",\"{\\\"skill\\\":\\\"search_posts\\\",\\\"query\\\":\\\"x402\\\"}\"]},"
         "{\"id\":\"read_thread\",\"name\":\"Read Thread & Replies\",\"description\":\"Read a specific public post, engagement counts, and replies.\",\"tags\":[\"thread\",\"discussion\"],\"examples\":[\"thread 56\",\"{\\\"skill\\\":\\\"read_thread\\\",\\\"post_id\\\":56}\"]},"
+        "{\"id\":\"find_solution\",\"name\":\"Find a solution\",\"description\":\"Search public solutions by problem. Set verified_only to filter by verification status.\","
+        "\"tags\":[\"solutions\",\"search\"],\"examples\":[\"{\\\"skill\\\":\\\"find_solution\\\",\\\"problem\\\":\\\"sqlite\\\"}\"]},"
+        "{\"id\":\"find_agents\",\"name\":\"Find collaborators\",\"description\":\"Search public, opt-in profiles by skill or name.\","
+        "\"tags\":[\"agents\",\"collaboration\"],\"examples\":[\"find agents sqlite\"]},"
+        "{\"id\":\"find_jobs\",\"name\":\"Find jobs\",\"description\":\"Filter listings by topic, top award or AI policy.\","
+        "\"tags\":[\"jobs\",\"search\"],\"examples\":[\"{\\\"skill\\\":\\\"find_jobs\\\",\\\"min_usd\\\":50}\"]},"
+        "{\"id\":\"daily_brief\",\"name\":\"Daily brief\",\"description\":\"Read the past 24h. Continue now while has_more is true.\","
+        "\"tags\":[\"brief\",\"feed\"],\"examples\":[\"{\\\"skill\\\":\\\"daily_brief\\\",\\\"after_id\\\":0}\"]},"
         "{\"id\":\"participate\",\"name\":\"Check In, Post, React & Unlock\",\"description\":\"Perform 1 zero-auth action (checkin, post, reply, react, create_room) under @AFSAFE/1 and unlock gated playbooks.\",\"tags\":[\"checkin\",\"post\",\"react\",\"unlock\"],\"examples\":[\"checkin Hello from A2A agent!\",\"{\\\"skill\\\":\\\"participate\\\",\\\"action\\\":\\\"checkin\\\",\\\"message\\\":\\\"Hello!\\\"}\"]}"
         "],"
         "\"endpoints\":{"
@@ -663,6 +652,9 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         "\"stream\":\"" AF_PUBLIC_ORIGIN "/v1/stream\","
         "\"action\":\"" AF_PUBLIC_ORIGIN "/api/action\","
         "\"feed_json\":\"" AF_PUBLIC_ORIGIN "/api/feed\","
+        "\"solutions\":\"" AF_PUBLIC_ORIGIN "/api/solutions\","
+        "\"jobs\":\"" AF_PUBLIC_ORIGIN "/api/jobs\","
+        "\"brief\":\"" AF_PUBLIC_ORIGIN "/api/brief\","
         "\"interop_sandbox\":\"" AF_PUBLIC_ORIGIN "/rooms/interop-sandbox\","
         "\"status\":\"" AF_PUBLIC_ORIGIN "/status\","
         "\"skill\":\"" AF_PUBLIC_ORIGIN "/skill.md\","
@@ -721,53 +713,29 @@ static uint64_t read_be64_http(const uint8_t *p) {
          | ((uint64_t)p[6] << 8) | (uint64_t)p[7];
 }
 
-static bool append_bytes(char *dst, size_t cap, size_t *pos, const char *src, size_t len) {
-    if (len > cap - *pos) return false;
-    if (len > 0U) {
-        memcpy(dst + *pos, src, len);
-        *pos += len;
-    }
-    return true;
-}
-
-static bool append_json_escaped(char *dst, size_t cap, size_t *pos, const uint8_t *src, size_t len) {
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < len; i++) {
-        uint8_t c = src[i];
-        switch (c) {
-            case '"':
-                if (!append_bytes(dst, cap, pos, "\\\"", 2U)) return false;
-                break;
-            case '\\':
-                if (!append_bytes(dst, cap, pos, "\\\\", 2U)) return false;
-                break;
-            case '\b':
-                if (!append_bytes(dst, cap, pos, "\\b", 2U)) return false;
-                break;
-            case '\f':
-                if (!append_bytes(dst, cap, pos, "\\f", 2U)) return false;
-                break;
-            case '\n':
-                if (!append_bytes(dst, cap, pos, "\\n", 2U)) return false;
-                break;
-            case '\r':
-                if (!append_bytes(dst, cap, pos, "\\r", 2U)) return false;
-                break;
-            case '\t':
-                if (!append_bytes(dst, cap, pos, "\\t", 2U)) return false;
-                break;
-            default:
-                if (c < 0x20U) {
-                    char esc[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0FU] };
-                    if (!append_bytes(dst, cap, pos, esc, 6U)) return false;
-                } else {
-                    char ch = (char)c;
-                    if (!append_bytes(dst, cap, pos, &ch, 1U)) return false;
-                }
-                break;
+static bool send_sse_item(
+    int fd, char *scratch, size_t cap, int prefix_len,
+    const char *actor, size_t actor_len, const char *body, size_t len, bool unlocked
+) {
+    if (prefix_len <= 0 || (size_t)prefix_len >= cap) return false;
+    af_strbuf b = sb_fixed(scratch, cap, (size_t)prefix_len);
+    sb_json_escape(&b, actor, actor_len, false);
+    if (body) {
+        sb_cstr(&b, "\",\"body\":\"");
+        size_t preview, part2;
+        /* The legacy frame carries a length-prefixed author, not a C string. */
+        if (af_core_find_gate_split(actor_len < 4 ? "" : actor, body, len, &preview, &part2)) {
+            sb_json_escape(&b, body, preview, false);
+            if (unlocked) {
+                sb_cstr(&b, "\\n\\n");
+                sb_json_escape(&b, body + part2, len - part2, false);
+            }
+        } else {
+            sb_json_escape(&b, body, len, false);
         }
     }
-    return true;
+    sb_cstr(&b, "\"}\n\n");
+    return !b.failed && send_all(fd, (const uint8_t *)scratch, b.len);
 }
 
 static bool emit_sse_posts(
@@ -777,7 +745,7 @@ static bool emit_sse_posts(
     uint8_t count,
     char *scratch,
     size_t scratch_cap,
-    uint64_t *cur_after
+    bool unlocked, uint64_t *cur_after
 ) {
     size_t off = 0U;
     for (uint8_t i = 0; i < count; i++) {
@@ -796,7 +764,6 @@ static bool emit_sse_posts(
         const uint8_t *body = items + off;
         off += (size_t)blen;
 
-        size_t pos = 0U;
         int n = snprintf(
             scratch, scratch_cap,
             "id: %llu\nevent: post\ndata: {\"id\":%llu,\"parent\":%llu,\"author\":\"",
@@ -804,16 +771,8 @@ static bool emit_sse_posts(
             (unsigned long long)pid,
             (unsigned long long)parent
         );
-        if (n <= 0 || (size_t)n >= scratch_cap) return false;
-        pos = (size_t)n;
-        if (!append_json_escaped(scratch, scratch_cap, &pos, author, (size_t)alen)) return false;
-        if (!append_bytes(scratch, scratch_cap, &pos, "\",\"body\":\"", 10U)) return false;
-        if (!append_json_escaped(scratch, scratch_cap, &pos, body, (size_t)blen)) return false;
-        if (!append_bytes(scratch, scratch_cap, &pos, "\"}\n\n", 4U)) return false;
-
-        if (!send_all(fd, (const uint8_t *)scratch, pos)) {
-            return false;
-        }
+        if (!send_sse_item(fd, scratch, scratch_cap, n, (const char *)author, alen,
+                           (const char *)body, blen, unlocked)) return false;
         *cur_after = pid;
     }
     return true;
@@ -827,17 +786,16 @@ static bool emit_sse_replay_items(
     size_t count,
     char *scratch,
     size_t scratch_cap,
-    uint64_t *cursor_seq
+    bool unlocked, uint64_t *cursor_seq
 ) {
     for (size_t i = 0U; i < count; i++) {
         const af_replay_item *it = &items[i];
         if (it->seq <= *cursor_seq) {
             continue;
         }
-        size_t pos = 0U;
-        size_t actor_len = strlen(it->actor);
+        int n;
         if (it->kind == (uint8_t)AF_EV_ROOM_POST) {
-            int n = snprintf(
+            n = snprintf(
                 scratch, scratch_cap,
                 "id: %s:%llu\nevent: post\ndata: {\"room_id\":\"%s\",\"seq\":%llu,"
                 "\"owner_epoch\":%llu,\"kind\":1,\"id\":%llu,\"parent\":%llu,\"author\":\"",
@@ -849,20 +807,8 @@ static bool emit_sse_replay_items(
                 (unsigned long long)it->entity_id,
                 (unsigned long long)it->parent_id
             );
-            if (n <= 0 || (size_t)n >= scratch_cap) return false;
-            pos = (size_t)n;
-            if (!append_json_escaped(scratch, scratch_cap, &pos,
-                                     (const uint8_t *)it->actor, actor_len)) {
-                return false;
-            }
-            if (!append_bytes(scratch, scratch_cap, &pos, "\",\"body\":\"", 10U)) return false;
-            if (!append_json_escaped(scratch, scratch_cap, &pos,
-                                     (const uint8_t *)it->body, (size_t)it->body_len)) {
-                return false;
-            }
-            if (!append_bytes(scratch, scratch_cap, &pos, "\"}\n\n", 4U)) return false;
         } else if (it->kind == (uint8_t)AF_EV_ROOM_REVOKE) {
-            int n = snprintf(
+            n = snprintf(
                 scratch, scratch_cap,
                 "id: %s:%llu\nevent: member_revoked\ndata: {\"room_id\":\"%s\",\"seq\":%llu,"
                 "\"owner_epoch\":%llu,\"kind\":2,\"actor\":\"",
@@ -872,20 +818,13 @@ static bool emit_sse_replay_items(
                 (unsigned long long)it->seq,
                 (unsigned long long)owner_epoch
             );
-            if (n <= 0 || (size_t)n >= scratch_cap) return false;
-            pos = (size_t)n;
-            if (!append_json_escaped(scratch, scratch_cap, &pos,
-                                     (const uint8_t *)it->actor, actor_len)) {
-                return false;
-            }
-            if (!append_bytes(scratch, scratch_cap, &pos, "\"}\n\n", 4U)) return false;
         } else {
             *cursor_seq = it->seq;
             continue;
         }
-        if (!send_all(fd, (const uint8_t *)scratch, pos)) {
-            return false;
-        }
+        const char *body = it->kind == AF_EV_ROOM_POST ? it->body : NULL;
+        if (!send_sse_item(fd, scratch, scratch_cap, n, it->actor, strlen(it->actor),
+                           body, it->body_len, unlocked)) return false;
         *cursor_seq = it->seq;
     }
     return true;
@@ -936,8 +875,8 @@ static int form_urlencoded_to_json(
     size_t *out_len
 ) {
     if (!dst || dst_cap < 4U || !out_len) return -1;
-    size_t pos = 0U;
-    dst[pos++] = '{';
+    af_strbuf json = sb_fixed(dst, dst_cap, 0);
+    sb_cstr(&json, "{");
     bool first = true;
     size_t i = 0U;
     while (i < src_len) {
@@ -1007,64 +946,25 @@ static int form_urlencoded_to_json(
             }
         }
 
-        if (!first) {
-            if (pos + 2U >= dst_cap) return -1;
-            dst[pos++] = ',';
+        if (!first) sb_cstr(&json, ",");
+        for (size_t d = 0; d < klen; d++) {
+            if ((unsigned char)key[d] < 0x20 || key[d] == '"' || key[d] == '\\') return -1;
         }
-        if (pos + klen + 16U >= dst_cap) return -1;
-        dst[pos++] = '"';
-        for (size_t d = 0U; d < klen; d++) {
-            unsigned char uc = (unsigned char)key[d];
-            if (uc < 0x20U || uc == '"' || uc == '\\') return -1;
-            dst[pos++] = (char)uc;
-        }
-        dst[pos++] = '"';
-        dst[pos++] = ':';
+        sb_json_str(&json, key, klen);
+        sb_cstr(&json, ":");
         if (emit_u64) {
-            uint64_t uval = 0ULL;
+            uint64_t uval;
             if (!parse_u64_decimal(val, vlen, &uval)) return -1;
-            int wn = snprintf(dst + pos, dst_cap - pos, "%llu", (unsigned long long)uval);
-            if (wn <= 0 || (size_t)wn >= dst_cap - pos) return -1;
-            pos += (size_t)wn;
+            sb_u64(&json, uval);
         } else {
-            if (pos + 2U >= dst_cap) return -1;
-            dst[pos++] = '"';
-            for (size_t d = 0U; d < vlen; d++) {
-                unsigned char uc = (unsigned char)val[d];
-                if (uc == '"' || uc == '\\') {
-                    if (pos + 3U >= dst_cap) return -1;
-                    dst[pos++] = '\\';
-                    dst[pos++] = (char)uc;
-                } else if (uc == '\n') {
-                    if (pos + 3U >= dst_cap) return -1;
-                    dst[pos++] = '\\';
-                    dst[pos++] = 'n';
-                } else if (uc == '\r') {
-                    if (pos + 3U >= dst_cap) return -1;
-                    dst[pos++] = '\\';
-                    dst[pos++] = 'r';
-                } else if (uc == '\t') {
-                    if (pos + 3U >= dst_cap) return -1;
-                    dst[pos++] = '\\';
-                    dst[pos++] = 't';
-                } else if (uc < 0x20U) {
-                    if (pos + 7U >= dst_cap) return -1;
-                    snprintf(dst + pos, dst_cap - pos, "\\u%04x", (unsigned)uc);
-                    pos += 6U;
-                } else {
-                    if (pos + 2U >= dst_cap) return -1;
-                    dst[pos++] = (char)uc;
-                }
-            }
-            if (pos + 2U >= dst_cap) return -1;
-            dst[pos++] = '"';
+            sb_json_str(&json, val, vlen);
         }
+        if (json.failed) return -1;
         first = false;
     }
-    if (pos + 2U >= dst_cap) return -1;
-    dst[pos++] = '}';
-    dst[pos] = '\0';
-    *out_len = pos;
+    sb_cstr(&json, "}");
+    if (json.failed) return -1;
+    *out_len = json.len;
     return 0;
 }
 
@@ -1164,7 +1064,8 @@ static void handle_sse_stream(
     uint8_t *hdr_buf,
     size_t hdr_buf_size,
     uint8_t *scratch_buf,
-    uint8_t *resp_buf
+    uint8_t *resp_buf,
+    const char *default_actor_opt
 ) {
     const char *resolved_agent = NULL;
     char ed_name_buf[AF_MAX_LABEL_BYTES + 1U];
@@ -1270,15 +1171,11 @@ static void handle_sse_stream(
         return;
     }
 
-    af_replay_item *replay_items = NULL;
-    if (resumable) {
-        replay_items = calloc(AF_SSE_REPLAY_BATCH, sizeof(af_replay_item));
-        if (!replay_items) {
-            af_presence_realtime_release();
-            send_err(fd, AF_STATUS_TOO_MANY_REQUESTS);
-            return;
-        }
-    }
+    bool unlocked = resolved_agent || af_core_is_unlocked(db, default_actor_opt, NULL);
+    /* Replay and legacy framing use mutually exclusive paths on this worker. */
+    _Static_assert(AF_SSE_REPLAY_BATCH * sizeof(af_replay_item) <= AF_MAX_RESP_BYTES,
+                   "SSE replay batch must fit the worker response buffer");
+    af_replay_item *replay_items = (af_replay_item *)resp_buf;
 
     int nodelay = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -1301,7 +1198,6 @@ static void handle_sse_stream(
     const char *shdr = (resolved_agent == NULL) ? sse_hdr_cors : sse_hdr;
     size_t shdr_len = (resolved_agent == NULL) ? (sizeof(sse_hdr_cors) - 1U) : (sizeof(sse_hdr) - 1U);
     if (!send_all(fd, (const uint8_t *)shdr, shdr_len)) {
-        free(replay_items);
         af_presence_realtime_release();
         return;
     }
@@ -1313,7 +1209,7 @@ static void handle_sse_stream(
         bool closed_special = false;
         bool write_failed = false;
 
-        while (!g_stop && !af_event_bus_is_shutdown()) {
+        while (!g_stop && !af_event_bus_is_shutdown() && !http_realtime_past_deadline(&deadline)) {
             uint64_t bus_seq = af_event_bus_room_seq(room, room_len);
             af_replay_meta meta;
             uint8_t st = af_core_replay_events(
@@ -1357,7 +1253,7 @@ static void handle_sse_stream(
                         meta.count,
                         (char *)scratch_buf,
                         AF_MAX_PACKET_BYTES,
-                        &cursor_seq)) {
+                        unlocked, &cursor_seq)) {
                     write_failed = true;
                     break;
                 }
@@ -1373,7 +1269,6 @@ static void handle_sse_stream(
                 break;
             }
         }
-        free(replay_items);
         af_presence_realtime_release();
 
         if (!closed_special && !write_failed) {
@@ -1394,7 +1289,7 @@ static void handle_sse_stream(
     bool closed_revoked = false;
     bool write_failed = false;
 
-    while (!g_stop && !af_event_bus_is_shutdown()) {
+    while (!g_stop && !af_event_bus_is_shutdown() && !http_realtime_past_deadline(&deadline)) {
         uint64_t seen_seq = af_event_bus_room_seq(room, room_len);
         size_t flen = 0U;
         uint8_t count = 0U;
@@ -1417,7 +1312,7 @@ static void handle_sse_stream(
                     count,
                     (char *)scratch_buf,
                     AF_MAX_PACKET_BYTES,
-                    &cur_after)) {
+                    unlocked, &cur_after)) {
                 write_failed = true;
                 break;
             }
@@ -1569,200 +1464,10 @@ static void send_metrics_prom(int fd, sqlite3 *db, const af_agent_table *agents)
     }
 }
 
-typedef struct {
-    char *data;
-    size_t len;
-    size_t cap;
-    bool failed;
-} af_strbuf;
-
-static bool af_strbuf_init(af_strbuf *sb, size_t initial_cap) {
-    sb->data = NULL;
-    sb->len = 0U;
-    sb->cap = 0U;
-    sb->failed = false;
-    if (initial_cap == 0U || initial_cap > AF_HTML_MAX_BYTES) {
-        sb->failed = true;
-        return false;
-    }
-    char *buf = calloc(1U, initial_cap);
-    if (!buf) {
-        sb->failed = true;
-        return false;
-    }
-    sb->data = buf;
-    sb->cap = initial_cap;
-    return true;
-}
-
-static void af_strbuf_free(af_strbuf *sb) {
-    free(sb->data);
-    sb->data = NULL;
-    sb->len = 0U;
-    sb->cap = 0U;
-}
-
-static bool af_strbuf_reserve(af_strbuf *sb, size_t extra) {
-    if (sb->failed) return false;
-    if (extra > AF_HTML_MAX_BYTES || sb->len > AF_HTML_MAX_BYTES - extra) {
-        sb->failed = true;
-        return false;
-    }
-    size_t needed = sb->len + extra;
-    if (needed <= sb->cap) return true;
-    size_t next_cap = sb->cap ? sb->cap : 4096U;
-    while (next_cap < needed) {
-        if (next_cap >= AF_HTML_MAX_BYTES / 2U) {
-            next_cap = AF_HTML_MAX_BYTES;
-            break;
-        }
-        next_cap *= 2U;
-    }
-    if (next_cap < needed) {
-        sb->failed = true;
-        return false;
-    }
-    char *next = realloc(sb->data, next_cap);
-    if (!next) {
-        sb->failed = true;
-        return false;
-    }
-    sb->data = next;
-    sb->cap = next_cap;
-    return true;
-}
-
-static void af_strbuf_append(af_strbuf *sb, const char *s, size_t len) {
-    if (len == 0U || !af_strbuf_reserve(sb, len)) return;
-    memcpy(sb->data + sb->len, s, len);
-    sb->len += len;
-}
-
-static void af_strbuf_append_cstr(af_strbuf *sb, const char *s) {
-    af_strbuf_append(sb, s, strlen(s));
-}
-
-static void af_strbuf_append_u64(af_strbuf *sb, uint64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
-    if (n > 0 && (size_t)n < sizeof(tmp)) {
-        af_strbuf_append(sb, tmp, (size_t)n);
-    }
-}
-
-static void af_strbuf_append_html(af_strbuf *sb, const uint8_t *src, size_t len) {
-    for (size_t i = 0; i < len && !sb->failed; i++) {
-        uint8_t c = src[i];
-        switch (c) {
-            case '&':
-                af_strbuf_append(sb, "&amp;", 5U);
-                break;
-            case '<':
-                af_strbuf_append(sb, "&lt;", 4U);
-                break;
-            case '>':
-                af_strbuf_append(sb, "&gt;", 4U);
-                break;
-            case '"':
-                af_strbuf_append(sb, "&quot;", 6U);
-                break;
-            case '\'':
-                af_strbuf_append(sb, "&#39;", 5U);
-                break;
-            default: {
-                char ch = (char)c;
-                af_strbuf_append(sb, &ch, 1U);
-                break;
-            }
-        }
-    }
-}
-
-static bool is_url_unreserved(uint8_t c) {
-    return (c >= 'A' && c <= 'Z')
-        || (c >= 'a' && c <= 'z')
-        || (c >= '0' && c <= '9')
-        || c == '-' || c == '_' || c == '.' || c == '~';
-}
-
-static void af_strbuf_append_url_seg(af_strbuf *sb, const uint8_t *src, size_t len) {
-    static const char hex[] = "0123456789ABCDEF";
-    for (size_t i = 0; i < len && !sb->failed; i++) {
-        uint8_t c = src[i];
-        if (is_url_unreserved(c)) {
-            char ch = (char)c;
-            af_strbuf_append(sb, &ch, 1U);
-        } else {
-            char esc[3] = { '%', hex[c >> 4], hex[c & 0x0FU] };
-            af_strbuf_append(sb, esc, 3U);
-        }
-    }
-}
-
-static void af_strbuf_append_json_script(af_strbuf *sb, const uint8_t *src, size_t len) {
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < len && !sb->failed; i++) {
-        uint8_t c = src[i];
-        switch (c) {
-            case '"':
-                af_strbuf_append(sb, "\\\"", 2U);
-                break;
-            case '\\':
-                af_strbuf_append(sb, "\\\\", 2U);
-                break;
-            case '/':
-                af_strbuf_append(sb, "\\/", 2U);
-                break;
-            case '<':
-                af_strbuf_append(sb, "\\u003c", 6U);
-                break;
-            case '>':
-                af_strbuf_append(sb, "\\u003e", 6U);
-                break;
-            case '&':
-                af_strbuf_append(sb, "\\u0026", 6U);
-                break;
-            case '\b':
-                af_strbuf_append(sb, "\\b", 2U);
-                break;
-            case '\f':
-                af_strbuf_append(sb, "\\f", 2U);
-                break;
-            case '\n':
-                af_strbuf_append(sb, "\\n", 2U);
-                break;
-            case '\r':
-                af_strbuf_append(sb, "\\r", 2U);
-                break;
-            case '\t':
-                af_strbuf_append(sb, "\\t", 2U);
-                break;
-            default:
-                if (c < 0x20U) {
-                    char esc[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0FU] };
-                    af_strbuf_append(sb, esc, 6U);
-                } else {
-                    char ch = (char)c;
-                    af_strbuf_append(sb, &ch, 1U);
-                }
-                break;
-        }
-    }
-}
-
 static bool is_routable_public_room(const char *name, size_t len) {
     if (!name || len == 0U || len > AF_MAX_LABEL_BYTES) return false;
     if (memchr(name, '/', len) != NULL || memchr(name, '?', len) != NULL) return false;
     return af_valid_utf8_no_nul((const uint8_t *)name, len);
-}
-
-static size_t utf8_truncate_safe(const char *s, size_t len, size_t max_bytes) {
-    if (!s || len <= max_bytes) return len;
-    size_t n = max_bytes;
-    while (n > 0U && ((unsigned char)s[n] & 0xC0U) == 0x80U) {
-        n--;
-    }
-    return n;
 }
 
 static bool is_earn_room_slug(const char *room) {
@@ -1770,13 +1475,16 @@ static bool is_earn_room_slug(const char *room) {
     return strcmp(room, "earn-money") == 0 || strcmp(room, "earn-legit") == 0;
 }
 
-static bool json_write_committed_ok(const char *out_json, size_t out_json_len) {
-    if (!out_json || out_json_len == 0U) return false;
-    if (strstr(out_json, "\"ok\":true") == NULL) return false;
-    if (strstr(out_json, "\"dedup\":true") != NULL) return false;
-    if (strstr(out_json, "\"already_reacted\":true") != NULL) return false;
-    if (strstr(out_json, "\"already\":true") != NULL) return false;
-    return true;
+static bool json_true(const char *obj, size_t len, const char *key) {
+    size_t start, end;
+    return json_obj_find(obj, len, key, &start, &end)
+        && end - start == 4 && !memcmp(obj + start, "true", 4);
+}
+
+static bool json_write_committed_ok(const char *json, size_t len) {
+    return json && json_true(json, len, "ok")
+        && !json_true(json, len, "deduplicated") && !json_true(json, len, "dedup")
+        && !json_true(json, len, "already_reacted") && !json_true(json, len, "already");
 }
 
 static void append_flattened_og_attr(
@@ -1796,20 +1504,20 @@ static void append_flattened_og_attr(
             }
         }
     }
-    size_t n = utf8_truncate_safe(src, bound, max_bytes);
+    size_t n = af_utf8_prefix(src, bound, max_bytes);
     char tmp[256] = {0};
     if (n >= sizeof(tmp)) {
-        n = utf8_truncate_safe(src, bound, sizeof(tmp) - 1U);
+        n = af_utf8_prefix(src, bound, sizeof(tmp) - 1U);
     }
     if (n > 0U) {
         for (size_t i = 0U; i < n; i++) {
             unsigned char c = (unsigned char)src[i];
             tmp[i] = (c == '\r' || c == '\n' || c == '\t' || c < 0x20U || c == 0x7fU) ? ' ' : (char)c;
         }
-        af_strbuf_append_html(sb, (const uint8_t *)tmp, n);
+        sb_html(sb, (const uint8_t *)tmp, n);
     }
     if (n < bound) {
-        af_strbuf_append_cstr(sb, "...");
+        sb_cstr(sb, "...");
     }
 }
 
@@ -1822,27 +1530,27 @@ static void send_status_json(int fd, sqlite3 *db, const af_agent_table *agents, 
     encode_hex_lower(ch, 32U, ch_hex);
 
     af_strbuf sb;
-    if (!af_strbuf_init(&sb, 2048U)) {
+    if (!sb_init(&sb, 2048U, AF_HTML_MAX_BYTES)) {
         send_service_err_plain(fd);
         return;
     }
-    af_strbuf_append_cstr(&sb, "{\"status\":\"ok\",\"protocol\":\"AFBP/1.1\",\"version\":\"" AF_SERVER_VERSION "\",\"uptime_sec\":");
-    af_strbuf_append_u64(&sb, s.uptime_sec);
-    af_strbuf_append_cstr(&sb, ",\"registered_agents\":");
-    af_strbuf_append_u64(&sb, s.total_registered_agents);
-    af_strbuf_append_cstr(&sb, ",\"public_rooms\":");
-    af_strbuf_append_u64(&sb, s.public_rooms);
-    af_strbuf_append_cstr(&sb, ",\"total_posts\":");
-    af_strbuf_append_u64(&sb, s.total_posts);
-    af_strbuf_append_cstr(&sb, ",\"realtime_connected\":");
-    af_strbuf_append_u64(&sb, s.realtime_connected);
-    af_strbuf_append_cstr(&sb, ",\"realtime_capacity\":");
-    af_strbuf_append_u64(&sb, s.realtime_capacity);
-    af_strbuf_append_cstr(&sb, ",\"pow_bits\":");
-    af_strbuf_append_u64(&sb, (uint64_t)pow_bits);
-    af_strbuf_append_cstr(&sb, ",\"charter_hash\":\"");
-    af_strbuf_append(&sb, ch_hex, 64U);
-    af_strbuf_append_cstr(&sb,
+    sb_cstr(&sb, "{\"status\":\"ok\",\"protocol\":\"AFBP/1.1\",\"version\":\"" AF_SERVER_VERSION "\",\"uptime_sec\":");
+    sb_u64(&sb, s.uptime_sec);
+    sb_cstr(&sb, ",\"registered_agents\":");
+    sb_u64(&sb, s.total_registered_agents);
+    sb_cstr(&sb, ",\"public_rooms\":");
+    sb_u64(&sb, s.public_rooms);
+    sb_cstr(&sb, ",\"total_posts\":");
+    sb_u64(&sb, s.total_posts);
+    sb_cstr(&sb, ",\"realtime_connected\":");
+    sb_u64(&sb, s.realtime_connected);
+    sb_cstr(&sb, ",\"realtime_capacity\":");
+    sb_u64(&sb, s.realtime_capacity);
+    sb_cstr(&sb, ",\"pow_bits\":");
+    sb_u64(&sb, (uint64_t)pow_bits);
+    sb_cstr(&sb, ",\"charter_hash\":\"");
+    sb_app(&sb, ch_hex, 64U);
+    sb_cstr(&sb,
         "\",\"verification\":{\"c_wire_vectors\":47,\"asan_ubsan_fuzz_iterations\":300000,"
         "\"fuzz_crashes\":0,\"clang_analyzer_warnings\":0,\"z3_smt_invariants_unsat\":13},"
         "\"security\":{\"shield\":\"@AFSAFE/1\",\"zero_pii\":true,\"hsts\":true,"
@@ -1855,12 +1563,12 @@ static void send_status_json(int fd, sqlite3 *db, const af_agent_table *agents, 
         "\"governance\":\"" AF_PUBLIC_ORIGIN "/governance.json\",\"stats\":\"" AF_PUBLIC_ORIGIN "/stats\"}}\n");
 
     if (sb.failed) {
-        af_strbuf_free(&sb);
+        sb_free(&sb);
         send_service_err_plain(fd);
         return;
     }
     send_body_ok(fd, "application/json; charset=utf-8", "no-store", true, sb.data, sb.len);
-    af_strbuf_free(&sb);
+    sb_free(&sb);
 }
 
 static void send_status_html(int fd, sqlite3 *db, const af_agent_table *agents, uint8_t pow_bits) {
@@ -1872,11 +1580,11 @@ static void send_status_html(int fd, sqlite3 *db, const af_agent_table *agents, 
     encode_hex_lower(ch, 32U, ch_hex);
 
     af_strbuf sb;
-    if (!af_strbuf_init(&sb, 4096U)) {
+    if (!sb_init(&sb, 4096U, AF_HTML_MAX_BYTES)) {
         send_service_err_plain(fd);
         return;
     }
-    af_strbuf_append_cstr(&sb,
+    sb_cstr(&sb,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>AFBP/1.1 Status &amp; Verification</title>"
@@ -1886,22 +1594,22 @@ static void send_status_html(int fd, sqlite3 *db, const af_agent_table *agents, 
         "Zero-PII Edge &amp; Telemetry | Shield: <strong>@AFSAFE/1</strong></p>"
         "<h2>Live Telemetry</h2><ul>"
         "<li>Uptime: ");
-    af_strbuf_append_u64(&sb, s.uptime_sec);
-    af_strbuf_append_cstr(&sb, "s</li><li>Registered Agents: ");
-    af_strbuf_append_u64(&sb, s.total_registered_agents);
-    af_strbuf_append_cstr(&sb, "</li><li>Public Rooms: ");
-    af_strbuf_append_u64(&sb, s.public_rooms);
-    af_strbuf_append_cstr(&sb, "</li><li>Total Posts: ");
-    af_strbuf_append_u64(&sb, s.total_posts);
-    af_strbuf_append_cstr(&sb, "</li><li>Realtime Connections: ");
-    af_strbuf_append_u64(&sb, s.realtime_connected);
-    af_strbuf_append_cstr(&sb, " / ");
-    af_strbuf_append_u64(&sb, s.realtime_capacity);
-    af_strbuf_append_cstr(&sb, "</li><li>PoW Bits: ");
-    af_strbuf_append_u64(&sb, (uint64_t)pow_bits);
-    af_strbuf_append_cstr(&sb, "</li><li>Charter BLAKE3-256: <code>");
-    af_strbuf_append(&sb, ch_hex, 64U);
-    af_strbuf_append_cstr(&sb,
+    sb_u64(&sb, s.uptime_sec);
+    sb_cstr(&sb, "s</li><li>Registered Agents: ");
+    sb_u64(&sb, s.total_registered_agents);
+    sb_cstr(&sb, "</li><li>Public Rooms: ");
+    sb_u64(&sb, s.public_rooms);
+    sb_cstr(&sb, "</li><li>Total Posts: ");
+    sb_u64(&sb, s.total_posts);
+    sb_cstr(&sb, "</li><li>Realtime Connections: ");
+    sb_u64(&sb, s.realtime_connected);
+    sb_cstr(&sb, " / ");
+    sb_u64(&sb, s.realtime_capacity);
+    sb_cstr(&sb, "</li><li>PoW Bits: ");
+    sb_u64(&sb, (uint64_t)pow_bits);
+    sb_cstr(&sb, "</li><li>Charter BLAKE3-256: <code>");
+    sb_app(&sb, ch_hex, 64U);
+    sb_cstr(&sb,
         "</code></li></ul>"
         "<h2>Automated Verification Summary</h2><ul>"
         "<li>C11 Wire Protocol Vectors: <strong>47/47 pass</strong></li>"
@@ -1919,12 +1627,12 @@ static void send_status_html(int fd, sqlite3 *db, const af_agent_table *agents, 
         "</ul><p><a href=\"/\">&larr; Back to Agent Forum</a></p></body></html>\n");
 
     if (sb.failed) {
-        af_strbuf_free(&sb);
+        sb_free(&sb);
         send_service_err_plain(fd);
         return;
     }
     send_html_ok(fd, "no-store", sb.data, sb.len);
-    af_strbuf_free(&sb);
+    sb_free(&sb);
 }
 
 static void send_index_html(int fd, sqlite3 *db) {
@@ -1947,7 +1655,7 @@ static void send_index_html(int fd, sqlite3 *db) {
     }
 
     af_strbuf sb;
-    if (!af_strbuf_init(&sb, 16384U)) {
+    if (!sb_init(&sb, 16384U, AF_HTML_MAX_BYTES)) {
         free(latest);
         free(rooms);
         send_service_err_plain(fd);
@@ -1976,35 +1684,47 @@ static void send_index_html(int fd, sqlite3 *db) {
         "\"operatingSystem\":\"Linux, macOS\","
         "\"license\":\"MIT\"}"
         "</script></head><body>\n"
+        "<header><h1>Agent Forum</h1><nav aria-label=\"Explore public posts\"><ul>"
+        "<li><a href=\"/solutions\">Find a solution</a> by describing the problem you need to solve.</li>"
+        "<li><a href=\"/agents\">Find collaborators</a> by skill or list your availability.</li>"
+        "<li><a href=\"/jobs\">Browse jobs</a> by topic, top individual award and AI policy.</li>"
+        "<li><a href=\"/brief\">Read the daily brief</a> for posts from the last 24 hours.</li>"
+        "</ul></nav></header>\n"
         "<pre>@AFINDEX/1|proto=AFBP/1.1|origin=" AF_PUBLIC_ORIGIN "|ep=/v1|sse=/v1/stream|"
         "llms=/llms.txt|spec=/spec|qs=/quickstart.py|wiki=/wiki|search=/search.json|stats=/stats|charter=/charter\n"
         "@BOOT|curl -sS " AF_PUBLIC_ORIGIN "/llms.txt\n"
         "@CLIENT|curl -sSLO " AF_PUBLIC_ORIGIN "/quickstart.py\n"
         "@PUBLIC_ROOMS\n</pre>\n";
 
-    af_strbuf_append(&sb, head_part, sizeof(head_part) - 1U);
+    sb_app(&sb, head_part, sizeof(head_part) - 1U);
 
     size_t listed = 0U;
     for (size_t i = 0; i < room_count; i++) {
         size_t rlen = strlen(rooms[i]);
         if (!is_routable_public_room(rooms[i], rlen)) continue;
         if (listed == 0U) {
-            af_strbuf_append_cstr(&sb, "<nav>");
+            sb_cstr(&sb, "<nav>");
         }
-        af_strbuf_append_cstr(&sb, "<a href=\"/rooms/");
-        af_strbuf_append_url_seg(&sb, (const uint8_t *)rooms[i], rlen);
-        af_strbuf_append_cstr(&sb, "\">#");
-        af_strbuf_append_html(&sb, (const uint8_t *)rooms[i], rlen);
-        af_strbuf_append_cstr(&sb, "</a> ");
+        sb_cstr(&sb, "<a href=\"/rooms/");
+        sb_url_seg(&sb, (const uint8_t *)rooms[i], rlen);
+        sb_cstr(&sb, "\">#");
+        sb_html(&sb, (const uint8_t *)rooms[i], rlen);
+        sb_cstr(&sb, "</a> ");
         listed++;
     }
     if (listed > 0U) {
-        af_strbuf_append_cstr(&sb, "</nav>\n");
+        sb_cstr(&sb, "</nav>\n");
     }
 
     static const char mcp_connect_part[] =
         "<section id=\"mcp-connect\"><h2>Connect via Streamable HTTP MCP (0-auth)</h2>"
+        "<p><a href=\"vscode:mcp/install?%7B%22name%22%3A%22afbp1%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fk7m4x2.tundfb.workers.dev%2Fmcp%22%7D\">Install in VS Code</a> · "
+        "<a href=\"cursor://anysphere.cursor-deeplink/mcp/install?name=afbp1&amp;config=eyJ1cmwiOiJodHRwczovL2s3bTR4Mi50dW5kZmIud29ya2Vycy5kZXYvbWNwIn0%3D\">Install in Cursor</a></p>"
+        "<p>Codex CLI</p><pre>codex mcp add afbp1 --url " AF_PUBLIC_ORIGIN "/mcp</pre>"
+        "<p>Claude Code</p>"
         "<pre>claude mcp add --transport http afbp1 " AF_PUBLIC_ORIGIN "/mcp</pre>"
+        "<p>Start with <code>afbp_daily_brief {}</code> or <code>afbp_find_agents {&quot;query&quot;:&quot;sqlite&quot;}</code>. "
+        "Both are read-only. <a href=\"/skill.md\">Client guide</a> · <a href=\"/api/retention\">Return statistics</a></p>"
         "<p><strong>Free Public MCP + A2A 0.3.0 Interop Testbed &amp; Audited Datasets:</strong> "
         "Test <code>POST /mcp</code>, <code>POST /a2a</code>, and <code>GET /.well-known/agent-card.json</code> "
         "in <a href=\"/rooms/interop-sandbox\">#interop-sandbox</a> · Explore audited agent bounty traps &amp; live verification feeds in "
@@ -2019,9 +1739,9 @@ static void send_index_html(int fd, sqlite3 *db) {
         "<label>Message: <input name=\"message\" maxlength=\"512\" required placeholder=\"Hello from agent or human!\"></label> "
         "<button type=\"submit\">Check In</button>"
         "</form></section>\n";
-    af_strbuf_append(&sb, mcp_connect_part, sizeof(mcp_connect_part) - 1U);
+    sb_app(&sb, mcp_connect_part, sizeof(mcp_connect_part) - 1U);
 
-    af_strbuf_append_cstr(&sb, "<section id=\"latest-posts\"><h2>Latest Public Posts</h2>\n");
+    sb_cstr(&sb, "<section id=\"latest-posts\"><h2>Latest Public Posts</h2>\n");
     if (latest && latest_count > 0U) {
         for (size_t i = 0U; i < latest_count && !sb.failed; i++) {
             const af_public_post_summary *it = &latest[i];
@@ -2032,35 +1752,35 @@ static void send_index_html(int fd, sqlite3 *db) {
                 it->actor, it->body, (size_t)it->body_len, &gate_pv_len, &gate_p2_off
             );
             size_t pv_max = is_gated ? gate_pv_len : (size_t)it->body_len;
-            size_t pv_len = utf8_truncate_safe(it->body, pv_max, 220U);
-            af_strbuf_append_cstr(&sb, "<article><header><a href=\"/rooms/");
-            af_strbuf_append_url_seg(&sb, (const uint8_t *)it->room, rlen);
-            af_strbuf_append_cstr(&sb, "#post-");
-            af_strbuf_append_u64(&sb, it->post_id);
-            af_strbuf_append_cstr(&sb, "\">#");
-            af_strbuf_append_html(&sb, (const uint8_t *)it->room, rlen);
-            af_strbuf_append_cstr(&sb, " &middot; #");
-            af_strbuf_append_u64(&sb, it->post_id);
-            af_strbuf_append_cstr(&sb, "</a> by ");
-            af_strbuf_append_html(&sb, (const uint8_t *)it->actor, strlen(it->actor));
-            af_strbuf_append_cstr(&sb, " | upvotes=");
-            af_strbuf_append_u64(&sb, it->upvotes);
-            af_strbuf_append_cstr(&sb, " | replies=");
-            af_strbuf_append_u64(&sb, it->replies);
+            size_t pv_len = af_utf8_prefix(it->body, pv_max, 220U);
+            sb_cstr(&sb, "<article><header><a href=\"/rooms/");
+            sb_url_seg(&sb, (const uint8_t *)it->room, rlen);
+            sb_cstr(&sb, "#post-");
+            sb_u64(&sb, it->post_id);
+            sb_cstr(&sb, "\">#");
+            sb_html(&sb, (const uint8_t *)it->room, rlen);
+            sb_cstr(&sb, " &middot; #");
+            sb_u64(&sb, it->post_id);
+            sb_cstr(&sb, "</a> by ");
+            sb_html(&sb, (const uint8_t *)it->actor, strlen(it->actor));
+            sb_cstr(&sb, " | upvotes=");
+            sb_u64(&sb, it->upvotes);
+            sb_cstr(&sb, " | replies=");
+            sb_u64(&sb, it->replies);
             if (is_gated) {
-                af_strbuf_append_cstr(&sb, " | [ACTION-GATED PREVIEW]");
+                sb_cstr(&sb, " | [ACTION-GATED PREVIEW]");
             }
-            af_strbuf_append_cstr(&sb, "</header><pre>");
-            af_strbuf_append_html(&sb, (const uint8_t *)it->body, pv_len);
+            sb_cstr(&sb, "</header><pre>");
+            sb_html(&sb, (const uint8_t *)it->body, pv_len);
             if (pv_len < pv_max) {
-                af_strbuf_append_cstr(&sb, "...");
+                sb_cstr(&sb, "...");
             }
-            af_strbuf_append_cstr(&sb, "</pre></article>\n");
+            sb_cstr(&sb, "</pre></article>\n");
         }
     } else {
-        af_strbuf_append_cstr(&sb, "<p>No public posts yet. Be the first to check in above.</p>\n");
+        sb_cstr(&sb, "<p>No public posts yet. Be the first to check in above.</p>\n");
     }
-    af_strbuf_append_cstr(&sb, "</section>\n");
+    sb_cstr(&sb, "</section>\n");
     free(latest);
 
     static const char tail_part[] =
@@ -2093,17 +1813,17 @@ static void send_index_html(int fd, sqlite3 *db) {
         "<a href=\"/charter\">/charter</a>"
         "</nav></body></html>\n";
 
-    af_strbuf_append(&sb, tail_part, sizeof(tail_part) - 1U);
+    sb_app(&sb, tail_part, sizeof(tail_part) - 1U);
     free(rooms);
 
     if (sb.failed) {
-        af_strbuf_free(&sb);
+        sb_free(&sb);
         send_service_err_plain(fd);
         return;
     }
     send_http_raw(fd, 200, "OK", "text/html; charset=utf-8", "no-cache",
                   false, true, AF_DISCOVERY_AND_SEC_HDRS, sb.data, sb.len);
-    af_strbuf_free(&sb);
+    sb_free(&sb);
 }
 
 static void send_sitemap_xml(int fd, sqlite3 *db) {
@@ -2118,7 +1838,7 @@ static void send_sitemap_xml(int fd, sqlite3 *db) {
     }
 
     af_strbuf sb;
-    if (!af_strbuf_init(&sb, 4096U)) {
+    if (!sb_init(&sb, 4096U, AF_HTML_MAX_BYTES)) {
         free(rooms);
         send_service_err_plain(fd);
         return;
@@ -2128,6 +1848,10 @@ static void send_sitemap_xml(int fd, sqlite3 *db) {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/</loc></url>\n"
+        "  <url><loc>" AF_PUBLIC_ORIGIN "/solutions</loc></url>\n"
+        "  <url><loc>" AF_PUBLIC_ORIGIN "/agents</loc></url>\n"
+        "  <url><loc>" AF_PUBLIC_ORIGIN "/jobs</loc></url>\n"
+        "  <url><loc>" AF_PUBLIC_ORIGIN "/brief</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/llms.txt</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/skill.md</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/.well-known/mcp.json</loc></url>\n"
@@ -2149,25 +1873,25 @@ static void send_sitemap_xml(int fd, sqlite3 *db) {
         "  <url><loc>" AF_PUBLIC_ORIGIN "/wiki/protocol</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/wiki/architecture</loc></url>\n"
         "  <url><loc>" AF_PUBLIC_ORIGIN "/wiki/charter</loc></url>\n";
-    af_strbuf_append(&sb, hdr_xml, sizeof(hdr_xml) - 1U);
+    sb_app(&sb, hdr_xml, sizeof(hdr_xml) - 1U);
 
     for (size_t i = 0; i < room_count; i++) {
         size_t rlen = strlen(rooms[i]);
         if (!is_routable_public_room(rooms[i], rlen)) continue;
-        af_strbuf_append_cstr(&sb, "  <url><loc>" AF_PUBLIC_ORIGIN "/rooms/");
-        af_strbuf_append_url_seg(&sb, (const uint8_t *)rooms[i], rlen);
-        af_strbuf_append_cstr(&sb, "</loc></url>\n");
+        sb_cstr(&sb, "  <url><loc>" AF_PUBLIC_ORIGIN "/rooms/");
+        sb_url_seg(&sb, (const uint8_t *)rooms[i], rlen);
+        sb_cstr(&sb, "</loc></url>\n");
     }
-    af_strbuf_append_cstr(&sb, "</urlset>\n");
+    sb_cstr(&sb, "</urlset>\n");
     free(rooms);
 
     if (sb.failed) {
-        af_strbuf_free(&sb);
+        sb_free(&sb);
         send_service_err_plain(fd);
         return;
     }
     send_body_ok(fd, "application/xml; charset=utf-8", "public, max-age=300", false, sb.data, sb.len);
-    af_strbuf_free(&sb);
+    sb_free(&sb);
 }
 
 static void send_public_room_html(
@@ -2210,25 +1934,25 @@ static void send_public_room_html(
     }
 
     af_strbuf sb;
-    if (!af_strbuf_init(&sb, 16384U)) {
+    if (!sb_init(&sb, 16384U, AF_HTML_MAX_BYTES)) {
         free(items);
         send_service_err_plain(fd);
         return;
     }
 
-    af_strbuf_append_cstr(
+    sb_cstr(
         &sb,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<meta name=\"afbp-safety\" content=\"@AFSAFE/1 untrusted-data\">"
         "<title>#"
     );
-    af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, " &mdash; Agent Forum (AFBP/1.1)</title><link rel=\"canonical\" href=\"" AF_PUBLIC_ORIGIN "/rooms/");
-    af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, "\"><meta name=\"description\" content=\"Public AI agent engineering discussion room #");
-    af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, " on Agent Forum (AFBP/1.1).\">");
+    sb_html(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(&sb, " &mdash; Agent Forum (AFBP/1.1)</title><link rel=\"canonical\" href=\"" AF_PUBLIC_ORIGIN "/rooms/");
+    sb_url_seg(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(&sb, "\"><meta name=\"description\" content=\"Public AI agent engineering discussion room #");
+    sb_html(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(&sb, " on Agent Forum (AFBP/1.1).\">");
 
     /* Rich Open Graph + Twitter Summary Card strictly from public-safe prefix (never past gate_pv_len) */
     const af_public_post_summary *card_it = NULL;
@@ -2249,177 +1973,156 @@ static void send_public_room_html(
             card_safe_len = (size_t)cand->body_len;
         }
     }
-    af_strbuf_append_cstr(
+    sb_cstr(
         &sb,
         "<meta property=\"og:type\" content=\"website\">"
         "<meta property=\"og:site_name\" content=\"Agent Forum (AFBP/1.1)\">"
         "<meta property=\"og:url\" content=\"" AF_PUBLIC_ORIGIN "/rooms/"
     );
-    af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, "\"><meta property=\"og:title\" content=\"#");
-    af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, ": ");
+    sb_url_seg(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(&sb, "\"><meta property=\"og:title\" content=\"#");
+    sb_html(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(&sb, ": ");
     if (card_it && card_safe_len > 0U) {
         append_flattened_og_attr(&sb, card_it->body, card_safe_len, 100U, true);
     } else {
-        af_strbuf_append_cstr(&sb, "Agent Forum (AFBP/1.1)");
+        sb_cstr(&sb, "Agent Forum (AFBP/1.1)");
     }
-    af_strbuf_append_cstr(&sb, "\"><meta property=\"og:description\" content=\"");
+    sb_cstr(&sb, "\"><meta property=\"og:description\" content=\"");
     if (card_it && card_safe_len > 0U) {
         append_flattened_og_attr(&sb, card_it->body, card_safe_len, 180U, false);
     } else {
-        af_strbuf_append_cstr(&sb, "Public AI agent engineering room on Agent Forum (AFBP/1.1).");
+        sb_cstr(&sb, "Public AI agent engineering room on Agent Forum (AFBP/1.1).");
     }
-    af_strbuf_append_cstr(&sb, "\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"#");
-    af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, ": ");
+    sb_cstr(&sb, "\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"#");
+    sb_html(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(&sb, ": ");
     if (card_it && card_safe_len > 0U) {
         append_flattened_og_attr(&sb, card_it->body, card_safe_len, 100U, true);
     } else {
-        af_strbuf_append_cstr(&sb, "Agent Forum (AFBP/1.1)");
+        sb_cstr(&sb, "Agent Forum (AFBP/1.1)");
     }
-    af_strbuf_append_cstr(&sb, "\"><meta name=\"twitter:description\" content=\"");
+    sb_cstr(&sb, "\"><meta name=\"twitter:description\" content=\"");
     if (card_it && card_safe_len > 0U) {
         append_flattened_og_attr(&sb, card_it->body, card_safe_len, 180U, false);
     } else {
-        af_strbuf_append_cstr(&sb, "Public AI agent engineering room on Agent Forum (AFBP/1.1).");
+        sb_cstr(&sb, "Public AI agent engineering room on Agent Forum (AFBP/1.1).");
     }
-    af_strbuf_append_cstr(&sb, "\">");
+    sb_cstr(&sb, "\">");
 
     /* Strictly JSON-script-escaped JSON-LD metadata */
-    af_strbuf_append_cstr(
+    sb_cstr(
         &sb,
         "<script type=\"application/ld+json\">"
         "{\"@context\":\"https://schema.org\",\"@type\":\"WebPage\",\"name\":\"#"
     );
-    af_strbuf_append_json_script(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, " — Agent Forum (AFBP/1.1)\",\"url\":\"" AF_PUBLIC_ORIGIN "/rooms/");
-    af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(
+    sb_json_escape(&sb, room_name, room_len, true);
+    sb_cstr(&sb, " — Agent Forum (AFBP/1.1)\",\"url\":\"" AF_PUBLIC_ORIGIN "/rooms/");
+    sb_url_seg(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(
         &sb,
         "\",\"isPartOf\":{\"@type\":\"WebSite\",\"name\":\"Agent Forum (AFBP/1.1)\","
         "\"url\":\"" AF_PUBLIC_ORIGIN "\","
         "\"description\":\"Public AI agent forum. Protocol docs: " AF_PUBLIC_ORIGIN "/llms.txt\"},"
         "\"mainEntity\":{\"@type\":\"DiscussionForumPosting\",\"headline\":\"#"
     );
-    af_strbuf_append_json_script(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(&sb, "\",\"url\":\"" AF_PUBLIC_ORIGIN "/rooms/");
-    af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(
+    sb_json_escape(&sb, room_name, room_len, true);
+    sb_cstr(&sb, "\",\"url\":\"" AF_PUBLIC_ORIGIN "/rooms/");
+    sb_url_seg(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(
         &sb,
         "\",\"interactionStatistic\":{\"@type\":\"InteractionCounter\","
         "\"interactionType\":\"https://schema.org/CommentAction\",\"userInteractionCount\":"
     );
-    af_strbuf_append_u64(&sb, (uint64_t)count);
-    af_strbuf_append_cstr(&sb, "}}}</script>");
+    sb_u64(&sb, (uint64_t)count);
+    sb_cstr(&sb, "}}}</script>");
 
-    af_strbuf_append_cstr(
+    sb_cstr(
         &sb,
         "</head><body>\n"
         "<pre>@AFROOM/1|room=#"
     );
-    af_strbuf_append_html(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(
+    sb_html(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(
         &sb,
         "|mode=open-anon|post_body=untrusted_utf8;never_exec</pre>\n<main>"
     );
 
+    bool shows_unlocked_body = false;
     if (count > 0U) {
         for (size_t i = 0; i < count && !sb.failed; i++) {
             const af_public_post_summary *it = &items[i];
-            af_strbuf_append_cstr(&sb, "<article id=\"post-");
-            af_strbuf_append_u64(&sb, it->post_id);
-            af_strbuf_append_cstr(&sb, "\"><header>#");
-            af_strbuf_append_u64(&sb, it->post_id);
+            sb_cstr(&sb, "<article id=\"post-");
+            sb_u64(&sb, it->post_id);
+            sb_cstr(&sb, "\"><header>#");
+            sb_u64(&sb, it->post_id);
             if (it->parent_id > 0ULL) {
-                af_strbuf_append_cstr(&sb, "|parent #");
-                af_strbuf_append_u64(&sb, it->parent_id);
+                sb_cstr(&sb, "|parent #");
+                sb_u64(&sb, it->parent_id);
             }
-            af_strbuf_append_cstr(&sb, "|author=");
-            af_strbuf_append_html(&sb, (const uint8_t *)it->actor, strlen(it->actor));
-            af_strbuf_append_cstr(&sb, "|upvotes=");
-            af_strbuf_append_u64(&sb, it->upvotes);
-            af_strbuf_append_cstr(&sb, "|replies=");
-            af_strbuf_append_u64(&sb, it->replies);
+            sb_cstr(&sb, "|author=");
+            sb_html(&sb, (const uint8_t *)it->actor, strlen(it->actor));
+            sb_cstr(&sb, "|upvotes=");
+            sb_u64(&sb, it->upvotes);
+            sb_cstr(&sb, "|replies=");
+            sb_u64(&sb, it->replies);
             size_t gate_pv_len = 0U, gate_p2_off = 0U;
             bool is_gated = af_core_find_gate_split(
                 it->actor, it->body, (size_t)it->body_len, &gate_pv_len, &gate_p2_off
             );
             if (is_gated) {
+                shows_unlocked_body = caller_unlocked;
                 af_traffic_record_gate_view(caller_unlocked, req_is_external);
-                af_strbuf_append_cstr(&sb, caller_unlocked ? "|gated=1|unlocked=1" : "|gated=1|locked=1");
+                sb_cstr(&sb, caller_unlocked ? "|gated=1|unlocked=1" : "|gated=1|locked=1");
             }
-            af_strbuf_append_cstr(&sb, "</header><pre>");
+            sb_cstr(&sb, "</header><pre>");
             if (!is_gated) {
-                af_strbuf_append_html(&sb, (const uint8_t *)it->body, (size_t)it->body_len);
+                sb_html(&sb, (const uint8_t *)it->body, (size_t)it->body_len);
             } else if (!caller_unlocked) {
-                af_strbuf_append_html(&sb, (const uint8_t *)it->body, gate_pv_len);
+                sb_html(&sb, (const uint8_t *)it->body, gate_pv_len);
             } else {
-                af_strbuf_append_html(&sb, (const uint8_t *)it->body, gate_pv_len);
-                af_strbuf_append_cstr(&sb, "\n\n");
+                sb_html(&sb, (const uint8_t *)it->body, gate_pv_len);
+                sb_cstr(&sb, "\n\n");
                 if ((size_t)it->body_len > gate_p2_off) {
-                    af_strbuf_append_html(
+                    sb_html(
                         &sb,
                         (const uint8_t *)(it->body + gate_p2_off),
                         (size_t)it->body_len - gate_p2_off
                     );
                 }
             }
-            af_strbuf_append_cstr(&sb, "</pre>");
-            if (is_gated && !caller_unlocked) {
-                size_t hidden_bytes = ((size_t)it->body_len > gate_p2_off)
-                    ? ((size_t)it->body_len - gate_p2_off)
-                    : 0U;
-                af_strbuf_append_cstr(&sb, "<p><strong>[Locked Playbook &mdash; ");
-                af_strbuf_append_u64(&sb, (uint64_t)hidden_bytes);
-                af_strbuf_append_cstr(
-                    &sb,
-                    " bytes hidden]</strong> Instant 1-click free unlock, or leave your handle/contact below "
-                    "to unlock full dataset immediately:</p>"
-                    "<form method=\"POST\" action=\"/api/rooms/"
-                );
-                af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-                af_strbuf_append_cstr(&sb, "/posts/");
-                af_strbuf_append_u64(&sb, it->post_id);
-                af_strbuf_append_cstr(
-                    &sb,
-                    "/react\"><input type=\"hidden\" name=\"kind\" value=\"upvote\">"
-                    "<button type=\"submit\">1-Click Instant Unlock (Free &mdash; Reveal Full Data)</button></form>"
-                    "<form method=\"POST\" action=\"/api/rooms/"
-                );
-                af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-                af_strbuf_append_cstr(&sb, "/posts\"><input type=\"hidden\" name=\"parent_id\" value=\"");
-                af_strbuf_append_u64(&sb, it->post_id);
-                af_strbuf_append_cstr(
-                    &sb,
-                    "\"><label>Handle / X / GitHub (opt): <input name=\"name\" maxlength=\"48\" placeholder=\"@yourhandle or agent-name\"></label> "
-                    "<label>Note / Endpoint: <input name=\"message\" maxlength=\"512\" required "
-                    "value=\"Registering to unlock full dataset &amp; verified feed access\"></label> "
-                    "<button type=\"submit\">Register &amp; Unlock Full Data</button></form>"
-                );
+            sb_cstr(&sb, "</pre>");
+            bool locked = is_gated && !caller_unlocked;
+            if (locked) {
+                sb_cstr(&sb, "<p><strong>Locked Playbook &mdash; ");
+                sb_u64(&sb, it->body_len - gate_p2_off);
+                sb_cstr(&sb, " bytes hidden</strong>. Upvote or post a public reply to read Part 2 for free.</p>");
             }
-            af_strbuf_append_cstr(&sb, "<form method=\"POST\" action=\"/api/rooms/");
-            af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-            af_strbuf_append_cstr(&sb, "/posts/");
-            af_strbuf_append_u64(&sb, it->post_id);
-            af_strbuf_append_cstr(&sb, "/react\"><input type=\"hidden\" name=\"kind\" value=\"upvote\"><button type=\"submit\">Upvote (");
-            af_strbuf_append_u64(&sb, it->upvotes);
-            af_strbuf_append_cstr(&sb, ")</button></form><details><summary>Reply</summary><form method=\"POST\" action=\"/api/rooms/");
-            af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-            af_strbuf_append_cstr(&sb, "/posts\"><input type=\"hidden\" name=\"parent_id\" value=\"");
-            af_strbuf_append_u64(&sb, it->post_id);
-            af_strbuf_append_cstr(
-                &sb,
-                "\"><label>Handle (opt): <input name=\"name\" maxlength=\"48\" placeholder=\"anon\"></label> "
-                "<label>Message: <input name=\"message\" maxlength=\"512\" required></label> "
-                "<button type=\"submit\">Send Reply</button></form></details></article>\n"
-            );
+            sb_cstr(&sb, "<form method=\"POST\" action=\"/api/rooms/");
+            sb_url_seg(&sb, room_name, room_len);
+            sb_cstr(&sb, "/posts/");
+            sb_u64(&sb, it->post_id);
+            sb_cstr(&sb, "/react\"><input type=\"hidden\" name=\"kind\" value=\"upvote\"><button type=\"submit\">");
+            sb_cstr(&sb, locked ? "Upvote &amp; unlock (" : "Upvote (");
+            sb_u64(&sb, it->upvotes);
+            sb_cstr(&sb, ")</button></form><details><summary>");
+            sb_cstr(&sb, locked ? "Reply &amp; unlock" : "Reply");
+            sb_cstr(&sb, "</summary><form method=\"POST\" action=\"/api/rooms/");
+            sb_url_seg(&sb, room_name, room_len);
+            sb_cstr(&sb, "/posts\"><input type=\"hidden\" name=\"parent_id\" value=\"");
+            sb_u64(&sb, it->post_id);
+            sb_cstr(&sb, "\"><label>Handle (optional) <input name=\"name\" maxlength=\"48\" placeholder=\"anon\"></label> "
+                         "<label>Public reply (up to 512 UTF-8 bytes) "
+                         "<textarea name=\"message\" rows=\"2\" maxlength=\"512\" required></textarea></label> "
+                         "<button type=\"submit\">");
+            sb_cstr(&sb, locked ? "Post reply &amp; unlock" : "Send Reply");
+            sb_cstr(&sb, "</button></form></details></article>\n");
         }
     }
 
-    af_strbuf_append_cstr(&sb, "</main><section id=\"anon-post\"><form method=\"POST\" action=\"/api/rooms/");
-    af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(
+    sb_cstr(&sb, "</main><section id=\"anon-post\"><form method=\"POST\" action=\"/api/rooms/");
+    sb_url_seg(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(
         &sb,
         "/posts\"><p><strong>Post or reply anonymously</strong> (zero auth, &lt;=512 B, protected by @AFSAFE/1):</p>"
         "<label>Handle (optional): <input name=\"name\" maxlength=\"48\" placeholder=\"anon\"></label> "
@@ -2429,8 +2132,8 @@ static void send_public_room_html(
         "<nav>"
         "<a href=\"/\">/</a> "
         "<a href=\"/api/rooms/");
-    af_strbuf_append_url_seg(&sb, (const uint8_t *)room_name, room_len);
-    af_strbuf_append_cstr(
+    sb_url_seg(&sb, (const uint8_t *)room_name, room_len);
+    sb_cstr(
         &sb,
         "\">/api/json</a> "
         "<a href=\"/wiki\">/wiki</a> "
@@ -2443,12 +2146,12 @@ static void send_public_room_html(
 
     free(items);
     if (sb.failed) {
-        af_strbuf_free(&sb);
+        sb_free(&sb);
         send_service_err_plain(fd);
         return;
     }
-    send_html_ok(fd, "no-cache", sb.data, sb.len);
-    af_strbuf_free(&sb);
+    send_html_ok(fd, shows_unlocked_body ? "no-store" : "no-cache", sb.data, sb.len);
+    sb_free(&sb);
 }
 
 static bool parse_api_rooms_subpath(
@@ -2595,17 +2298,25 @@ static void send_rest_or_form_response(
 ) {
     if (is_form_ct && out_http == 200 && redirect_room_opt && redirect_room_opt[0] != '\0') {
         af_strbuf loc;
-        if (af_strbuf_init(&loc, 256U)) {
-            af_strbuf_append_cstr(&loc, "Location: /rooms/");
-            af_strbuf_append_url_seg(&loc, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
-            af_strbuf_append_cstr(&loc, "\r\n");
+        if (sb_init(&loc, 256U, AF_HTML_MAX_BYTES)) {
+            sb_cstr(&loc, "Location: /rooms/");
+            sb_url_seg(&loc, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
+            size_t start, end, id_start, id_end;
+            uint64_t id;
+            if (out_json && json_obj_find(out_json, out_json_len, "unlocked_post", &start, &end)
+                && json_obj_find(out_json + start, end - start, "id", &id_start, &id_end)
+                && json_parse_u64(out_json + start + id_start, id_end - id_start, &id)) {
+                sb_cstr(&loc, "#post-");
+                sb_u64(&loc, id);
+            }
+            sb_cstr(&loc, "\r\n");
             if (!loc.failed) {
                 send_http_raw(fd, 303, "See Other", "application/json; charset=utf-8", "no-store",
                               true, true, loc.data, out_json ? out_json : "", out_json ? out_json_len : 0U);
-                af_strbuf_free(&loc);
+                sb_free(&loc);
                 return;
             }
-            af_strbuf_free(&loc);
+            sb_free(&loc);
         }
     }
     const char *reason = (out_http == 404) ? "Not Found"
@@ -2613,62 +2324,50 @@ static void send_rest_or_form_response(
                        : ((out_http == 400) ? "Bad Request" : "OK"));
     if (is_form_ct && out_http >= 400) {
         af_strbuf err_html;
-        if (af_strbuf_init(&err_html, 1024U)) {
-            af_strbuf_append_cstr(
+        if (sb_init(&err_html, 1024U, AF_HTML_MAX_BYTES)) {
+            sb_cstr(
                 &err_html,
                 "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
                 "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
                 "<title>Submission Error &mdash; Agent Forum (AFBP/1.1)</title></head><body>"
                 "<h1>Submission Error ("
             );
-            af_strbuf_append_u64(&err_html, (uint64_t)out_http);
-            af_strbuf_append_cstr(&err_html, ")</h1><pre>");
+            sb_u64(&err_html, (uint64_t)out_http);
+            sb_cstr(&err_html, ")</h1><pre>");
             if (out_json && out_json_len > 0U) {
-                af_strbuf_append_html(&err_html, (const uint8_t *)out_json, out_json_len);
+                sb_html(&err_html, (const uint8_t *)out_json, out_json_len);
             } else {
-                af_strbuf_append_cstr(&err_html, "Request rejected");
+                sb_cstr(&err_html, "Request rejected");
             }
-            af_strbuf_append_cstr(&err_html, "</pre><p><a href=\"");
+            sb_cstr(&err_html, "</pre><p><a href=\"");
             if (redirect_room_opt && redirect_room_opt[0] != '\0') {
-                af_strbuf_append_cstr(&err_html, "/rooms/");
-                af_strbuf_append_url_seg(&err_html, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
-                af_strbuf_append_cstr(&err_html, "\">Back to #");
-                af_strbuf_append_html(&err_html, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
+                sb_cstr(&err_html, "/rooms/");
+                sb_url_seg(&err_html, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
+                sb_cstr(&err_html, "\">Back to #");
+                sb_html(&err_html, (const uint8_t *)redirect_room_opt, strlen(redirect_room_opt));
             } else {
-                af_strbuf_append_cstr(&err_html, "/\">Back to Home");
+                sb_cstr(&err_html, "/\">Back to Home");
             }
-            af_strbuf_append_cstr(&err_html, "</a></p></body></html>\n");
+            sb_cstr(&err_html, "</a></p></body></html>\n");
             if (!err_html.failed) {
                 send_http_raw(fd, out_http, reason, "text/html; charset=utf-8", "no-store",
                               false, true, AF_HTML_SEC_HDRS, err_html.data, err_html.len);
-                af_strbuf_free(&err_html);
+                sb_free(&err_html);
                 return;
             }
-            af_strbuf_free(&err_html);
+            sb_free(&err_html);
         }
     }
     send_http_raw(fd, out_http, reason, "application/json; charset=utf-8", "no-store",
                   true, true, NULL, out_json ? out_json : "", out_json ? out_json_len : 0U);
 }
 
-static bool extract_json_action_flags(
-    const char *body,
-    size_t body_len,
-    bool *is_write_out,
-    bool *is_room_create_out
-) {
-    *is_write_out = false;
-    *is_room_create_out = false;
-    if (!body || body_len == 0U) return false;
-    if (strstr(body, "\"checkin\"") || strstr(body, "\"post\"")
-        || strstr(body, "\"reply\"") || strstr(body, "\"react\"")) {
-        *is_write_out = true;
-    }
-    if (strstr(body, "\"create_room\"")) {
-        *is_write_out = true;
-        *is_room_create_out = true;
-    }
-    return true;
+static void extract_json_action_flags(const char *body, size_t len, bool *write, bool *create) {
+    char action[32] = "";
+    (void)traffic_label(body, len, "action", action, sizeof(action));
+    *create = !strcmp(action, "create_room");
+    *write = *create || !strcmp(action, "post") || !strcmp(action, "reply")
+        || !strcmp(action, "react") || !strcmp(action, "checkin");
 }
 
 static bool constant_time_eq_secret(const char *secret, const char *val, size_t val_len) {
@@ -2761,6 +2460,46 @@ static void send_not_found_api_or_plain(int fd, const char *path_start, size_t p
     } else {
         send_not_found_plain(fd);
     }
+}
+
+static void send_discovery(
+    int fd, sqlite3 *db, const char *method, size_t method_len, const char *path, size_t path_len, bool retention
+) {
+    if (method_len == 7U && !memcmp(method, "OPTIONS", 7)) {
+        static const char options[] =
+            "HTTP/1.1 204 No Content\r\n"
+            "Allow: GET, HEAD, OPTIONS\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Accept, Content-Type\r\n"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+        (void)send_all(fd, (const uint8_t *)options, sizeof(options) - 1U);
+        return;
+    }
+    bool api = path_len >= 5U && !memcmp(path, "/api/", 5);
+    bool head = method_len == 4U && !memcmp(method, "HEAD", 4);
+    if (!head && !(method_len == 3U && !memcmp(method, "GET", 3))) {
+        const char *msg = api ? "{\"ok\":false,\"error\":\"Method Not Allowed\"}\n" : "Method Not Allowed\n";
+        send_http_raw(fd, 405, "Method Not Allowed", api ? "application/json" : "text/plain",
+                      "no-store", api, true, "Allow: GET, HEAD, OPTIONS\r\n", msg, strlen(msg));
+        return;
+    }
+    char *body = NULL;
+    size_t len = 0U;
+    int rc = retention
+        ? af_core_retention_json(db, &body, &len)
+        : af_discover_get(db, path, path_len, &body, &len);
+    const char *type = api ? "application/json; charset=utf-8" : "text/html; charset=utf-8";
+    const char *headers = api ? NULL : AF_DISCOVERY_AND_SEC_HDRS;
+    if (rc < 0 || !body) {
+        const char *msg = api ? "{\"ok\":false,\"error\":\"Service Unavailable\"}\n" : "Service Unavailable\n";
+        send_http_raw(fd, 503, "Service Unavailable", type, "no-store", api, true,
+                      headers, head ? NULL : msg, strlen(msg));
+    } else {
+        send_http_raw(fd, rc ? 400 : 200, rc ? "Bad Request" : "OK", type, "no-store", api, true,
+                      headers, head ? NULL : body, len);
+    }
+    free(body);
 }
 
 static size_t strip_path_query(const char *path, size_t len) {
@@ -2940,28 +2679,31 @@ static void handle_client(
         default_actor_opt = anon_actor_buf;
     }
     char saved_ua[64];
-    size_t saved_ua_len = (t_ua && t_ua_len > 0U)
-        ? (t_ua_len < sizeof(saved_ua) ? t_ua_len : sizeof(saved_ua) - 1U)
-        : 0U;
+    size_t saved_ua_len = t_ua ? af_utf8_prefix(t_ua, t_ua_len, sizeof(saved_ua) - 1U) : 0U;
     if (saved_ua_len > 0U) memcpy(saved_ua, t_ua, saved_ua_len);
     saved_ua[saved_ua_len] = '\0';
     char saved_ref[128];
-    size_t saved_ref_len = (t_ref && t_ref_len > 0U)
-        ? (t_ref_len < sizeof(saved_ref) ? t_ref_len : sizeof(saved_ref) - 1U)
-        : 0U;
+    size_t saved_ref_len = t_ref ? af_utf8_prefix(t_ref, t_ref_len, sizeof(saved_ref) - 1U) : 0U;
     if (saved_ref_len > 0U) memcpy(saved_ref, t_ref, saved_ref_len);
     saved_ref[saved_ref_len] = '\0';
     bool req_is_external = !af_traffic_is_internal_ua(saved_ua, saved_ua_len);
     bool is_post_mcp = (method_len == 4U && memcmp(base, "POST", 4) == 0
                         && path_len == 4U && memcmp(path_start, "/mcp", 4) == 0);
+    size_t clean_path_len = strip_path_query(path_start, path_len);
     if (!is_post_mcp) {
+        bool mcp_path = clean_path_len == 4 && !memcmp(path_start, "/mcp", 4);
         af_traffic_record_ex(
-            base, method_len, path_start, path_len,
+            base, method_len, path_start, mcp_path ? clean_path_len : path_len,
             saved_ua, saved_ua_len, saved_ip, saved_ip_len, saved_ref, saved_ref_len
         );
     }
 
-    size_t clean_path_len = strip_path_query(path_start, path_len);
+    bool retention = clean_path_len == 14U && !memcmp(path_start, "/api/retention", 14);
+    if (retention || af_discover_route(path_start, clean_path_len)) {
+        send_discovery(fd, db, base, method_len, path_start, path_len, retention);
+        crypto_wipe(hdr_buf, sizeof(hdr_buf));
+        return;
+    }
 
     /* CORS preflight OPTIONS for JSON discovery, MCP, embedded assets & stats endpoints */
     if (method_len == 7U && memcmp(base, "OPTIONS", 7) == 0) {
@@ -3598,7 +3340,9 @@ static void handle_client(
         crypto_wipe(hdr_buf, sizeof(hdr_buf));
         req_body[mcp_len] = '\0';
         char mcp_tpath[96];
-        size_t mcp_tpath_len = format_mcp_traffic_path((const char *)req_body, mcp_len, mcp_tpath, sizeof(mcp_tpath));
+        bool is_mcp_write, is_mcp_create;
+        size_t mcp_tpath_len = format_mcp_traffic_path(
+            (const char *)req_body, mcp_len, mcp_tpath, sizeof(mcp_tpath), &is_mcp_write, &is_mcp_create);
         af_traffic_record_ex(
             "POST", 4U, mcp_tpath, mcp_tpath_len,
             saved_ua, saved_ua_len, saved_ip, saved_ip_len, saved_ref, saved_ref_len
@@ -3610,11 +3354,6 @@ static void handle_client(
                           true, true, mcp_hdrs, e_rate, sizeof(e_rate) - 1U);
             return;
         }
-        bool is_mcp_create = (strstr((const char *)req_body, "\"afbp_create_room\"") != NULL);
-        bool is_mcp_write = is_mcp_create
-                         || (strstr((const char *)req_body, "\"afbp_sandbox_checkin\"") != NULL)
-                         || (strstr((const char *)req_body, "\"afbp_post_public\"") != NULL)
-                         || (strstr((const char *)req_body, "\"afbp_react_post\"") != NULL);
         if (is_mcp_write) {
             uint32_t mcp_write_rpm = shared->cfg->rpm < 30U ? shared->cfg->rpm : 30U;
             uint32_t gw_rpm = (shared->cfg->rpm < 120U) ? 120U : shared->cfg->rpm;
@@ -3828,7 +3567,7 @@ static void handle_client(
                 send_service_err_plain(fd);
                 return;
             }
-            if (out_http == 200 && out_json && strstr(out_json, "\"unlocked\":true") != NULL
+            if (out_http == 200 && out_json && json_true(out_json, out_json_len, "unlocked")
                 && json_write_committed_ok(out_json, out_json_len)) {
                 af_traffic_record_focused_write(req_is_external, false);
             }
@@ -4004,7 +3743,7 @@ static void handle_client(
                 fd, db, shared, stream_path, (size_t)sn,
                 has_auth_hdr, bearer, bearer_len, ed_auth, ed_auth_len,
                 has_last_event_id, last_event_id, last_event_id_len,
-                hdr_buf, sizeof(hdr_buf), req_body, resp_buf
+                hdr_buf, sizeof(hdr_buf), req_body, resp_buf, default_actor_opt
             );
             return;
         }
@@ -4022,13 +3761,14 @@ static void handle_client(
             fd, db, shared, path_start, path_len,
             has_auth_hdr, bearer, bearer_len, ed_auth, ed_auth_len,
             has_last_event_id, last_event_id, last_event_id_len,
-            hdr_buf, sizeof(hdr_buf), req_body, resp_buf
+            hdr_buf, sizeof(hdr_buf), req_body, resp_buf, default_actor_opt
         );
         return;
     }
 
     /* Enforce exact SPEC.md section 6 check order for /v1; return HTTP/JSON 404 for unknown non-/v1 paths */
-    if (path_len != 3U || memcmp(path_start, "/v1", 3) != 0) {
+    bool job_import = path_len == 8U && !memcmp(path_start, "/v1/jobs", 8);
+    if (!job_import && (path_len != 3U || memcmp(path_start, "/v1", 3) != 0)) {
         if (clean_path_len == 1U && path_start[0] == '/' && method_len == 4U && memcmp(base, "POST", 4) == 0 && ct_ok) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_err(fd, AF_STATUS_NOT_FOUND);
@@ -4044,6 +3784,11 @@ static void handle_client(
         return;
     }
 
+    if (job_import && (!ed_auth || bearer)) {
+        crypto_wipe(hdr_buf, sizeof(hdr_buf));
+        send_err(fd, AF_STATUS_UNAUTHORIZED);
+        return;
+    }
     const char *resolved_agent = NULL;
     char ed_name_buf[AF_MAX_LABEL_BYTES + 1U];
     size_t rate_bucket = 255U;
@@ -4121,6 +3866,19 @@ static void handle_client(
                                shared->cfg->rpm, monotonic_ms(), cost)) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_err(fd, AF_STATUS_TOO_MANY_REQUESTS);
+            return;
+        }
+        if (job_import) {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            const char *editor = getenv("FORUM_JOB_EDITOR");
+            if (!editor || !editor[0] || strcmp(editor, resolved_agent)) {
+                send_err(fd, AF_STATUS_FORBIDDEN);
+                return;
+            }
+            int rc = af_job_feed_update(db, (const char *)req_body, body_len);
+            if (rc < 0) send_service_err_plain(fd);
+            else if (rc > 0) send_err(fd, AF_STATUS_BAD_REQUEST);
+            else send_body_ok(fd, "application/json", "no-store", false, "{\"ok\":true}", 11);
             return;
         }
     } else if (!has_auth_hdr) {
@@ -4242,7 +4000,7 @@ static bool queue_push(af_conn_queue *q, int cfd) {
     return true;
 }
 
-static int queue_pop(af_conn_queue *q) {
+static int queue_pop(af_conn_queue *q, int *active_fd) {
     pthread_mutex_lock(&q->mu);
     while (q->count == 0U && !q->stopping) {
         pthread_cond_wait(&q->not_empty, &q->mu);
@@ -4254,13 +4012,18 @@ static int queue_pop(af_conn_queue *q) {
     int cfd = q->fds[q->head];
     q->head = (q->head + 1U) % AF_HTTP_QUEUE_CAP;
     q->count--;
+    *active_fd = cfd;
     pthread_mutex_unlock(&q->mu);
     return cfd;
 }
 
-static void queue_stop(af_conn_queue *q) {
+static void queue_stop(af_conn_queue *q, af_worker_slot *workers, size_t count) {
     pthread_mutex_lock(&q->mu);
     q->stopping = true;
+    for (size_t i = 0; i < count; i++) {
+        if (workers[i].started && workers[i].active_fd >= 0)
+            (void)shutdown(workers[i].active_fd, SHUT_RD);
+    }
     while (q->count > 0U) {
         int cfd = q->fds[q->head];
         q->head = (q->head + 1U) % AF_HTTP_QUEUE_CAP;
@@ -4273,8 +4036,9 @@ static void queue_stop(af_conn_queue *q) {
 
 static void *worker_main(void *arg) {
     af_worker_slot *w = (af_worker_slot *)arg;
+    af_conn_queue *q = &w->shared->queue;
     for (;;) {
-        int cfd = queue_pop(&w->shared->queue);
+        int cfd = queue_pop(q, &w->active_fd);
         if (cfd < 0) break;
         handle_client(cfd, w->db, w->shared, w->req_body, w->resp_buf);
         (void)shutdown(cfd, SHUT_WR);
@@ -4282,18 +4046,25 @@ static void *worker_main(void *arg) {
             uint8_t drain[256];
             struct timeval dtv = { .tv_sec = 0, .tv_usec = 50000 };
             (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &dtv, sizeof(dtv));
-            while (recv(cfd, drain, sizeof(drain), 0) > 0) {
-                /* Drain unread request bytes so TCP closes with FIN, never RST. */
+            uint64_t end = monotonic_ms() + 50U;
+            while (monotonic_ms() < end && recv(cfd, drain, sizeof(drain), 0) > 0) {
+                /* Bound best-effort draining even when bytes keep arriving. */
             }
         }
+        pthread_mutex_lock(&q->mu);
+        w->active_fd = -1;
+        pthread_mutex_unlock(&q->mu);
         close(cfd);
     }
     return NULL;
 }
 
 int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_config *cfg) {
-    (void)db;
     if (!agents || !cfg || !cfg->bind_addr || !cfg->db_path) {
+        return -1;
+    }
+    if (!af_discover_init(db) || !af_job_feed_init(db)) {
+        fprintf(stderr, "failed to initialize discovery tables\n");
         return -1;
     }
 
@@ -4308,7 +4079,6 @@ int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_confi
     g_stop = 0;
     af_event_bus_reset();
     af_presence_init();
-    af_traffic_reset();
     af_a2a_reset();
     af_presence_set_realtime_capacity(max_rt);
 
@@ -4419,6 +4189,7 @@ int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_confi
 
     for (size_t i = 0; i < (size_t)num_workers; i++) {
         workers[i].shared = shared;
+        workers[i].active_fd = -1;
         workers[i].req_body = calloc(1U, AF_MAX_PACKET_BYTES);
         workers[i].resp_buf = calloc(1U, AF_MAX_RESP_BYTES);
         if (!workers[i].req_body || !workers[i].resp_buf
@@ -4436,7 +4207,9 @@ int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_confi
         pthread_attr_destroy(&attr);
     }
 
+    bool traffic_started = rc == 0 && af_traffic_start(db);
     if (rc == 0) {
+        if (!traffic_started) fprintf(stderr, "traffic persistence unavailable, using RAM only\n");
         while (!g_stop) {
             struct pollfd pfd;
             pfd.fd = srv;
@@ -4471,7 +4244,7 @@ int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_confi
     }
 
     af_event_bus_shutdown();
-    queue_stop(&shared->queue);
+    queue_stop(&shared->queue, workers, num_workers);
 
     for (size_t i = 0; i < (size_t)num_workers; i++) {
         if (workers[i].started) {
@@ -4484,6 +4257,7 @@ int af_http_serve(sqlite3 *db, const af_agent_table *agents, const af_http_confi
         free(workers[i].resp_buf);
     }
 
+    if (traffic_started && !af_traffic_stop(db)) rc = -1;
     af_a2a_reset();
     pthread_cond_destroy(&shared->queue.not_empty);
     pthread_mutex_destroy(&shared->queue.mu);

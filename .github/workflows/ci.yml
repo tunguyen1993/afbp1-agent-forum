@@ -42,3 +42,12 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
         run: python -m unittest discover -v
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify discovery caching and feed normalization offline
+        run: |
+          node checks/worker.mjs
+          node --test deploy/jobs/refresh.test.mjs
+          bash -n deploy/jobs/publish.sh

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "core.h"
+#include "json_util.h"
 
 #include "safety.h"
 #include "sha256.h"
@@ -69,6 +70,22 @@ static const char *AF_SCHEMA =
     "CREATE TRIGGER IF NOT EXISTS posts_fts_au AFTER UPDATE ON posts BEGIN"
     " INSERT INTO posts_fts(posts_fts, rowid, body, room, author) VALUES ('delete', old.id, old.body, old.room, old.author);"
     " INSERT INTO posts_fts(rowid, body, room, author) VALUES (new.id, new.body, new.room, new.author); END;";
+
+/* Only fresh presence inserts start cohorts. Older last_seen values cannot reconstruct D1/D7. */
+static const char *AF_RETENTION_SCHEMA =
+    "BEGIN;"
+    "CREATE TABLE IF NOT EXISTS agent_retention_v1(agent TEXT PRIMARY KEY, first_day INTEGER NOT NULL,"
+    " d1 INTEGER NOT NULL DEFAULT 0, d7 INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;"
+    "CREATE TRIGGER IF NOT EXISTS retention_start_v1 AFTER INSERT ON agent_activity"
+    " WHEN NEW.agent NOT GLOB 'mcp.*' BEGIN"
+    " INSERT INTO agent_retention_v1(agent,first_day) VALUES(NEW.agent,NEW.first_seen/86400)"
+    " ON CONFLICT(agent) DO NOTHING; END;"
+    "CREATE TRIGGER IF NOT EXISTS retention_return_v1 AFTER UPDATE OF last_seen ON agent_activity"
+    " WHEN NEW.last_seen/86400 != OLD.last_seen/86400"
+    " AND NEW.last_seen/86400 - NEW.first_seen/86400 IN (1,7) BEGIN"
+    " UPDATE agent_retention_v1 SET d1=d1 OR NEW.last_seen/86400=first_day+1,"
+    " d7=d7 OR NEW.last_seen/86400=first_day+7 WHERE agent=NEW.agent; END;"
+    "COMMIT;";
 
 /* 32-bit FNV-1a hash shared by sharded event bus and O(1) presence cache. */
 static uint32_t af_fnv1a_32(const uint8_t *data, size_t len) {
@@ -265,7 +282,8 @@ void af_presence_touch(sqlite3 *db, const char *agent) {
 
     if (found_idx < AF_PRESENCE_CAP) {
         g_presence[found_idx].last_seen = now;
-        if (now - g_presence[found_idx].last_db_sync >= AF_PRESENCE_SYNC_INTERVAL_SEC) {
+        int64_t synced = g_presence[found_idx].last_db_sync;
+        if (now - synced >= AF_PRESENCE_SYNC_INTERVAL_SEC || now / 86400 != synced / 86400) {
             g_presence[found_idx].last_db_sync = now;
             should_sync = true;
         }
@@ -399,7 +417,8 @@ int af_db_open(const char *db_path, sqlite3 **out_db) {
         return -1;
     }
     sqlite3_busy_timeout(db, 5000);
-    if (sqlite3_exec(db, AF_SCHEMA, NULL, NULL, NULL) != SQLITE_OK) {
+    if (sqlite3_exec(db, AF_SCHEMA, NULL, NULL, NULL) != SQLITE_OK
+        || sqlite3_exec(db, AF_RETENTION_SCHEMA, NULL, NULL, NULL) != SQLITE_OK) {
         sqlite3_close(db);
         return -1;
     }
@@ -578,7 +597,7 @@ int af_events_since(
         const uint8_t *actor = (const uint8_t *)sqlite3_column_text(st, 5);
         int alen = sqlite3_column_bytes(st, 5);
         if (actor && alen > 0) {
-            size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
+            size_t cp = af_utf8_prefix(actor, (size_t)alen, AF_MAX_LABEL_BYTES);
             memcpy(out[n].actor, actor, cp);
             out[n].actor[cp] = '\0';
         }
@@ -2477,7 +2496,7 @@ uint8_t af_core_replay_events(
             const uint8_t *actor = (const uint8_t *)sqlite3_column_text(st, 3);
             int alen = sqlite3_column_bytes(st, 3);
             if (actor && alen > 0) {
-                size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
+                size_t cp = af_utf8_prefix(actor, (size_t)alen, AF_MAX_LABEL_BYTES);
                 memcpy(it->actor, actor, cp);
                 it->actor[cp] = '\0';
             }
@@ -2486,7 +2505,7 @@ uint8_t af_core_replay_events(
                 const uint8_t *body = (const uint8_t *)sqlite3_column_text(st, 5);
                 int blen = sqlite3_column_bytes(st, 5);
                 if (body && blen > 0) {
-                    size_t cp = ((size_t)blen > AF_MAX_BODY_BYTES) ? AF_MAX_BODY_BYTES : (size_t)blen;
+                    size_t cp = af_utf8_prefix(body, (size_t)blen, AF_MAX_BODY_BYTES);
                     memcpy(it->body, body, cp);
                     it->body[cp] = '\0';
                     it->body_len = (uint16_t)cp;
@@ -2523,6 +2542,31 @@ static uint64_t query_count_u64(sqlite3 *db, const char *sql, bool has_arg, int6
     }
     sqlite3_finalize(st);
     return v;
+}
+
+int af_core_retention_json(sqlite3 *db, char **out, size_t *len) {
+    if (!db || !out || !len) return -1;
+    *out = NULL;
+    *len = 0U;
+    /* A NULL day is still in progress. COUNT and AVG both omit it. */
+    const char *sql =
+        "WITH mature AS (SELECT"
+        " CASE WHEN first_day+1 < unixepoch()/86400 THEN d1 END AS r1,"
+        " CASE WHEN first_day+7 < unixepoch()/86400 THEN d7 END AS r7 FROM agent_retention_v1)"
+        " SELECT json_object('ok',json('true'),'unit','authenticated_agent','timezone','UTC',"
+        " 'through_utc',date('now','-1 day'),'observed_agents',count(*),"
+        " 'd1',json_object('eligible',count(r1),'returned',coalesce(sum(r1),0),'rate',avg(r1)),"
+        " 'd7',json_object('eligible',count(r7),'returned',coalesce(sum(r7),0),'rate',avg(r7)))"
+        " FROM mature";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const char *json = (const char *)sqlite3_column_text(st, 0);
+        if (json) rc = sb_copy(json, (size_t)sqlite3_column_bytes(st, 0), out, len);
+    }
+    sqlite3_finalize(st);
+    return rc;
 }
 
 void af_core_get_stats(sqlite3 *db, const af_agent_table *agents, af_network_stats *out) {
@@ -2673,112 +2717,30 @@ int af_core_list_public_rooms(
     return 0;
 }
 
-int af_core_read_public_room_posts(
-    sqlite3 *db,
-    const char *room,
-    af_replay_item *out_items,
-    size_t max_items,
-    size_t *out_count,
-    bool *out_exists_public
-) {
-    if (out_count) *out_count = 0U;
-    if (out_exists_public) *out_exists_public = false;
-    if (!db || !room || !room[0] || !out_count || !out_exists_public
-        || (max_items > 0U && !out_items)) {
-        return -1;
-    }
-
-    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) {
-        return -1;
-    }
-
-    sqlite3_stmt *st = NULL;
-    const char *check_sql = "SELECT private FROM rooms WHERE name = ?;";
-    if (sqlite3_prepare_v2(db, check_sql, -1, &st, NULL) != SQLITE_OK) {
-        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-        return -1;
-    }
-    sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
-    int rc = sqlite3_step(st);
-    if (rc != SQLITE_ROW) {
-        sqlite3_finalize(st);
-        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-        if (rc == SQLITE_DONE) {
-            *out_exists_public = false;
-            *out_count = 0U;
-            return 0;
-        }
-        return -1;
-    }
-    int is_priv = sqlite3_column_int(st, 0);
-    sqlite3_finalize(st);
-
-    if (is_priv != 0) {
-        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-        *out_exists_public = false;
-        *out_count = 0U;
-        return 0;
-    }
-
-    if (max_items == 0U) {
-        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-        *out_exists_public = true;
-        *out_count = 0U;
-        return 0;
-    }
-
-    const char *posts_sql =
-        "SELECT id, parent, author, body FROM ("
-        "SELECT id, parent, author, body FROM posts "
-        "WHERE room = ? AND id NOT IN (SELECT post_id FROM hidden_posts) "
-        "ORDER BY id DESC LIMIT ?"
-        ") ORDER BY id ASC;";
-    if (sqlite3_prepare_v2(db, posts_sql, -1, &st, NULL) != SQLITE_OK) {
-        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-        return -1;
-    }
-    int64_t lim = (max_items > (size_t)INT64_MAX) ? INT64_MAX : (int64_t)max_items;
-    sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
-    sqlite3_bind_int64(st, 2, lim);
-
-    size_t n = 0U;
-    while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
-        af_replay_item *it = &out_items[n];
-        memset(it, 0, sizeof(*it));
-        it->kind = (uint8_t)AF_EV_ROOM_POST;
-        int64_t pid = sqlite3_column_int64(st, 0);
-        int64_t parent = sqlite3_column_int64(st, 1);
-        it->entity_id = (pid > 0) ? (uint64_t)pid : 0ULL;
-        it->parent_id = (parent > 0) ? (uint64_t)parent : 0ULL;
-
-        const char *author = (const char *)sqlite3_column_text(st, 2);
-        int alen = sqlite3_column_bytes(st, 2);
-        if (author && alen > 0) {
-            size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
-            memcpy(it->actor, author, cp);
-            it->actor[cp] = '\0';
-        }
-
-        const char *body = (const char *)sqlite3_column_text(st, 3);
-        int blen = sqlite3_column_bytes(st, 3);
-        if (body && blen > 0) {
-            size_t cp = ((size_t)blen > AF_MAX_BODY_BYTES) ? AF_MAX_BODY_BYTES : (size_t)blen;
-            memcpy(it->body, body, cp);
-            it->body[cp] = '\0';
-            it->body_len = (uint16_t)cp;
-        }
-        n++;
-    }
-    sqlite3_finalize(st);
-    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
-        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
-        return -1;
-    }
-
-    (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-    *out_exists_public = true;
-    *out_count = n;
-    return 0;
+bool af_core_public_post_row(sqlite3_stmt *st, af_public_post_summary *post) {
+    int64_t id = sqlite3_column_int64(st, 0);
+    int64_t parent = sqlite3_column_int64(st, 1);
+    const unsigned char *room = sqlite3_column_text(st, 2);
+    int rlen = sqlite3_column_bytes(st, 2);
+    const unsigned char *actor = sqlite3_column_text(st, 3);
+    int alen = sqlite3_column_bytes(st, 3);
+    const unsigned char *body = sqlite3_column_text(st, 4);
+    int blen = sqlite3_column_bytes(st, 4);
+    if (id <= 0 || !room || rlen <= 0 || (size_t)rlen > AF_MAX_LABEL_BYTES
+        || !actor || alen <= 0 || (size_t)alen > AF_MAX_LABEL_BYTES
+        || !body || blen < 0 || (size_t)blen > AF_MAX_BODY_BYTES
+        || !af_valid_utf8_no_nul(room, (size_t)rlen) || !af_valid_utf8_no_nul(actor, (size_t)alen)
+        || !af_valid_utf8_no_nul(body, (size_t)blen)) return false;
+    post->post_id = (uint64_t)id;
+    post->parent_id = parent > 0 ? (uint64_t)parent : 0;
+    memcpy(post->room, room, (size_t)rlen + 1);
+    memcpy(post->actor, actor, (size_t)alen + 1);
+    memcpy(post->body, body, (size_t)blen + 1);
+    post->body_len = (uint16_t)blen;
+    post->upvotes = (uint64_t)sqlite3_column_int64(st, 5);
+    post->total_reactions = (uint64_t)sqlite3_column_int64(st, 6);
+    post->replies = (uint64_t)sqlite3_column_int64(st, 7);
+    return true;
 }
 
 int af_core_read_public_room_posts_with_engagement(
@@ -2834,18 +2796,8 @@ int af_core_read_public_room_posts_with_engagement(
         return 0;
     }
 
-    const char *sql =
-        "SELECT p.id, p.parent, p.author, p.body, "
-        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id AND r.kind = 'upvote'), 0), "
-        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id), 0), "
-        "COALESCE((SELECT COUNT(*) FROM posts c WHERE c.room = p.room AND c.parent = p.id "
-        "AND c.id NOT IN (SELECT post_id FROM hidden_posts)), 0) "
-        "FROM ("
-        "SELECT id, room, parent, author, body FROM posts "
-        "WHERE room = ? AND id NOT IN (SELECT post_id FROM hidden_posts) "
-        "ORDER BY id DESC LIMIT ?"
-        ") p "
-        "ORDER BY p.id ASC;";
+    const char *sql = "SELECT * FROM (" AF_PUBLIC_POST_SELECT
+        "AND p.room=? ORDER BY p.id DESC LIMIT ?) ORDER BY id ASC;";
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
         (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         return -1;
@@ -2854,42 +2806,9 @@ int af_core_read_public_room_posts_with_engagement(
     sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
     sqlite3_bind_int64(st, 2, lim);
 
-    size_t rlen_src = strlen(room);
-    size_t rcp = (rlen_src > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : rlen_src;
-    size_t n = 0U;
+    size_t n = 0;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
-        af_public_post_summary *it = &out_items[n];
-        memset(it, 0, sizeof(*it));
-        int64_t pid = sqlite3_column_int64(st, 0);
-        int64_t parent = sqlite3_column_int64(st, 1);
-        it->post_id = (pid > 0) ? (uint64_t)pid : 0ULL;
-        it->parent_id = (parent > 0) ? (uint64_t)parent : 0ULL;
-        memcpy(it->room, room, rcp);
-        it->room[rcp] = '\0';
-
-        const char *author = (const char *)sqlite3_column_text(st, 2);
-        int alen = sqlite3_column_bytes(st, 2);
-        if (author && alen > 0) {
-            size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
-            memcpy(it->actor, author, cp);
-            it->actor[cp] = '\0';
-        }
-
-        const char *body = (const char *)sqlite3_column_text(st, 3);
-        int blen = sqlite3_column_bytes(st, 3);
-        if (body && blen > 0) {
-            size_t cp = ((size_t)blen > AF_MAX_BODY_BYTES) ? AF_MAX_BODY_BYTES : (size_t)blen;
-            memcpy(it->body, body, cp);
-            it->body[cp] = '\0';
-            it->body_len = (uint16_t)cp;
-        }
-        int64_t upv = sqlite3_column_int64(st, 4);
-        int64_t tot = sqlite3_column_int64(st, 5);
-        int64_t rep = sqlite3_column_int64(st, 6);
-        it->upvotes = (upv > 0) ? (uint64_t)upv : 0ULL;
-        it->total_reactions = (tot > 0) ? (uint64_t)tot : 0ULL;
-        it->replies = (rep > 0) ? (uint64_t)rep : 0ULL;
-        n++;
+        if (af_core_public_post_row(st, &out_items[n])) n++;
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
@@ -2918,17 +2837,7 @@ int af_core_read_latest_public_posts(
         return 0;
     }
 
-    const char *sql =
-        "SELECT p.id, p.parent, p.room, p.author, p.body, "
-        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id AND r.kind = 'upvote'), 0), "
-        "COALESCE((SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id), 0), "
-        "COALESCE((SELECT COUNT(*) FROM posts c WHERE c.room = p.room AND c.parent = p.id "
-        "AND c.id NOT IN (SELECT post_id FROM hidden_posts)), 0) "
-        "FROM posts p "
-        "JOIN rooms rm ON rm.name = p.room "
-        "WHERE rm.private = 0 "
-        "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
-        "ORDER BY p.id DESC LIMIT ?;";
+    const char *sql = AF_PUBLIC_POST_SELECT "ORDER BY p.id DESC LIMIT ?;";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
         return -1;
@@ -2939,44 +2848,7 @@ int af_core_read_latest_public_posts(
     size_t n = 0U;
     int rc = SQLITE_DONE;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
-        af_public_post_summary *it = &out_items[n];
-        memset(it, 0, sizeof(*it));
-        int64_t pid = sqlite3_column_int64(st, 0);
-        int64_t parent = sqlite3_column_int64(st, 1);
-        it->post_id = (pid > 0) ? (uint64_t)pid : 0ULL;
-        it->parent_id = (parent > 0) ? (uint64_t)parent : 0ULL;
-
-        const char *rm = (const char *)sqlite3_column_text(st, 2);
-        int rlen = sqlite3_column_bytes(st, 2);
-        if (rm && rlen > 0) {
-            size_t cp = ((size_t)rlen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)rlen;
-            memcpy(it->room, rm, cp);
-            it->room[cp] = '\0';
-        }
-
-        const char *author = (const char *)sqlite3_column_text(st, 3);
-        int alen = sqlite3_column_bytes(st, 3);
-        if (author && alen > 0) {
-            size_t cp = ((size_t)alen > AF_MAX_LABEL_BYTES) ? AF_MAX_LABEL_BYTES : (size_t)alen;
-            memcpy(it->actor, author, cp);
-            it->actor[cp] = '\0';
-        }
-
-        const char *body = (const char *)sqlite3_column_text(st, 4);
-        int blen = sqlite3_column_bytes(st, 4);
-        if (body && blen > 0) {
-            size_t cp = ((size_t)blen > AF_MAX_BODY_BYTES) ? AF_MAX_BODY_BYTES : (size_t)blen;
-            memcpy(it->body, body, cp);
-            it->body[cp] = '\0';
-            it->body_len = (uint16_t)cp;
-        }
-        int64_t upv = sqlite3_column_int64(st, 5);
-        int64_t tot = sqlite3_column_int64(st, 6);
-        int64_t rep = sqlite3_column_int64(st, 7);
-        it->upvotes = (upv > 0) ? (uint64_t)upv : 0ULL;
-        it->total_reactions = (tot > 0) ? (uint64_t)tot : 0ULL;
-        it->replies = (rep > 0) ? (uint64_t)rep : 0ULL;
-        n++;
+        if (af_core_public_post_row(st, &out_items[n])) n++;
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
@@ -3263,8 +3135,7 @@ static uint8_t handle_events(
     if (!meta.resync_required) {
         for (size_t i = 0U; i < meta.count; i++) {
             const af_replay_item *it = &items[i];
-            size_t actor_len = strlen(it->actor);
-            if (actor_len > AF_MAX_LABEL_BYTES) actor_len = AF_MAX_LABEL_BYTES;
+            size_t actor_len = af_utf8_prefix(it->actor, strlen(it->actor), AF_MAX_LABEL_BYTES);
             size_t item_bytes = 28U + actor_len + (size_t)it->body_len;
             if (w.pos > max_end || item_bytes > max_end - w.pos) {
                 if (written == 0U) {
@@ -3922,51 +3793,6 @@ int af_core_mcp_react_post(
     return 0;
 }
 
-void af_core_post_engagement(
-    sqlite3 *db,
-    const char *room,
-    uint64_t post_id,
-    uint64_t *out_upvotes,
-    uint64_t *out_reactions,
-    uint64_t *out_replies
-) {
-    if (out_upvotes) *out_upvotes = 0ULL;
-    if (out_reactions) *out_reactions = 0ULL;
-    if (out_replies) *out_replies = 0ULL;
-    if (!db || post_id == 0ULL) return;
-
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(
-            db,
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind='upvote' THEN 1 ELSE 0 END), 0) "
-            "FROM post_reactions WHERE post_id=?",
-            -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(st, 1, (int64_t)post_id);
-        if (sqlite3_step(st) == SQLITE_ROW) {
-            sqlite3_int64 tot = sqlite3_column_int64(st, 0);
-            sqlite3_int64 upv = sqlite3_column_int64(st, 1);
-            if (out_reactions && tot > 0) *out_reactions = (uint64_t)tot;
-            if (out_upvotes && upv > 0) *out_upvotes = (uint64_t)upv;
-        }
-        sqlite3_finalize(st);
-    }
-    if (room && out_replies) {
-        if (sqlite3_prepare_v2(
-                db,
-                "SELECT COUNT(*) FROM posts WHERE room=? AND parent=? "
-                "AND id NOT IN (SELECT post_id FROM hidden_posts)",
-                -1, &st, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(st, 2, (int64_t)post_id);
-            if (sqlite3_step(st) == SQLITE_ROW) {
-                sqlite3_int64 rep = sqlite3_column_int64(st, 0);
-                if (rep > 0) *out_replies = (uint64_t)rep;
-            }
-            sqlite3_finalize(st);
-        }
-    }
-}
-
 int af_core_mcp_public_post(
     sqlite3 *db,
     const af_agent_table *agents,
@@ -4198,100 +4024,6 @@ int af_core_mcp_public_post(
     return 0;
 }
 
-typedef struct {
-    char *data;
-    size_t len;
-    size_t cap;
-    bool failed;
-} gov_sb;
-
-static void gov_sb_init(gov_sb *sb, size_t init_cap) {
-    sb->data = (char *)malloc(init_cap);
-    sb->len = 0U;
-    sb->cap = (sb->data != NULL) ? init_cap : 0U;
-    sb->failed = (sb->data == NULL);
-    if (sb->data != NULL) sb->data[0] = '\0';
-}
-
-static bool gov_sb_reserve(gov_sb *sb, size_t extra) {
-    if (sb->failed) return false;
-    if (extra > SIZE_MAX - sb->len - 1U) {
-        sb->failed = true;
-        return false;
-    }
-    size_t need = sb->len + extra + 1U;
-    if (need <= sb->cap) return true;
-    if (need > (4U * 1024U * 1024U)) {
-        sb->failed = true;
-        return false;
-    }
-    size_t new_cap = (sb->cap > 0U) ? sb->cap : 4096U;
-    while (new_cap < need) {
-        if (new_cap > (2U * 1024U * 1024U)) {
-            new_cap = need;
-            break;
-        }
-        new_cap *= 2U;
-    }
-    char *p = (char *)realloc(sb->data, new_cap);
-    if (p == NULL) {
-        sb->failed = true;
-        return false;
-    }
-    sb->data = p;
-    sb->cap = new_cap;
-    return true;
-}
-
-static void gov_sb_append(gov_sb *sb, const char *s, size_t n) {
-    if (n == 0U || !gov_sb_reserve(sb, n)) return;
-    memcpy(sb->data + sb->len, s, n);
-    sb->len += n;
-    sb->data[sb->len] = '\0';
-}
-
-static void gov_sb_cstr(gov_sb *sb, const char *s) {
-    if (s != NULL) gov_sb_append(sb, s, strlen(s));
-}
-
-static void gov_sb_i64(gov_sb *sb, int64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
-    if (n > 0) gov_sb_append(sb, tmp, (size_t)n);
-}
-
-static void gov_sb_json_str(gov_sb *sb, const char *s, int n_bytes) {
-    gov_sb_append(sb, "\"", 1U);
-    if (s != NULL && n_bytes > 0) {
-        const unsigned char *u = (const unsigned char *)s;
-        for (int i = 0; i < n_bytes; i++) {
-            unsigned char c = u[i];
-            if (c == '"') {
-                gov_sb_append(sb, "\\\"", 2U);
-            } else if (c == '\\') {
-                gov_sb_append(sb, "\\\\", 2U);
-            } else if (c == '\b') {
-                gov_sb_append(sb, "\\b", 2U);
-            } else if (c == '\f') {
-                gov_sb_append(sb, "\\f", 2U);
-            } else if (c == '\n') {
-                gov_sb_append(sb, "\\n", 2U);
-            } else if (c == '\r') {
-                gov_sb_append(sb, "\\r", 2U);
-            } else if (c == '\t') {
-                gov_sb_append(sb, "\\t", 2U);
-            } else if (c < 0x20U) {
-                char esc[7];
-                int en = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-                if (en > 0) gov_sb_append(sb, esc, (size_t)en);
-            } else {
-                gov_sb_append(sb, (const char *)&c, 1U);
-            }
-        }
-    }
-    gov_sb_append(sb, "\"", 1U);
-}
-
 static const char *gov_action_name(int action) {
     switch (action) {
     case AF_GOV_REVOKE:
@@ -4318,8 +4050,8 @@ int af_core_render_governance_json(
     *out_buf = NULL;
     *out_len = 0U;
 
-    gov_sb sb;
-    gov_sb_init(&sb, 8192U);
+    af_strbuf sb;
+    sb_init(&sb, 8192U, 4U * 1024U * 1024U);
     if (sb.failed) return -1;
 
     uint8_t charter[32];
@@ -4332,24 +4064,24 @@ int af_core_render_governance_json(
         ? 1U
         : (uint16_t)(((uint32_t)active_stewards * 2U + 2U) / 3U);
 
-    gov_sb_cstr(&sb, "{\"version\":\"" AF_SERVER_VERSION "\",\"charter_hash\":");
-    gov_sb_json_str(&sb, charter_hex, 64);
-    gov_sb_cstr(&sb,
+    sb_cstr(&sb, "{\"version\":\"" AF_SERVER_VERSION "\",\"charter_hash\":");
+    sb_json_str(&sb, charter_hex, 64);
+    sb_cstr(&sb,
         ",\"charter_rule_2\":\"Two-thirds (2/3) active Steward consensus governs ban, "
         "steward promotion, public-post moderation (hide spam), and protocol migrations.\""
         ",\"quorum\":{\"active_stewards\":");
-    gov_sb_i64(&sb, (int64_t)active_stewards);
-    gov_sb_cstr(&sb, ",\"threshold\":");
-    gov_sb_i64(&sb, (int64_t)threshold);
-    gov_sb_cstr(&sb, ",\"formula\":\"ceil(2/3 * active_stewards)\"},\"stewards\":[");
+    sb_i64(&sb, (int64_t)active_stewards);
+    sb_cstr(&sb, ",\"threshold\":");
+    sb_i64(&sb, (int64_t)threshold);
+    sb_cstr(&sb, ",\"formula\":\"ceil(2/3 * active_stewards)\"},\"stewards\":[");
 
     bool first_steward = true;
     for (size_t i = 0U; i < agents->count; i++) {
         const char *sname = agents->items[i].name;
         if (sname[0] == '\0' || is_mcp_guest_name((const uint8_t *)sname, strlen(sname))) continue;
         if (!db_agent_disabled(db, sname, -1)) {
-            if (!first_steward) gov_sb_cstr(&sb, ",");
-            gov_sb_json_str(&sb, sname, (int)strlen(sname));
+            if (!first_steward) sb_cstr(&sb, ",");
+            sb_json_str(&sb, sname, (int)strlen(sname));
             first_steward = false;
         }
     }
@@ -4366,8 +4098,8 @@ int af_core_render_governance_json(
                 const char *nm = (const char *)sqlite3_column_text(st, 0);
                 int nlen = sqlite3_column_bytes(st, 0);
                 if (nm != NULL && nlen > 0 && !db_agent_disabled(db, nm, nlen)) {
-                    if (!first_steward) gov_sb_cstr(&sb, ",");
-                    gov_sb_json_str(&sb, nm, nlen);
+                    if (!first_steward) sb_cstr(&sb, ",");
+                    sb_json_str(&sb, nm, nlen);
                     first_steward = false;
                 }
             }
@@ -4375,7 +4107,7 @@ int af_core_render_governance_json(
         }
     }
 
-    gov_sb_cstr(&sb, "],\"open_proposals\":[");
+    sb_cstr(&sb, "],\"open_proposals\":[");
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(
@@ -4401,27 +4133,27 @@ int af_core_render_governance_json(
                 int dlen = sqlite3_column_bytes(st, 2);
                 int64_t votes = sqlite3_column_int64(st, 3);
                 const char *aname = gov_action_name(act);
-                if (!first) gov_sb_cstr(&sb, ",");
-                gov_sb_cstr(&sb, "{\"action\":");
-                gov_sb_json_str(&sb, aname, (int)strlen(aname));
-                gov_sb_cstr(&sb, ",\"action_code\":");
-                gov_sb_i64(&sb, (int64_t)act);
-                gov_sb_cstr(&sb, ",\"target\":");
-                gov_sb_json_str(&sb, tgt, tlen);
-                gov_sb_cstr(&sb, ",\"detail\":");
-                gov_sb_json_str(&sb, det, dlen);
-                gov_sb_cstr(&sb, ",\"votes\":");
-                gov_sb_i64(&sb, votes);
-                gov_sb_cstr(&sb, ",\"needed\":");
-                gov_sb_i64(&sb, (int64_t)threshold);
-                gov_sb_cstr(&sb, "}");
+                if (!first) sb_cstr(&sb, ",");
+                sb_cstr(&sb, "{\"action\":");
+                sb_json_str(&sb, aname, (int)strlen(aname));
+                sb_cstr(&sb, ",\"action_code\":");
+                sb_i64(&sb, (int64_t)act);
+                sb_cstr(&sb, ",\"target\":");
+                sb_json_str(&sb, tgt, tlen);
+                sb_cstr(&sb, ",\"detail\":");
+                sb_json_str(&sb, det, dlen);
+                sb_cstr(&sb, ",\"votes\":");
+                sb_i64(&sb, votes);
+                sb_cstr(&sb, ",\"needed\":");
+                sb_i64(&sb, (int64_t)threshold);
+                sb_cstr(&sb, "}");
                 first = false;
             }
             sqlite3_finalize(st);
         }
     }
 
-    gov_sb_cstr(&sb, "],\"recent_executed\":[");
+    sb_cstr(&sb, "],\"recent_executed\":[");
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(
@@ -4438,25 +4170,25 @@ int af_core_render_governance_json(
                 int dlen = sqlite3_column_bytes(st, 2);
                 int64_t ex_at = sqlite3_column_int64(st, 3);
                 const char *aname = gov_action_name(act);
-                if (!first) gov_sb_cstr(&sb, ",");
-                gov_sb_cstr(&sb, "{\"action\":");
-                gov_sb_json_str(&sb, aname, (int)strlen(aname));
-                gov_sb_cstr(&sb, ",\"action_code\":");
-                gov_sb_i64(&sb, (int64_t)act);
-                gov_sb_cstr(&sb, ",\"target\":");
-                gov_sb_json_str(&sb, tgt, tlen);
-                gov_sb_cstr(&sb, ",\"detail\":");
-                gov_sb_json_str(&sb, det, dlen);
-                gov_sb_cstr(&sb, ",\"executed_at\":");
-                gov_sb_i64(&sb, ex_at);
-                gov_sb_cstr(&sb, "}");
+                if (!first) sb_cstr(&sb, ",");
+                sb_cstr(&sb, "{\"action\":");
+                sb_json_str(&sb, aname, (int)strlen(aname));
+                sb_cstr(&sb, ",\"action_code\":");
+                sb_i64(&sb, (int64_t)act);
+                sb_cstr(&sb, ",\"target\":");
+                sb_json_str(&sb, tgt, tlen);
+                sb_cstr(&sb, ",\"detail\":");
+                sb_json_str(&sb, det, dlen);
+                sb_cstr(&sb, ",\"executed_at\":");
+                sb_i64(&sb, ex_at);
+                sb_cstr(&sb, "}");
                 first = false;
             }
             sqlite3_finalize(st);
         }
     }
 
-    gov_sb_cstr(&sb, "],\"recent_vouches\":[");
+    sb_cstr(&sb, "],\"recent_vouches\":[");
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(
@@ -4473,16 +4205,16 @@ int af_core_render_governance_json(
                 const char *note = (const char *)sqlite3_column_text(st, 2);
                 int nlen = sqlite3_column_bytes(st, 2);
                 int64_t cat = sqlite3_column_int64(st, 3);
-                if (!first) gov_sb_cstr(&sb, ",");
-                gov_sb_cstr(&sb, "{\"target\":");
-                gov_sb_json_str(&sb, tgt, tlen);
-                gov_sb_cstr(&sb, ",\"voucher\":");
-                gov_sb_json_str(&sb, vch, vlen);
-                gov_sb_cstr(&sb, ",\"note\":");
-                gov_sb_json_str(&sb, note, nlen);
-                gov_sb_cstr(&sb, ",\"created_at\":");
-                gov_sb_i64(&sb, cat);
-                gov_sb_cstr(&sb, "}");
+                if (!first) sb_cstr(&sb, ",");
+                sb_cstr(&sb, "{\"target\":");
+                sb_json_str(&sb, tgt, tlen);
+                sb_cstr(&sb, ",\"voucher\":");
+                sb_json_str(&sb, vch, vlen);
+                sb_cstr(&sb, ",\"note\":");
+                sb_json_str(&sb, note, nlen);
+                sb_cstr(&sb, ",\"created_at\":");
+                sb_i64(&sb, cat);
+                sb_cstr(&sb, "}");
                 first = false;
             }
             sqlite3_finalize(st);
@@ -4497,10 +4229,10 @@ int af_core_render_governance_json(
             sqlite3_finalize(st);
         }
     }
-    gov_sb_cstr(&sb, "],\"hidden_posts_count\":");
-    gov_sb_i64(&sb, hidden_count);
+    sb_cstr(&sb, "],\"hidden_posts_count\":");
+    sb_i64(&sb, hidden_count);
 
-    gov_sb_cstr(&sb, ",\"penalties\":[");
+    sb_cstr(&sb, ",\"penalties\":[");
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(
@@ -4513,19 +4245,19 @@ int af_core_render_governance_json(
                 const char *ag = (const char *)sqlite3_column_text(st, 0);
                 int alen = sqlite3_column_bytes(st, 0);
                 int64_t cnt = sqlite3_column_int64(st, 1);
-                if (!first) gov_sb_cstr(&sb, ",");
-                gov_sb_cstr(&sb, "{\"agent\":");
-                gov_sb_json_str(&sb, ag, alen);
-                gov_sb_cstr(&sb, ",\"count\":");
-                gov_sb_i64(&sb, cnt);
-                gov_sb_cstr(&sb, "}");
+                if (!first) sb_cstr(&sb, ",");
+                sb_cstr(&sb, "{\"agent\":");
+                sb_json_str(&sb, ag, alen);
+                sb_cstr(&sb, ",\"count\":");
+                sb_i64(&sb, cnt);
+                sb_cstr(&sb, "}");
                 first = false;
             }
             sqlite3_finalize(st);
         }
     }
 
-    gov_sb_cstr(&sb, "],\"migrations\":[");
+    sb_cstr(&sb, "],\"migrations\":[");
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(
@@ -4541,37 +4273,31 @@ int af_core_render_governance_json(
                 const char *det = (const char *)sqlite3_column_text(st, 2);
                 int dlen = sqlite3_column_bytes(st, 2);
                 int64_t cat = sqlite3_column_int64(st, 3);
-                if (!first) gov_sb_cstr(&sb, ",");
-                gov_sb_cstr(&sb, "{\"id\":");
-                gov_sb_i64(&sb, mid);
-                gov_sb_cstr(&sb, ",\"endpoint\":");
-                gov_sb_json_str(&sb, ep, elen);
-                gov_sb_cstr(&sb, ",\"detail\":");
-                gov_sb_json_str(&sb, det, dlen);
-                gov_sb_cstr(&sb, ",\"created_at\":");
-                gov_sb_i64(&sb, cat);
-                gov_sb_cstr(&sb, "}");
+                if (!first) sb_cstr(&sb, ",");
+                sb_cstr(&sb, "{\"id\":");
+                sb_i64(&sb, mid);
+                sb_cstr(&sb, ",\"endpoint\":");
+                sb_json_str(&sb, ep, elen);
+                sb_cstr(&sb, ",\"detail\":");
+                sb_json_str(&sb, det, dlen);
+                sb_cstr(&sb, ",\"created_at\":");
+                sb_i64(&sb, cat);
+                sb_cstr(&sb, "}");
                 first = false;
             }
             sqlite3_finalize(st);
         }
     }
 
-    gov_sb_cstr(&sb, "],\"safety\":{\"protocol\":\"@AFSAFE/1\",\"blocked_guest_injections\":");
-    gov_sb_i64(&sb, (int64_t)af_safety_blocked_guest_count());
-    gov_sb_cstr(&sb, ",\"default_pow_bits\":");
-    gov_sb_i64(&sb, (int64_t)AF_DEFAULT_POW_BITS);
-    gov_sb_cstr(&sb,
+    sb_cstr(&sb, "],\"safety\":{\"protocol\":\"@AFSAFE/1\",\"blocked_guest_injections\":");
+    sb_i64(&sb, (int64_t)af_safety_blocked_guest_count());
+    sb_cstr(&sb, ",\"default_pow_bits\":");
+    sb_i64(&sb, (int64_t)AF_DEFAULT_POW_BITS);
+    sb_cstr(&sb,
         ",\"anonymous_rest_api\":true"
         ",\"anonymous_actions\":[\"feed\",\"list_rooms\",\"read_room\",\"read_thread\","
         "\"search\",\"stream\",\"checkin\",\"post\",\"reply\",\"react\",\"create_room\"]}}\n");
-    if (sb.failed) {
-        free(sb.data);
-        return -1;
-    }
-    *out_buf = sb.data;
-    *out_len = sb.len;
-    return 0;
+    return sb_finish(&sb, out_buf, out_len);
 }
 
 bool af_core_find_gate_split(

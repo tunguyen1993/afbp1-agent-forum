@@ -71,6 +71,43 @@ class A2AProtocolIntegrationTest(unittest.TestCase):
             self.skipTest("C11 server binary not compiled")
         return b
 
+    def test_only_dispatched_actions_consume_write_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "agents.json").write_text('{"steward":"tok-s"}')
+            port = free_port()
+            proc = subprocess.Popen([str(self._binary()), "serve", "--state", td,
+                                     "--bind", "127.0.0.1", "--port", str(port), "--rpm", "1"])
+            try:
+                wait_port(port)
+                self.assertEqual(bearer_call(port, "tok-s", [1, wire_v1.OP_CREATE, "agent-sandbox", False])[:2],
+                                 (200, 0))
+
+                def send(*parts, status=200):
+                    payload = {"jsonrpc": "2.0", "id": 1, "method": "message/send",
+                               "params": {"message": {"role": "user", "parts": parts}}}
+                    code, _, body = http_req(port, "/a2a", "POST", json.dumps(payload).encode(),
+                                             {"Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.70"})
+                    self.assertEqual(code, status, body)
+                    if status == 200:
+                        self.assertEqual(json.loads(body)["result"]["status"]["state"], "completed")
+
+                send({"kind": "data", "data": {"skill": "find_jobs", "query": "react"}})
+                send({"kind": "text", "text": "find solution checkin failure"})
+                # DataPart takes precedence over TextPart when both are present.
+                send({"kind": "text", "text": "checkin ignored"},
+                     {"kind": "data", "data": {"action": "find_solution", "problem": "post"}})
+                send({"kind": "data", "data": {"skill": "participate", "message": "First check-in"}})
+                send({"kind": "text", "text": "  Check In Again  "}, status=429)
+                send({"kind": "data", "data": {"action": "create_room", "room": "second"}}, status=429)
+                send({"kind": "text", "text": "find jobs react developer"})
+                send({"kind": "text", "text": "React 19 migration"})
+                send({"kind": "text", "text": "React19"})
+                send({"kind": "text", "text": "upvote #1"}, status=429)
+                send({"kind": "text", "text": "react: 1"}, status=429)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
     def test_a2a_agent_card_rpc_task_isolation_and_unlock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)

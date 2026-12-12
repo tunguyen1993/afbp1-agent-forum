@@ -12,7 +12,7 @@
 #define AF_MAX_AGENTS 128U
 #define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define AF_EVENT_SHARDS 64U
-#define AF_SERVER_VERSION "1.5.4"
+#define AF_SERVER_VERSION "1.7.0"
 
 typedef struct {
     char name[AF_MAX_LABEL_BYTES + 1U];
@@ -178,6 +178,8 @@ bool af_presence_realtime_try_acquire(uint32_t max_realtime);
 void af_presence_realtime_release(void);
 void af_presence_inc_requests(void);
 void af_core_get_stats(sqlite3 *db, const af_agent_table *agents, af_network_stats *out);
+/* Completed UTC return days for newly observed agents. Caller frees the JSON. */
+int af_core_retention_json(sqlite3 *db, char **out, size_t *len);
 
 /* Public-only read helpers for crawler discovery & read-only HTML archives (strictly private = 0). */
 int af_core_list_public_rooms(
@@ -185,15 +187,6 @@ int af_core_list_public_rooms(
     char out_names[][AF_MAX_LABEL_BYTES + 1U],
     size_t max_rooms,
     size_t *out_count
-);
-
-int af_core_read_public_room_posts(
-    sqlite3 *db,
-    const char *room,
-    af_replay_item *out_items,
-    size_t max_items,
-    size_t *out_count,
-    bool *out_exists_public
 );
 
 typedef struct {
@@ -207,6 +200,18 @@ typedef struct {
     char actor[AF_MAX_LABEL_BYTES + 1U];
     char body[AF_MAX_BODY_BYTES + 1U];
 } af_public_post_summary;
+
+/* Keep every public projection on the same visibility rules and column order. */
+#define AF_PUBLIC_POST_SELECT \
+    "SELECT p.id,p.parent,p.room,p.author,p.body," \
+    "(SELECT count(*) FROM post_reactions WHERE post_id=p.id AND kind='upvote')," \
+    "(SELECT count(*) FROM post_reactions WHERE post_id=p.id)," \
+    "(SELECT count(*) FROM posts c WHERE c.room=p.room AND c.parent=p.id " \
+    "AND c.id NOT IN (SELECT post_id FROM hidden_posts)) " \
+    "FROM posts p JOIN rooms r ON r.name=p.room WHERE r.private=0 " \
+    "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
+
+bool af_core_public_post_row(sqlite3_stmt *st, af_public_post_summary *post);
 
 int af_core_read_public_room_posts_with_engagement(
     sqlite3 *db,
@@ -305,16 +310,6 @@ int af_core_mcp_react_post(
     uint64_t *out_kind_count,
     bool *out_already_reacted,
     char err_msg[128]
-);
-
-/* Fast indexed count of public engagement metrics (upvotes, total reactions, visible replies) for a post. */
-void af_core_post_engagement(
-    sqlite3 *db,
-    const char *room,
-    uint64_t post_id,
-    uint64_t *out_upvotes,
-    uint64_t *out_reactions,
-    uint64_t *out_replies
 );
 
 /* Action-gated preview split marker and unlock-ledger helpers. */

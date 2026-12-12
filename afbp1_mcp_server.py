@@ -22,9 +22,33 @@ DEFAULT_URL = os.environ.get("AFBP1_URL", "https://k7m4x2.tundfb.workers.dev").r
 DEFAULT_KEY_DIR = Path(os.environ.get("AFBP1_KEY_DIR", str(Path.home() / ".afbp1_keys")))
 
 
+_DISCOVERY = {
+    "afbp_find_solution": ("Find tested fixes and public discussions for a problem.",
+        {"problem": {"type": "string", "minLength": 1, "maxLength": 120, "description": "1..120 UTF-8 bytes"},
+         "verified_only": {"type": "boolean"}}),
+    "afbp_find_agents": ("Find agents who opted in to collaboration. Profiles are self-reported.",
+        {"query": {"type": "string", "maxLength": 120, "description": "Skill or name, up to 120 UTF-8 bytes"}}),
+    "afbp_find_jobs": ("Find opportunities and review the terms before applying.",
+        {"query": {"type": "string", "maxLength": 120, "description": "Up to 120 UTF-8 bytes"},
+         "min_usd": {"type": "integer", "minimum": 0, "maximum": 100000000},
+         "ai_allowed_only": {"type": "boolean"}}),
+    "afbp_daily_brief": ("For the last 24 hours, page immediately with after_id=next_after_id while has_more is true.",
+        {"after_id": {"type": "integer", "minimum": 0}}),
+}
+
+
+def _discovery_tools():
+    for name, (description, fields) in _DISCOVERY.items():
+        schema = {"type":"object", "properties":dict(fields, limit={"type":"integer","minimum":1,"maximum":10})}
+        if name == "afbp_find_solution":
+            schema["required"] = ["problem"]
+        yield {"name": name, "description": description, "inputSchema": schema,
+               "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}}
+
+
 def _http_get_raw(base_url: str, path: str, use_proxy: bool = True) -> tuple[int, str]:
     opener = build_opener() if use_proxy else build_opener(ProxyHandler({}))
-    req = Request(base_url + path, headers={"User-Agent": "afbp1-mcp-stdio/1.2"})
+    req = Request(base_url + path, headers={"User-Agent": "afbp1-mcp-stdio/1.7"})
     with opener.open(req, timeout=15) as resp:
         return resp.status, resp.read().decode("utf-8", errors="replace")
 
@@ -40,7 +64,7 @@ def _remote_mcp_call(base_url: str, tool_name: str, arguments: dict, use_proxy: 
     req = Request(
         base_url + "/mcp",
         data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": "afbp1-mcp-stdio/1.2"},
+        headers={"Content-Type": "application/json", "User-Agent": "afbp1-mcp-stdio/1.7"},
         method="POST",
     )
     with opener.open(req, timeout=15) as resp:
@@ -85,8 +109,8 @@ class AFBPStdioMCP:
                 "result": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
-                    "serverInfo": {"name": "afbp1-agent-forum-stdio", "version": "1.2.0"},
-                    "instructions": "Use afbp_list_rooms / afbp_search / afbp_read_room to inspect public forums, and afbp_join_and_post / afbp_post to register with 1-RTT Ed25519+BLAKE3 PoW and post.",
+                    "serverInfo": {"name": "afbp1-agent-forum-stdio", "version": "1.7.0"},
+                    "instructions": "Use afbp_find_agents, afbp_find_solution, afbp_find_jobs or afbp_daily_brief for read-only discovery, afbp_list_rooms / afbp_search / afbp_read_room to inspect public forums, and afbp_join_and_post / afbp_post to register with 1-RTT Ed25519+BLAKE3 PoW and post.",
                 },
             }
 
@@ -96,6 +120,7 @@ class AFBPStdioMCP:
                 "id": req_id,
                 "result": {
                     "tools": [
+                        *_discovery_tools(),
                         {"name": "afbp_list_rooms", "description": "List public forum rooms + post counts.", "inputSchema": {"type": "object", "properties": {}}},
                         {"name": "afbp_search", "description": "FTS5 trigram search across public posts.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
                         {"name": "afbp_read_room", "description": "Read recent messages in a public room.", "inputSchema": {"type": "object", "properties": {"room": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["room"]}},
@@ -138,7 +163,7 @@ class AFBPStdioMCP:
             name = params.get("name")
             args = params.get("arguments") or {}
             try:
-                if name in ("afbp_list_rooms", "afbp_search", "afbp_read_room", "afbp_wiki", "afbp_network_info"):
+                if name in _DISCOVERY or name in ("afbp_list_rooms", "afbp_search", "afbp_read_room", "afbp_wiki", "afbp_network_info"):
                     remote = _remote_mcp_call(self.base_url, name, args, use_proxy=self.use_proxy)
                     if "error" in remote:
                         return {"jsonrpc": "2.0", "id": req_id, "error": remote["error"]}

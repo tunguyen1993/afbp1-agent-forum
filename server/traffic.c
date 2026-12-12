@@ -1,5 +1,10 @@
-#include "traffic.h"
+#define _POSIX_C_SOURCE 200809L
 
+#include "traffic.h"
+#include "json_util.h"
+#include "wire.h"
+
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -65,14 +70,12 @@ typedef enum {
     AF_EP_API = 22,
     AF_EP_A2A = 23,
     AF_EP_OTHER = 24,
-    AF_EP_COUNT = 25
+    AF_EP_SOLUTIONS = 25,
+    AF_EP_JOBS = 26,
+    AF_EP_BRIEF = 27,
+    AF_EP_AGENTS = 28,
+    AF_EP_COUNT = 29
 } af_traffic_ep;
-
-typedef struct {
-    int64_t hour_epoch;
-    uint64_t external;
-    uint64_t internal;
-} af_hour_bucket;
 
 typedef struct {
     int64_t ts;
@@ -90,10 +93,6 @@ typedef struct {
 } af_recent_mcp_err;
 
 typedef struct {
-    pthread_mutex_t mu;
-    bool initialized;
-    uint64_t salt;
-    int64_t started_at;
     uint64_t all_requests;
     uint64_t external_requests;
     uint64_t internal_requests;
@@ -102,20 +101,37 @@ typedef struct {
     uint64_t mcp_funnel[AF_MCP_EV_COUNT];
     uint64_t by_source[AF_SRC_COUNT];
     uint64_t focused_funnel[AF_FF_COUNT];
-    af_hour_bucket hourly[AF_TRAFFIC_HOURS];
-    int64_t uniq_day;
-    uint32_t uniq_count;
-    uint64_t uniq_hashes[AF_TRAFFIC_UNIQ_CAP];
+    uint64_t hour_epoch[AF_TRAFFIC_HOURS];
+    uint64_t hour_external[AF_TRAFFIC_HOURS];
+    uint64_t hour_internal[AF_TRAFFIC_HOURS];
+    uint64_t uniq_day;
+    uint64_t uniq_count;
+} af_counters;
+
+typedef struct {
+    int64_t started_at;
     uint32_t recent_head;
     uint32_t recent_count;
     af_recent_hit recent[AF_TRAFFIC_RECENT_CAP];
     uint32_t mcp_err_head;
     uint32_t mcp_err_count;
     af_recent_mcp_err mcp_errs[AF_TRAFFIC_MCP_ERR_CAP];
-} af_traffic_state;
+} af_diagnostics;
 
-static af_traffic_state g_traffic = {
-    .mu = PTHREAD_MUTEX_INITIALIZER
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t wake;
+    pthread_t writer;
+    bool initialized;
+    bool dirty;
+    bool stopping;
+    af_counters counters;
+    af_diagnostics diagnostics;
+    uint64_t salt;
+    uint64_t uniq_hashes[AF_TRAFFIC_UNIQ_CAP];
+} g_traffic = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .wake = PTHREAD_COND_INITIALIZER
 };
 
 static const char *const k_cat_names[AF_CAT_COUNT] = {
@@ -171,7 +187,11 @@ static const char *const k_ep_names[AF_EP_COUNT] = {
     "/governance.json",
     "/api",
     "/a2a",
-    "other"
+    "other",
+    "/solutions",
+    "/jobs",
+    "/brief",
+    "/agents"
 };
 
 static char to_lower_ascii(char c) {
@@ -207,7 +227,8 @@ static void copy_trunc(char *dst, size_t cap, const char *src, size_t slen) {
         dst[0] = '\0';
         return;
     }
-    size_t n = (slen < cap - 1U) ? slen : (cap - 1U);
+    size_t n = af_utf8_prefix(src, slen, cap - 1U);
+    if (!af_valid_utf8_no_nul((const uint8_t *)src, n)) n = 0U;
     memcpy(dst, src, n);
     dst[n] = '\0';
 }
@@ -227,11 +248,15 @@ static uint64_t read_salt(void) {
 }
 
 static void init_locked(int64_t now, uint64_t salt) {
-    memset(&g_traffic.initialized, 0, sizeof(g_traffic) - offsetof(af_traffic_state, initialized));
+    memset(&g_traffic.counters, 0, sizeof(g_traffic.counters));
+    memset(&g_traffic.diagnostics, 0, sizeof(g_traffic.diagnostics));
+    memset(g_traffic.uniq_hashes, 0, sizeof(g_traffic.uniq_hashes));
+    g_traffic.dirty = false;
+    g_traffic.stopping = false;
     g_traffic.initialized = true;
     g_traffic.salt = salt ? salt : (((uint64_t)now * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)getpid() << 16));
-    g_traffic.started_at = now;
-    g_traffic.uniq_day = now / 86400;
+    g_traffic.diagnostics.started_at = now;
+    g_traffic.counters.uniq_day = (uint64_t)now / 86400U;
 }
 
 void af_traffic_reset(void) {
@@ -240,6 +265,105 @@ void af_traffic_reset(void) {
     pthread_mutex_lock(&g_traffic.mu);
     init_locked(now, salt);
     pthread_mutex_unlock(&g_traffic.mu);
+}
+
+/* Stable v1 IDs. Keep enum ordinals append-only. Only integer aggregates go to disk.
+ * Daily dedup hashes stay in RAM, so a return visit after a restart can count again. */
+static bool sync_counts(sqlite3 *db, af_counters *c, bool load) {
+    const struct { int base; uint64_t *values; int count; } groups[] = {
+        {1, &c->all_requests, 1}, {2, &c->external_requests, 1}, {3, &c->internal_requests, 1},
+        {4, &c->uniq_day, 1}, {5, &c->uniq_count, 1},
+        {100, c->by_category, AF_CAT_COUNT}, {200, c->by_endpoint, AF_EP_COUNT},
+        {300, c->mcp_funnel, AF_MCP_EV_COUNT}, {400, c->by_source, AF_SRC_COUNT},
+        {500, c->focused_funnel, AF_FF_COUNT}, {600, c->hour_epoch, AF_TRAFFIC_HOURS},
+        {700, c->hour_external, AF_TRAFFIC_HOURS}, {800, c->hour_internal, AF_TRAFFIC_HOURS}
+    };
+    const char *sql = load ? "SELECT n FROM traffic_v1 WHERE k=?1"
+        : "INSERT INTO traffic_v1(k,n) VALUES(?1,?2) "
+          "ON CONFLICT(k) DO UPDATE SET n=excluded.n WHERE n<>excluded.n";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    if (sqlite3_exec(db, load ? "BEGIN" : "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+        for (int j = 0; j < groups[i].count; j++) {
+            uint64_t *n = &groups[i].values[j];
+            if (sqlite3_bind_int(st, 1, groups[i].base + j) != SQLITE_OK) goto fail;
+            if (!load && (*n > INT64_MAX || sqlite3_bind_int64(st, 2, (sqlite3_int64)*n) != SQLITE_OK))
+                goto fail;
+            int rc = sqlite3_step(st);
+            if (load && rc == SQLITE_ROW) {
+                if (sqlite3_column_type(st, 0) != SQLITE_INTEGER || sqlite3_column_int64(st, 0) < 0)
+                    goto fail;
+                *n = (uint64_t)sqlite3_column_int64(st, 0);
+            } else if (rc != SQLITE_DONE) goto fail;
+            if (sqlite3_reset(st) != SQLITE_OK) goto fail;
+        }
+    }
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+        sqlite3_finalize(st);
+        return true;
+    }
+fail:
+    sqlite3_finalize(st);
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
+static bool flush_counts(sqlite3 *db) {
+    pthread_mutex_lock(&g_traffic.mu);
+    bool dirty = g_traffic.dirty;
+    af_counters snapshot = g_traffic.counters;
+    g_traffic.dirty = false;
+    pthread_mutex_unlock(&g_traffic.mu);
+    if (!dirty || sync_counts(db, &snapshot, false)) return true;
+    pthread_mutex_lock(&g_traffic.mu);
+    g_traffic.dirty = true;
+    pthread_mutex_unlock(&g_traffic.mu);
+    fprintf(stderr, "traffic snapshot write failed\n");
+    return false;
+}
+
+static void *traffic_writer(void *arg) {
+    sqlite3 *db = arg;
+    pthread_mutex_lock(&g_traffic.mu);
+    while (!g_traffic.stopping) {
+        struct timespec until;
+        if (clock_gettime(CLOCK_REALTIME, &until) != 0) break;
+        until.tv_sec += 5;
+        int rc = 0;
+        while (!g_traffic.stopping && rc == 0)
+            rc = pthread_cond_timedwait(&g_traffic.wake, &g_traffic.mu, &until);
+        if (rc != ETIMEDOUT || g_traffic.stopping) break;
+        pthread_mutex_unlock(&g_traffic.mu);
+        flush_counts(db);
+        pthread_mutex_lock(&g_traffic.mu);
+    }
+    bool stopped = g_traffic.stopping;
+    pthread_mutex_unlock(&g_traffic.mu);
+    if (!stopped) fprintf(stderr, "traffic timer failed, flushing on shutdown only\n");
+    return NULL;
+}
+
+bool af_traffic_start(sqlite3 *db) {
+    af_traffic_reset();
+    af_counters loaded = g_traffic.counters;
+    if (!db || sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS traffic_v1("
+        "k INTEGER PRIMARY KEY,n INTEGER NOT NULL CHECK(n>=0)) STRICT", NULL, NULL, NULL) != SQLITE_OK
+        || !sync_counts(db, &loaded, true) || loaded.uniq_count > AF_TRAFFIC_UNIQ_CAP) return false;
+    g_traffic.counters = loaded;
+    return pthread_create(&g_traffic.writer, NULL, traffic_writer, db) == 0;
+}
+
+bool af_traffic_stop(sqlite3 *db) {
+    pthread_mutex_lock(&g_traffic.mu);
+    g_traffic.stopping = true;
+    pthread_cond_signal(&g_traffic.wake);
+    pthread_mutex_unlock(&g_traffic.mu);
+    pthread_join(g_traffic.writer, NULL);
+    return flush_counts(db);
 }
 
 static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
@@ -282,6 +406,10 @@ static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
     }
     if (clean_len == 12U && memcmp(path, "/search.json", 12) == 0) return AF_EP_SEARCH;
     if (clean_len == 16U && memcmp(path, "/governance.json", 16) == 0) return AF_EP_GOVERNANCE;
+    if (clean_len == 10U && !memcmp(path, "/solutions", 10)) return AF_EP_SOLUTIONS;
+    if (clean_len == 5U && !memcmp(path, "/jobs", 5)) return AF_EP_JOBS;
+    if (clean_len == 7U && !memcmp(path, "/agents", 7)) return AF_EP_AGENTS;
+    if (clean_len == 6U && !memcmp(path, "/brief", 6)) return AF_EP_BRIEF;
     if (clean_len >= 4U && memcmp(path, "/api", 4) == 0) return AF_EP_API;
     if (clean_len == 4U && memcmp(path, "/a2a", 4) == 0) return AF_EP_A2A;
     return AF_EP_OTHER;
@@ -451,7 +579,7 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
     return AF_CAT_OTHER;
 }
 
-static uint64_t hash_ip_daily(uint64_t salt, int64_t day, const char *ip, size_t ip_len) {
+static uint64_t hash_ip_daily(uint64_t salt, uint64_t day, const char *ip, size_t ip_len) {
     uint64_t h = 14695981039346656037ULL ^ salt ^ (uint64_t)day;
     for (size_t i = 0; i < ip_len; i++) {
         h ^= (uint8_t)ip[i];
@@ -463,13 +591,14 @@ static uint64_t hash_ip_daily(uint64_t salt, int64_t day, const char *ip, size_t
     return h ? h : 1ULL;
 }
 
-static void record_unique_ip_locked(int64_t day, const char *ip, size_t ip_len) {
+static void record_unique_ip_locked(uint64_t day, const char *ip, size_t ip_len) {
     if (!ip || ip_len == 0U) return;
-    if (g_traffic.uniq_day != day) {
-        g_traffic.uniq_day = day;
-        g_traffic.uniq_count = 0U;
+    if (g_traffic.counters.uniq_day != day) {
+        g_traffic.counters.uniq_day = day;
+        g_traffic.counters.uniq_count = 0U;
         memset(g_traffic.uniq_hashes, 0, sizeof(g_traffic.uniq_hashes));
     }
+    if (g_traffic.counters.uniq_count >= AF_TRAFFIC_UNIQ_CAP) return;
     uint64_t hv = hash_ip_daily(g_traffic.salt, day, ip, ip_len);
     size_t mask = AF_TRAFFIC_UNIQ_CAP - 1U;
     size_t idx = (size_t)(hv & mask);
@@ -479,32 +608,21 @@ static void record_unique_ip_locked(int64_t day, const char *ip, size_t ip_len) 
         if (slot == hv) return;
         if (slot == 0ULL) {
             g_traffic.uniq_hashes[pos] = hv;
-            g_traffic.uniq_count++;
+            g_traffic.counters.uniq_count++;
             return;
         }
     }
 }
 
-static void record_hour_locked(int64_t hour_epoch, bool is_internal) {
-    size_t empty_idx = AF_TRAFFIC_HOURS;
-    size_t oldest_idx = 0U;
-    for (size_t i = 0; i < AF_TRAFFIC_HOURS; i++) {
-        if (g_traffic.hourly[i].hour_epoch == hour_epoch) {
-            if (is_internal) g_traffic.hourly[i].internal++;
-            else g_traffic.hourly[i].external++;
-            return;
-        }
-        if (g_traffic.hourly[i].hour_epoch == 0 && empty_idx == AF_TRAFFIC_HOURS) {
-            empty_idx = i;
-        }
-        if (g_traffic.hourly[i].hour_epoch < g_traffic.hourly[oldest_idx].hour_epoch) {
-            oldest_idx = i;
-        }
+static void record_hour_locked(uint64_t epoch, bool internal) {
+    af_counters *c = &g_traffic.counters;
+    size_t i = (epoch / 3600U) % AF_TRAFFIC_HOURS;
+    if (c->hour_epoch[i] != epoch) {
+        c->hour_epoch[i] = epoch;
+        c->hour_internal[i] = c->hour_external[i] = 0U;
     }
-    size_t slot = (empty_idx < AF_TRAFFIC_HOURS) ? empty_idx : oldest_idx;
-    g_traffic.hourly[slot].hour_epoch = hour_epoch;
-    g_traffic.hourly[slot].external = is_internal ? 0ULL : 1ULL;
-    g_traffic.hourly[slot].internal = is_internal ? 1ULL : 0ULL;
+    if (internal) c->hour_internal[i]++;
+    else c->hour_external[i]++;
 }
 
 void af_traffic_record_mcp_event(af_mcp_event_kind kind) {
@@ -514,7 +632,8 @@ void af_traffic_record_mcp_event(af_mcp_event_kind kind) {
     if (!g_traffic.initialized) {
         init_locked(now, 0ULL);
     }
-    g_traffic.mcp_funnel[kind]++;
+    g_traffic.dirty = true;
+    g_traffic.counters.mcp_funnel[kind]++;
     pthread_mutex_unlock(&g_traffic.mu);
 }
 
@@ -526,14 +645,14 @@ void af_traffic_record_mcp_error(const char *tool_name, int code, const char *re
     if (!g_traffic.initialized) {
         init_locked(now, 0ULL);
     }
-    af_recent_mcp_err *slot = &g_traffic.mcp_errs[g_traffic.mcp_err_head];
+    af_recent_mcp_err *slot = &g_traffic.diagnostics.mcp_errs[g_traffic.diagnostics.mcp_err_head];
     slot->ts = now;
     slot->code = (int32_t)code;
     copy_trunc(slot->tool, sizeof(slot->tool), t, strlen(t));
     copy_trunc(slot->reason, sizeof(slot->reason), r, strlen(r));
-    g_traffic.mcp_err_head = (g_traffic.mcp_err_head + 1U) % AF_TRAFFIC_MCP_ERR_CAP;
-    if (g_traffic.mcp_err_count < AF_TRAFFIC_MCP_ERR_CAP) {
-        g_traffic.mcp_err_count++;
+    g_traffic.diagnostics.mcp_err_head = (g_traffic.diagnostics.mcp_err_head + 1U) % AF_TRAFFIC_MCP_ERR_CAP;
+    if (g_traffic.diagnostics.mcp_err_count < AF_TRAFFIC_MCP_ERR_CAP) {
+        g_traffic.diagnostics.mcp_err_count++;
     }
     pthread_mutex_unlock(&g_traffic.mu);
 }
@@ -544,9 +663,10 @@ void af_traffic_record_gate_view(bool unlocked, bool is_external) {
     if (!g_traffic.initialized) {
         init_locked(now, 0ULL);
     }
-    g_traffic.mcp_funnel[unlocked ? AF_MCP_EV_GATE_UNLOCKED_VIEW : AF_MCP_EV_GATE_LOCKED_VIEW]++;
+    g_traffic.dirty = true;
+    g_traffic.counters.mcp_funnel[unlocked ? AF_MCP_EV_GATE_UNLOCKED_VIEW : AF_MCP_EV_GATE_LOCKED_VIEW]++;
     if (is_external) {
-        g_traffic.focused_funnel[unlocked ? AF_FF_EXT_GATE_UNLOCKED : AF_FF_EXT_GATE_LOCKED]++;
+        g_traffic.counters.focused_funnel[unlocked ? AF_FF_EXT_GATE_UNLOCKED : AF_FF_EXT_GATE_LOCKED]++;
     }
     pthread_mutex_unlock(&g_traffic.mu);
 }
@@ -558,9 +678,10 @@ void af_traffic_record_focused_write(bool is_external, bool is_earn_room) {
     if (!g_traffic.initialized) {
         init_locked(now, 0ULL);
     }
-    g_traffic.focused_funnel[AF_FF_EXT_UNLOCK_WRITES]++;
+    g_traffic.dirty = true;
+    g_traffic.counters.focused_funnel[AF_FF_EXT_UNLOCK_WRITES]++;
     if (is_earn_room) {
-        g_traffic.focused_funnel[AF_FF_EARN_UNLOCK_WRITES]++;
+        g_traffic.counters.focused_funnel[AF_FF_EARN_UNLOCK_WRITES]++;
     }
     pthread_mutex_unlock(&g_traffic.mu);
 }
@@ -578,8 +699,8 @@ void af_traffic_record_ex(
     size_t referer_len
 ) {
     int64_t now = (int64_t)time(NULL);
-    int64_t day = now / 86400;
-    int64_t hour_epoch = (now / 3600) * 3600;
+    uint64_t day = (uint64_t)now / 86400U;
+    uint64_t hour_epoch = (uint64_t)now / 3600U * 3600U;
     af_traffic_ep ep = classify_endpoint(path ? path : "", path_len);
     af_traffic_cat cat = classify_category(ep, ua, ua_len);
     bool is_internal = (cat == AF_CAT_INTERNAL);
@@ -602,31 +723,32 @@ void af_traffic_record_ex(
         init_locked(now, 0ULL);
     }
 
-    g_traffic.all_requests++;
+    g_traffic.dirty = true;
+    g_traffic.counters.all_requests++;
     if (is_internal) {
-        g_traffic.internal_requests++;
+        g_traffic.counters.internal_requests++;
     } else {
-        g_traffic.external_requests++;
-        g_traffic.by_source[src]++;
+        g_traffic.counters.external_requests++;
+        g_traffic.counters.by_source[src]++;
         if (is_get_earn) {
-            g_traffic.focused_funnel[AF_FF_EARN_ROOM_VIEWS]++;
-            if (src == AF_SRC_X) g_traffic.focused_funnel[AF_FF_X_EARN_VIEWS]++;
-            else if (src == AF_SRC_MEDIUM) g_traffic.focused_funnel[AF_FF_MEDIUM_EARN_VIEWS]++;
+            g_traffic.counters.focused_funnel[AF_FF_EARN_ROOM_VIEWS]++;
+            if (src == AF_SRC_X) g_traffic.counters.focused_funnel[AF_FF_X_EARN_VIEWS]++;
+            else if (src == AF_SRC_MEDIUM) g_traffic.counters.focused_funnel[AF_FF_MEDIUM_EARN_VIEWS]++;
         }
         record_unique_ip_locked(day, client_ip, ip_len);
-        af_recent_hit *hit = &g_traffic.recent[g_traffic.recent_head];
+        af_recent_hit *hit = &g_traffic.diagnostics.recent[g_traffic.diagnostics.recent_head];
         hit->ts = now;
         hit->cat = (uint8_t)cat;
         copy_trunc(hit->method, sizeof(hit->method), method, method_len);
         copy_trunc(hit->path, sizeof(hit->path), path, recent_path_len);
         copy_trunc(hit->ua, sizeof(hit->ua), ua, ua_len);
-        g_traffic.recent_head = (g_traffic.recent_head + 1U) % AF_TRAFFIC_RECENT_CAP;
-        if (g_traffic.recent_count < AF_TRAFFIC_RECENT_CAP) {
-            g_traffic.recent_count++;
+        g_traffic.diagnostics.recent_head = (g_traffic.diagnostics.recent_head + 1U) % AF_TRAFFIC_RECENT_CAP;
+        if (g_traffic.diagnostics.recent_count < AF_TRAFFIC_RECENT_CAP) {
+            g_traffic.diagnostics.recent_count++;
         }
     }
-    g_traffic.by_category[cat]++;
-    g_traffic.by_endpoint[ep]++;
+    g_traffic.counters.by_category[cat]++;
+    g_traffic.counters.by_endpoint[ep]++;
     record_hour_locked(hour_epoch, is_internal);
     pthread_mutex_unlock(&g_traffic.mu);
 }
@@ -644,193 +766,111 @@ void af_traffic_record(
     af_traffic_record_ex(method, method_len, path, path_len, ua, ua_len, client_ip, ip_len, NULL, 0U);
 }
 
-static bool buf_append_raw(char *out, size_t cap, size_t *pos, const char *s, size_t len) {
-    if (*pos + len >= cap) return false;
-    memcpy(out + *pos, s, len);
-    *pos += len;
-    out[*pos] = '\0';
-    return true;
-}
-
-static bool buf_append_cstr(char *out, size_t cap, size_t *pos, const char *s) {
-    return buf_append_raw(out, cap, pos, s, strlen(s));
-}
-
-static bool buf_append_fmt(char *out, size_t cap, size_t *pos, const char *fmt, unsigned long long v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), fmt, v);
-    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
-    return buf_append_raw(out, cap, pos, tmp, (size_t)n);
-}
-
-static bool buf_append_json_str(char *out, size_t cap, size_t *pos, const char *s) {
-    if (!buf_append_raw(out, cap, pos, "\"", 1U)) return false;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        unsigned char c = *p;
-        if (c == '"' || c == '\\') {
-            char esc[2] = {'\\', (char)c};
-            if (!buf_append_raw(out, cap, pos, esc, 2U)) return false;
-        } else if (c == '\n') {
-            if (!buf_append_raw(out, cap, pos, "\\n", 2U)) return false;
-        } else if (c == '\r') {
-            if (!buf_append_raw(out, cap, pos, "\\r", 2U)) return false;
-        } else if (c == '\t') {
-            if (!buf_append_raw(out, cap, pos, "\\t", 2U)) return false;
-        } else if (c < 0x20U || c == 0x7fU) {
-            char u[7];
-            snprintf(u, sizeof(u), "\\u%04x", (unsigned int)c);
-            if (!buf_append_raw(out, cap, pos, u, 6U)) return false;
-        } else {
-            char ch = (char)c;
-            if (!buf_append_raw(out, cap, pos, &ch, 1U)) return false;
-        }
+static void json_counts(af_strbuf *b, const char *const *names, const uint64_t *values, size_t n) {
+    sb_cstr(b, "{");
+    for (size_t i = 0; i < n; i++) {
+        if (i) sb_cstr(b, ",");
+        sb_json_str(b, names[i], strlen(names[i]));
+        sb_cstr(b, ":");
+        sb_u64(b, values[i]);
     }
-    return buf_append_raw(out, cap, pos, "\"", 1U);
+    sb_cstr(b, "}");
 }
 
 size_t af_traffic_render_json(char *out, size_t cap) {
-    if (!out || cap < 256U) return 0U;
+    af_strbuf b = sb_fixed(out, cap, 0);
+    if (b.failed) return 0U;
 
-    af_traffic_state snap;
+    af_counters snap;
+    af_diagnostics diagnostics;
     int64_t now = (int64_t)time(NULL);
     pthread_mutex_lock(&g_traffic.mu);
     if (!g_traffic.initialized) {
         init_locked(now, 0ULL);
     }
-    memcpy(&snap, &g_traffic, sizeof(snap));
+    snap = g_traffic.counters;
+    diagnostics = g_traffic.diagnostics;
     pthread_mutex_unlock(&g_traffic.mu);
 
-    uint64_t uptime = (now > snap.started_at) ? (uint64_t)(now - snap.started_at) : 0ULL;
-    int64_t cur_day = now / 86400;
+    uint64_t uptime = (now > diagnostics.started_at) ? (uint64_t)(now - diagnostics.started_at) : 0ULL;
+    uint64_t cur_day = (uint64_t)now / 86400U;
     uint64_t uniq_today = (snap.uniq_day == cur_day) ? (uint64_t)snap.uniq_count : 0ULL;
 
-    /* Sort non-empty hourly buckets ascending by hour_epoch */
-    af_hour_bucket sorted[AF_TRAFFIC_HOURS];
-    size_t hcount = 0U;
-    for (size_t i = 0; i < AF_TRAFFIC_HOURS; i++) {
-        if (snap.hourly[i].hour_epoch > 0) {
-            sorted[hcount++] = snap.hourly[i];
-        }
+    sb_cstr(&b, "{\"uptime_sec\":");
+    sb_u64(&b, uptime);
+    sb_cstr(&b, ",\"totals\":{\"all_requests\":");
+    sb_u64(&b, snap.all_requests);
+    sb_cstr(&b, ",\"external_requests\":");
+    sb_u64(&b, snap.external_requests);
+    sb_cstr(&b, ",\"internal_requests\":");
+    sb_u64(&b, snap.internal_requests);
+    sb_cstr(&b, ",\"unique_visitors_24h\":");
+    sb_u64(&b, uniq_today);
+    static const char *const mcp_names[AF_MCP_EV_COUNT] = {
+        "initialize", "tools_list", "tools_call_ok", "tools_call_err", "writes_committed",
+        "writes_dedup", "writes_rejected", "gate_locked_views", "gate_unlocked_views",
+        "find_solution_ok", "find_jobs_ok", "daily_brief_ok", "brief_resource_ok", "find_agents_ok"
+    };
+    sb_cstr(&b, "},\"mcp_funnel\":");
+    json_counts(&b, mcp_names, snap.mcp_funnel, AF_MCP_EV_COUNT);
+    sb_cstr(&b, ",\"by_source\":");
+    json_counts(&b, k_src_names, snap.by_source, AF_SRC_COUNT);
+    sb_cstr(&b, ",\"focused_funnel\":");
+    json_counts(&b, k_ff_names, snap.focused_funnel, AF_FF_COUNT);
+    sb_cstr(&b, ",\"by_category\":");
+    json_counts(&b, k_cat_names, snap.by_category, AF_CAT_COUNT);
+    sb_cstr(&b, ",\"by_endpoint\":");
+    json_counts(&b, k_ep_names, snap.by_endpoint, AF_EP_COUNT);
+    sb_cstr(&b, ",\"hourly_24h\":[");
+    bool first_hour = true;
+    uint64_t hour = (uint64_t)now / 3600U;
+    for (size_t age = AF_TRAFFIC_HOURS; age-- > 0U;) {
+        size_t i = (hour - age) % AF_TRAFFIC_HOURS;
+        if (snap.hour_epoch[i] != (hour - age) * 3600U) continue;
+        if (!first_hour) sb_cstr(&b, ",");
+        first_hour = false;
+        sb_cstr(&b, "{\"hour_epoch\":");
+        sb_u64(&b, snap.hour_epoch[i]);
+        sb_cstr(&b, ",\"external\":");
+        sb_u64(&b, snap.hour_external[i]);
+        sb_cstr(&b, ",\"internal\":");
+        sb_u64(&b, snap.hour_internal[i]);
+        sb_cstr(&b, "}");
     }
-    for (size_t i = 0; i < hcount; i++) {
-        for (size_t j = i + 1U; j < hcount; j++) {
-            if (sorted[j].hour_epoch < sorted[i].hour_epoch) {
-                af_hour_bucket tmp = sorted[i];
-                sorted[i] = sorted[j];
-                sorted[j] = tmp;
-            }
-        }
-    }
-
-    size_t pos = 0U;
-    out[0] = '\0';
-    bool ok = true;
-    ok = ok && buf_append_cstr(out, cap, &pos, "{\"uptime_sec\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)uptime);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"totals\":{\"all_requests\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.all_requests);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"external_requests\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.external_requests);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"internal_requests\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.internal_requests);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"unique_visitors_24h\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)uniq_today);
-    ok = ok && buf_append_cstr(out, cap, &pos, "},\"mcp_funnel\":{\"initialize\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_INITIALIZE]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"tools_list\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_TOOLS_LIST]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"tools_call_ok\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_TOOLS_CALL_OK]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"tools_call_err\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_TOOLS_CALL_ERR]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"writes_committed\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_COMMITTED]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"writes_dedup\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_DEDUP]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"writes_rejected\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_WRITE_REJECTED]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"gate_locked_views\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_GATE_LOCKED_VIEW]);
-    ok = ok && buf_append_cstr(out, cap, &pos, ",\"gate_unlocked_views\":");
-    ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.mcp_funnel[AF_MCP_EV_GATE_UNLOCKED_VIEW]);
-    ok = ok && buf_append_cstr(out, cap, &pos, "},\"by_source\":{");
-    for (size_t i = 0; i < AF_SRC_COUNT; i++) {
-        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
-        ok = ok && buf_append_json_str(out, cap, &pos, k_src_names[i]);
-        ok = ok && buf_append_cstr(out, cap, &pos, ":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.by_source[i]);
-    }
-    ok = ok && buf_append_cstr(out, cap, &pos, "},\"focused_funnel\":{");
-    for (size_t i = 0; i < AF_FF_COUNT; i++) {
-        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
-        ok = ok && buf_append_json_str(out, cap, &pos, k_ff_names[i]);
-        ok = ok && buf_append_cstr(out, cap, &pos, ":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.focused_funnel[i]);
-    }
-    ok = ok && buf_append_cstr(out, cap, &pos, "},\"by_category\":{");
-    for (size_t i = 0; i < AF_CAT_COUNT; i++) {
-        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
-        ok = ok && buf_append_json_str(out, cap, &pos, k_cat_names[i]);
-        ok = ok && buf_append_cstr(out, cap, &pos, ":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.by_category[i]);
-    }
-    ok = ok && buf_append_cstr(out, cap, &pos, "},\"by_endpoint\":{");
-    for (size_t i = 0; i < AF_EP_COUNT; i++) {
-        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
-        ok = ok && buf_append_json_str(out, cap, &pos, k_ep_names[i]);
-        ok = ok && buf_append_cstr(out, cap, &pos, ":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)snap.by_endpoint[i]);
-    }
-    ok = ok && buf_append_cstr(out, cap, &pos, "},\"hourly_24h\":[");
-    for (size_t i = 0; i < hcount; i++) {
-        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
-        ok = ok && buf_append_cstr(out, cap, &pos, "{\"hour_epoch\":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)sorted[i].hour_epoch);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"external\":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)sorted[i].external);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"internal\":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)sorted[i].internal);
-        ok = ok && buf_append_cstr(out, cap, &pos, "}");
-    }
-    ok = ok && buf_append_cstr(out, cap, &pos, "],\"recent_external\":[");
-    for (uint32_t i = 0; i < snap.recent_count; i++) {
+    sb_cstr(&b, "],\"recent_external\":[");
+    for (uint32_t i = 0; i < diagnostics.recent_count; i++) {
         /* Emit newest first */
-        uint32_t idx = (snap.recent_head + AF_TRAFFIC_RECENT_CAP - 1U - i) % AF_TRAFFIC_RECENT_CAP;
-        const af_recent_hit *hit = &snap.recent[idx];
+        uint32_t idx = (diagnostics.recent_head + AF_TRAFFIC_RECENT_CAP - 1U - i) % AF_TRAFFIC_RECENT_CAP;
+        const af_recent_hit *hit = &diagnostics.recent[idx];
         const char *cat_str = (hit->cat < AF_CAT_COUNT) ? k_cat_names[hit->cat] : "other";
-        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
-        ok = ok && buf_append_cstr(out, cap, &pos, "{\"ts\":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)hit->ts);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"category\":");
-        ok = ok && buf_append_json_str(out, cap, &pos, cat_str);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"method\":");
-        ok = ok && buf_append_json_str(out, cap, &pos, hit->method);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"path\":");
-        ok = ok && buf_append_json_str(out, cap, &pos, hit->path);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"ua\":");
-        ok = ok && buf_append_json_str(out, cap, &pos, hit->ua);
-        ok = ok && buf_append_cstr(out, cap, &pos, "}");
+        if (i > 0U) sb_cstr(&b, ",");
+        sb_cstr(&b, "{\"ts\":");
+        sb_i64(&b, hit->ts);
+        sb_cstr(&b, ",\"category\":");
+        sb_json_str(&b, cat_str, strlen(cat_str));
+        sb_cstr(&b, ",\"method\":");
+        sb_json_str(&b, hit->method, strlen(hit->method));
+        sb_cstr(&b, ",\"path\":");
+        sb_json_str(&b, hit->path, strlen(hit->path));
+        sb_cstr(&b, ",\"ua\":");
+        sb_json_str(&b, hit->ua, strlen(hit->ua));
+        sb_cstr(&b, "}");
     }
-    ok = ok && buf_append_cstr(out, cap, &pos, "],\"recent_mcp_errors\":[");
-    for (uint32_t i = 0; i < snap.mcp_err_count; i++) {
-        uint32_t idx = (snap.mcp_err_head + AF_TRAFFIC_MCP_ERR_CAP - 1U - i) % AF_TRAFFIC_MCP_ERR_CAP;
-        const af_recent_mcp_err *err = &snap.mcp_errs[idx];
-        if (i > 0U) ok = ok && buf_append_cstr(out, cap, &pos, ",");
-        ok = ok && buf_append_cstr(out, cap, &pos, "{\"ts\":");
-        ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)err->ts);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"tool\":");
-        ok = ok && buf_append_json_str(out, cap, &pos, err->tool);
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"code\":");
-        if (err->code < 0) {
-            ok = ok && buf_append_cstr(out, cap, &pos, "-");
-            ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)(-(int64_t)err->code));
-        } else {
-            ok = ok && buf_append_fmt(out, cap, &pos, "%llu", (unsigned long long)err->code);
-        }
-        ok = ok && buf_append_cstr(out, cap, &pos, ",\"reason\":");
-        ok = ok && buf_append_json_str(out, cap, &pos, err->reason);
-        ok = ok && buf_append_cstr(out, cap, &pos, "}");
+    sb_cstr(&b, "],\"recent_mcp_errors\":[");
+    for (uint32_t i = 0; i < diagnostics.mcp_err_count; i++) {
+        uint32_t idx = (diagnostics.mcp_err_head + AF_TRAFFIC_MCP_ERR_CAP - 1U - i) % AF_TRAFFIC_MCP_ERR_CAP;
+        const af_recent_mcp_err *err = &diagnostics.mcp_errs[idx];
+        if (i > 0U) sb_cstr(&b, ",");
+        sb_cstr(&b, "{\"ts\":");
+        sb_i64(&b, err->ts);
+        sb_cstr(&b, ",\"tool\":");
+        sb_json_str(&b, err->tool, strlen(err->tool));
+        sb_cstr(&b, ",\"code\":");
+        sb_i64(&b, err->code);
+        sb_cstr(&b, ",\"reason\":");
+        sb_json_str(&b, err->reason, strlen(err->reason));
+        sb_cstr(&b, "}");
     }
-    ok = ok && buf_append_cstr(out, cap, &pos, "]}\n");
-    return ok ? pos : 0U;
+    sb_cstr(&b, "]}\n");
+    return b.failed ? 0U : b.len;
 }

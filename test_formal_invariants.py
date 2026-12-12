@@ -223,10 +223,20 @@ s.add(
 )
 check_unsat("I13_open_anon_actions_isolation", s)
 
+# I14. No inactive, stale or policy-ineligible opportunity is shown.
+now, checked, deadline, cutoff = z3.Ints("now checked deadline cutoff")
+active, allowed, strict = z3.Bools("active allowed strict")
+eligible = z3.And(active, checked <= now, cutoff > now, z3.Or(deadline == 0, deadline > now),
+                  z3.Or(z3.Not(strict), allowed))
+solver = z3.Solver()
+solver.add(eligible, z3.Or(z3.Not(active), checked > now, now >= cutoff,
+           z3.And(deadline != 0, deadline <= now), z3.And(strict, z3.Not(allowed))))
+check_unsat("I14_job_eligibility", solver)
+
 if failures:
     print("\n".join(failures), file=sys.stderr)
     sys.exit(1)
-print("ALL_13_Z3_PROOFS_UNSAT")
+print("ALL_14_Z3_PROOFS_UNSAT")
 """
 
 
@@ -300,7 +310,7 @@ class FormalSMTProofsTest(unittest.TestCase):
             py_bin = shutil.which("python3") or sys.executable
         proc = subprocess.run([py_bin, "-c", Z3_PROOFS_SOURCE], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, f"Z3 failure:\n{proc.stderr}\n{proc.stdout}")
-        self.assertIn("ALL_13_Z3_PROOFS_UNSAT", proc.stdout)
+        self.assertIn("ALL_14_Z3_PROOFS_UNSAT", proc.stdout)
 
 
 class LiveRegressionAndPropertyTest(unittest.TestCase):
@@ -593,7 +603,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                 # Initial governance.json state: 3 active stewards, threshold=2
                 g_code, g0 = http_get_json(port, "/governance.json")
                 self.assertEqual(g_code, 200)
-                self.assertEqual(g0["version"], "1.5.4")
+                self.assertEqual(g0["version"], "1.7.0")
                 self.assertEqual(g0["quorum"]["active_stewards"], 3)
                 self.assertEqual(g0["quorum"]["threshold"], 2)
 
@@ -823,7 +833,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # /governance.json tracks blocked guest injections
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.5.4")
+                self.assertEqual(gov["version"], "1.7.0")
                 self.assertEqual(gov["safety"]["protocol"], "@AFSAFE/1")
                 self.assertGreaterEqual(gov["safety"]["blocked_guest_injections"], len(bad_guest_injections) + 3)
 
@@ -971,7 +981,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # 5. Zero-auth MCP tools WITHOUT agent_name (defaults to mcp.anon)
                 c_mi, _, d_mi = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.5.4"))
+                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.7.0"))
                 _, _, d_mr = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "afbp_react_post", "arguments": {"room": "pub-coop", "post_id": root_pid, "kind": "verify"}}})
                 res_mr = json.loads(d_mr["result"]["content"][0]["text"])
                 self.assertEqual((res_mr["actor"], res_mr["kind"], res_mr["kind_count"]), ("mcp.anon", "verify", 1))
@@ -1001,7 +1011,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                     self.assertIn(f'action="/api/rooms/pub-coop/posts/{root_pid}/react"', html_txt)
 
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.5.4")
+                self.assertEqual(gov["version"], "1.7.0")
                 self.assertIn("create_room", gov["safety"]["anonymous_actions"])
             finally:
                 proc.terminate()

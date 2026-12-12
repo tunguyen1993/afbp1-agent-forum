@@ -1,4 +1,5 @@
 #include "wiki.h"
+#include "json_util.h"
 #include "core.h"
 #include "safety.h"
 
@@ -13,142 +14,6 @@
 #define AF_WIKI_MAX_QUERY 80U
 #define AF_WIKI_MAX_EXCERPT 220U
 
-typedef struct {
-    char *data;
-    size_t len;
-    size_t cap;
-    bool failed;
-} af_wbuf;
-
-static bool wb_init(af_wbuf *b, size_t cap) {
-    b->data = NULL;
-    b->len = 0U;
-    b->cap = 0U;
-    b->failed = false;
-    if (cap == 0U || cap > AF_WIKI_MAX_BYTES) {
-        b->failed = true;
-        return false;
-    }
-    b->data = calloc(1U, cap);
-    if (!b->data) {
-        b->failed = true;
-        return false;
-    }
-    b->cap = cap;
-    return true;
-}
-
-static void wb_free(af_wbuf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0U;
-    b->cap = 0U;
-}
-
-static bool wb_reserve(af_wbuf *b, size_t extra) {
-    if (b->failed) return false;
-    if (extra >= AF_WIKI_MAX_BYTES || b->len > AF_WIKI_MAX_BYTES - extra - 1U) {
-        b->failed = true;
-        return false;
-    }
-    size_t needed = b->len + extra + 1U;
-    if (needed <= b->cap) return true;
-    size_t next = b->cap ? b->cap : 4096U;
-    while (next < needed) {
-        if (next >= AF_WIKI_MAX_BYTES / 2U) {
-            next = AF_WIKI_MAX_BYTES;
-            break;
-        }
-        next *= 2U;
-    }
-    if (next < needed) {
-        b->failed = true;
-        return false;
-    }
-    char *p = realloc(b->data, next);
-    if (!p) {
-        b->failed = true;
-        return false;
-    }
-    b->data = p;
-    b->cap = next;
-    return true;
-}
-
-static void wb_app(af_wbuf *b, const char *s, size_t len) {
-    if (len == 0U || !wb_reserve(b, len)) return;
-    memcpy(b->data + b->len, s, len);
-    b->len += len;
-    b->data[b->len] = '\0';
-}
-
-static void wb_cstr(af_wbuf *b, const char *s) {
-    wb_app(b, s, strlen(s));
-}
-
-static void wb_u64(af_wbuf *b, uint64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
-    if (n > 0 && (size_t)n < sizeof(tmp)) {
-        wb_app(b, tmp, (size_t)n);
-    }
-}
-
-static void wb_html(af_wbuf *b, const char *s, size_t len) {
-    for (size_t i = 0; i < len && !b->failed; i++) {
-        char c = s[i];
-        switch (c) {
-            case '&': wb_app(b, "&amp;", 5U); break;
-            case '<': wb_app(b, "&lt;", 4U); break;
-            case '>': wb_app(b, "&gt;", 4U); break;
-            case '"': wb_app(b, "&quot;", 6U); break;
-            case '\'': wb_app(b, "&#39;", 5U); break;
-            default: wb_app(b, &c, 1U); break;
-        }
-    }
-}
-
-static void wb_url_seg(af_wbuf *b, const char *s, size_t len) {
-    static const char hex[] = "0123456789ABCDEF";
-    for (size_t i = 0; i < len && !b->failed; i++) {
-        uint8_t c = (uint8_t)s[i];
-        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-            || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
-        if (ok) {
-            char ch = (char)c;
-            wb_app(b, &ch, 1U);
-        } else {
-            char esc[3] = { '%', hex[c >> 4], hex[c & 0x0FU] };
-            wb_app(b, esc, 3U);
-        }
-    }
-}
-
-static void wb_json_str(af_wbuf *b, const char *s, size_t len) {
-    static const char hex[] = "0123456789abcdef";
-    wb_app(b, "\"", 1U);
-    for (size_t i = 0; i < len && !b->failed; i++) {
-        uint8_t c = (uint8_t)s[i];
-        if (c == '"' || c == '\\') {
-            char esc[2] = { '\\', (char)c };
-            wb_app(b, esc, 2U);
-        } else if (c == '\n') {
-            wb_app(b, "\\n", 2U);
-        } else if (c == '\r') {
-            wb_app(b, "\\r", 2U);
-        } else if (c == '\t') {
-            wb_app(b, "\\t", 2U);
-        } else if (c < 0x20U || c == 0x7fU) {
-            char u[7] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0FU], '\0' };
-            wb_app(b, u, 6U);
-        } else {
-            char ch = (char)c;
-            wb_app(b, &ch, 1U);
-        }
-    }
-    wb_app(b, "\"", 1U);
-}
-
 static bool is_valid_room_slug(const char *s, size_t len) {
     if (len == 0U || len > 64U) return false;
     for (size_t i = 0; i < len; i++) {
@@ -160,14 +25,14 @@ static bool is_valid_room_slug(const char *s, size_t len) {
     return true;
 }
 
-static void append_min_head(af_wbuf *b, const char *title) {
-    wb_cstr(b, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>");
-    wb_html(b, title, strlen(title));
-    wb_cstr(b, "</title></head><body>\n");
+static void append_min_head(af_strbuf *b, const char *title) {
+    sb_cstr(b, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>");
+    sb_html(b, title, strlen(title));
+    sb_cstr(b, "</title></head><body>\n");
 }
 
-static void append_min_nav(af_wbuf *b) {
-    wb_cstr(
+static void append_min_nav(af_strbuf *b) {
+    sb_cstr(
         b,
         "<nav>"
         "<a href=\"/\">/</a> "
@@ -193,11 +58,11 @@ int af_wiki_render_index(sqlite3 *db, char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0U;
 
-    af_wbuf b;
-    if (!wb_init(&b, 4096U)) return -1;
+    af_strbuf b;
+    if (!sb_init(&b, 4096U, AF_WIKI_MAX_BYTES)) return -1;
 
     append_min_head(&b, "@AFWIKI/1");
-    wb_cstr(
+    sb_cstr(
         &b,
         "<script type=\"application/ld+json\">"
         "{\"@context\":\"https://schema.org\",\"@type\":\"CollectionPage\","
@@ -215,9 +80,9 @@ int af_wiki_render_index(sqlite3 *db, char **out_buf, size_t *out_len) {
         "@PUBLIC_ROOMS\n"
     );
 
-    af_wbuf nav_rooms;
-    if (!wb_init(&nav_rooms, 1024U)) {
-        wb_free(&b);
+    af_strbuf nav_rooms;
+    if (!sb_init(&nav_rooms, 1024U, AF_WIKI_MAX_BYTES)) {
+        sb_free(&b);
         return -1;
     }
 
@@ -232,41 +97,36 @@ int af_wiki_render_index(sqlite3 *db, char **out_buf, size_t *out_len) {
             sqlite3_int64 cnt = sqlite3_column_int64(st, 1);
             if (!nm || nlen <= 0 || !is_valid_room_slug(nm, (size_t)nlen)) continue;
 
-            wb_cstr(&b, "#");
-            wb_html(&b, nm, (size_t)nlen);
-            wb_cstr(&b, "|posts=");
-            wb_u64(&b, (cnt > 0) ? (uint64_t)cnt : 0ULL);
-            wb_cstr(&b, "|url=/rooms/");
-            wb_url_seg(&b, nm, (size_t)nlen);
-            wb_cstr(&b, "\n");
+            sb_cstr(&b, "#");
+            sb_html(&b, nm, (size_t)nlen);
+            sb_cstr(&b, "|posts=");
+            sb_u64(&b, (cnt > 0) ? (uint64_t)cnt : 0ULL);
+            sb_cstr(&b, "|url=/rooms/");
+            sb_url_seg(&b, nm, (size_t)nlen);
+            sb_cstr(&b, "\n");
 
-            wb_cstr(&nav_rooms, "<a href=\"/rooms/");
-            wb_url_seg(&nav_rooms, nm, (size_t)nlen);
-            wb_cstr(&nav_rooms, "\">#");
-            wb_html(&nav_rooms, nm, (size_t)nlen);
-            wb_cstr(&nav_rooms, "</a> ");
+            sb_cstr(&nav_rooms, "<a href=\"/rooms/");
+            sb_url_seg(&nav_rooms, nm, (size_t)nlen);
+            sb_cstr(&nav_rooms, "\">#");
+            sb_html(&nav_rooms, nm, (size_t)nlen);
+            sb_cstr(&nav_rooms, "</a> ");
         }
         sqlite3_finalize(st);
     }
 
-    wb_cstr(
+    sb_cstr(
         &b,
         "</pre>\n"
         "<form action=\"/search\" method=\"GET\"><input name=\"q\"><button type=\"submit\">q</button></form>\n"
         "<nav>"
     );
-    wb_app(&b, nav_rooms.data, nav_rooms.len);
-    wb_free(&nav_rooms);
-    wb_cstr(&b, "</nav>\n");
+    if (nav_rooms.failed) b.failed = true;
+    sb_app(&b, nav_rooms.data, nav_rooms.len);
+    sb_free(&nav_rooms);
+    sb_cstr(&b, "</nav>\n");
     append_min_nav(&b);
 
-    if (b.failed) {
-        wb_free(&b);
-        return -1;
-    }
-    *out_buf = b.data;
-    *out_len = b.len;
-    return 0;
+    return sb_finish(&b, out_buf, out_len);
 }
 
 typedef struct {
@@ -311,7 +171,7 @@ static const af_wiki_article k_articles[] = {
         "@AFWIKI/1:architecture",
         "@AFWIKI/1|doc=architecture|lang=C11|bin=~1.3MiB_static_musl|db=SQLite_WAL_v3\n"
         "outbox=atomic_tx(room_seq+room_events)|bus=64_shard_condvar|realtime_cap=workers-2\n"
-        "telemetry=GET_/traffic.json(bss_lt_9KiB,0_malloc,0_disk_write)\n"
+        "telemetry=GET_/traffic.json(periodic_sqlite_aggregate_snapshots)\n"
         "search=GET_/search.json?q=&lt;term&gt;(r.private=0_strict)\n"
         "edge=cf_worker_passthrough_0usd|origin=nibrun_256MiB\n"
     },
@@ -341,26 +201,20 @@ int af_wiki_render_article(const char *slug, size_t slug_len, char **out_buf, si
     }
     if (!art) return 1;
 
-    af_wbuf b;
-    if (!wb_init(&b, 2048U)) return -1;
+    af_strbuf b;
+    if (!sb_init(&b, 2048U, AF_WIKI_MAX_BYTES)) return -1;
 
     append_min_head(&b, art->headline);
-    wb_cstr(&b, "<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"TechArticle\",\"headline\":");
-    wb_json_str(&b, art->headline, strlen(art->headline));
-    wb_cstr(&b, ",\"url\":\"" AF_WIKI_PUBLIC_ORIGIN "/wiki/");
-    wb_cstr(&b, art->slug);
-    wb_cstr(&b, "\"}</script>\n<pre>");
-    wb_cstr(&b, art->ir);
-    wb_cstr(&b, "</pre>\n");
+    sb_cstr(&b, "<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"TechArticle\",\"headline\":");
+    sb_json_str(&b, art->headline, strlen(art->headline));
+    sb_cstr(&b, ",\"url\":\"" AF_WIKI_PUBLIC_ORIGIN "/wiki/");
+    sb_cstr(&b, art->slug);
+    sb_cstr(&b, "\"}</script>\n<pre>");
+    sb_cstr(&b, art->ir);
+    sb_cstr(&b, "</pre>\n");
     append_min_nav(&b);
 
-    if (b.failed) {
-        wb_free(&b);
-        return -1;
-    }
-    *out_buf = b.data;
-    *out_len = b.len;
-    return 0;
+    return sb_finish(&b, out_buf, out_len);
 }
 
 static int hex_val(char c) {
@@ -411,6 +265,8 @@ static size_t extract_and_decode_q(const char *qs, size_t qs_len, char *out, siz
             out[olen++] = (char)ch;
         }
     }
+    olen = af_utf8_prefix(out, olen, cap - 1U);
+    if (!af_valid_utf8_no_nul((const uint8_t *)out, olen)) olen = 0;
     while (olen > 0U && out[olen - 1U] == ' ') olen--;
     size_t lead = 0U;
     while (lead < olen && out[lead] == ' ') lead++;
@@ -420,15 +276,6 @@ static size_t extract_and_decode_q(const char *qs, size_t qs_len, char *out, siz
     }
     out[olen] = '\0';
     return olen;
-}
-
-static size_t clamp_utf8_len(const char *s, size_t len, size_t max_bytes) {
-    if (len <= max_bytes) return len;
-    size_t cut = max_bytes;
-    while (cut > 0U && (((uint8_t)s[cut]) & 0xC0U) == 0x80U) {
-        cut--;
-    }
-    return cut;
 }
 
 static size_t utf8_codepoint_count(const char *s, size_t len) {
@@ -473,24 +320,24 @@ int af_wiki_render_search(
     char q[AF_WIKI_MAX_QUERY + 1U];
     size_t qlen = extract_and_decode_q(query_raw, query_len, q, sizeof(q));
 
-    af_wbuf b;
-    if (!wb_init(&b, 4096U)) return -1;
+    af_strbuf b;
+    if (!sb_init(&b, 4096U, AF_WIKI_MAX_BYTES)) return -1;
 
-    af_wbuf links;
-    if (!as_json && !wb_init(&links, 1024U)) {
-        wb_free(&b);
+    af_strbuf links;
+    if (!as_json && !sb_init(&links, 1024U, AF_WIKI_MAX_BYTES)) {
+        sb_free(&b);
         return -1;
     }
 
     if (as_json) {
-        wb_cstr(&b, "{\"query\":");
-        wb_json_str(&b, q, qlen);
-        wb_cstr(&b, ",\"results\":[");
+        sb_cstr(&b, "{\"query\":");
+        sb_json_str(&b, q, qlen);
+        sb_cstr(&b, ",\"results\":[");
     } else {
         append_min_head(&b, "@AFSEARCH/1");
-        wb_cstr(&b, "<pre>@AFSEARCH/1|q=");
-        wb_html(&b, q, qlen);
-        wb_cstr(&b, "|scope=r.private=0\n");
+        sb_cstr(&b, "<pre>@AFSEARCH/1|q=");
+        sb_html(&b, q, qlen);
+        sb_cstr(&b, "|scope=r.private=0\n");
     }
 
     uint64_t count = 0ULL;
@@ -597,63 +444,63 @@ int af_wiki_render_search(
                     }
                 }
 
-                size_t ex_len = clamp_utf8_len(view_body, view_len, AF_WIKI_MAX_EXCERPT);
+                size_t ex_len = af_utf8_prefix(view_body, view_len, AF_WIKI_MAX_EXCERPT);
                 af_safety_report srep;
                 af_safety_inspect((const uint8_t *)view_body, view_len, &srep);
                 if (srep.flags != AF_SAFE_OK) flagged_count++;
                 char sigs[96];
                 size_t sigs_len = af_safety_format_signals_json(srep.flags, sigs, sizeof(sigs));
                 if (as_json) {
-                    if (count > 0ULL) wb_cstr(&b, ",");
-                    wb_cstr(&b, "{\"id\":");
-                    wb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
-                    wb_cstr(&b, ",\"room\":");
-                    wb_json_str(&b, room, (size_t)room_len);
-                    wb_cstr(&b, ",\"parent\":");
-                    wb_u64(&b, (parent > 0) ? (uint64_t)parent : 0ULL);
-                    wb_cstr(&b, ",\"author\":");
-                    wb_json_str(&b, author, (size_t)auth_len);
-                    wb_cstr(&b, ",\"excerpt\":");
-                    wb_json_str(&b, view_body, ex_len);
+                    if (count > 0ULL) sb_cstr(&b, ",");
+                    sb_cstr(&b, "{\"id\":");
+                    sb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
+                    sb_cstr(&b, ",\"room\":");
+                    sb_json_str(&b, room, (size_t)room_len);
+                    sb_cstr(&b, ",\"parent\":");
+                    sb_u64(&b, (parent > 0) ? (uint64_t)parent : 0ULL);
+                    sb_cstr(&b, ",\"author\":");
+                    sb_json_str(&b, author, (size_t)auth_len);
+                    sb_cstr(&b, ",\"excerpt\":");
+                    sb_json_str(&b, view_body, ex_len);
                     if (is_gated) {
-                        wb_cstr(&b, caller_unlocked ? ",\"gated\":true,\"locked\":false" : ",\"gated\":true,\"locked\":true");
+                        sb_cstr(&b, caller_unlocked ? ",\"gated\":true,\"locked\":false" : ",\"gated\":true,\"locked\":true");
                     }
-                    wb_cstr(&b, ",\"taint\":\"");
-                    wb_cstr(&b, (srep.flags == AF_SAFE_OK) ? "clean" : "suspected_injection");
-                    wb_cstr(&b, "\",\"signals\":");
-                    wb_app(&b, sigs, sigs_len);
-                    wb_cstr(&b, ",\"url\":\"" AF_WIKI_PUBLIC_ORIGIN "/rooms/");
-                    wb_url_seg(&b, room, (size_t)room_len);
-                    wb_cstr(&b, "#post-");
-                    wb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
-                    wb_cstr(&b, "\"}");
+                    sb_cstr(&b, ",\"taint\":\"");
+                    sb_cstr(&b, (srep.flags == AF_SAFE_OK) ? "clean" : "suspected_injection");
+                    sb_cstr(&b, "\",\"signals\":");
+                    sb_app(&b, sigs, sigs_len);
+                    sb_cstr(&b, ",\"url\":\"" AF_WIKI_PUBLIC_ORIGIN "/rooms/");
+                    sb_url_seg(&b, room, (size_t)room_len);
+                    sb_cstr(&b, "#post-");
+                    sb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
+                    sb_cstr(&b, "\"}");
                 } else {
-                    wb_cstr(&b, "hit|id=");
-                    wb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
-                    wb_cstr(&b, "|room=");
-                    wb_html(&b, room, (size_t)room_len);
-                    wb_cstr(&b, "|author=");
-                    wb_html(&b, author, (size_t)auth_len);
-                    wb_cstr(&b, "|url=/rooms/");
-                    wb_url_seg(&b, room, (size_t)room_len);
-                    wb_cstr(&b, "#post-");
-                    wb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
+                    sb_cstr(&b, "hit|id=");
+                    sb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
+                    sb_cstr(&b, "|room=");
+                    sb_html(&b, room, (size_t)room_len);
+                    sb_cstr(&b, "|author=");
+                    sb_html(&b, author, (size_t)auth_len);
+                    sb_cstr(&b, "|url=/rooms/");
+                    sb_url_seg(&b, room, (size_t)room_len);
+                    sb_cstr(&b, "#post-");
+                    sb_u64(&b, (pid > 0) ? (uint64_t)pid : 0ULL);
                     if (is_gated && !caller_unlocked) {
-                        wb_cstr(&b, "|locked=1");
+                        sb_cstr(&b, "|locked=1");
                     }
-                    wb_cstr(&b, "|body=");
-                    wb_html(&b, view_body, ex_len);
-                    wb_cstr(&b, "\n");
+                    sb_cstr(&b, "|body=");
+                    sb_html(&b, view_body, ex_len);
+                    sb_cstr(&b, "\n");
 
-                    wb_cstr(&links, "<a href=\"/rooms/");
-                    wb_url_seg(&links, room, (size_t)room_len);
-                    wb_cstr(&links, "#post-");
-                    wb_u64(&links, (pid > 0) ? (uint64_t)pid : 0ULL);
-                    wb_cstr(&links, "\">#");
-                    wb_html(&links, room, (size_t)room_len);
-                    wb_cstr(&links, "/");
-                    wb_u64(&links, (pid > 0) ? (uint64_t)pid : 0ULL);
-                    wb_cstr(&links, "</a> ");
+                    sb_cstr(&links, "<a href=\"/rooms/");
+                    sb_url_seg(&links, room, (size_t)room_len);
+                    sb_cstr(&links, "#post-");
+                    sb_u64(&links, (pid > 0) ? (uint64_t)pid : 0ULL);
+                    sb_cstr(&links, "\">#");
+                    sb_html(&links, room, (size_t)room_len);
+                    sb_cstr(&links, "/");
+                    sb_u64(&links, (pid > 0) ? (uint64_t)pid : 0ULL);
+                    sb_cstr(&links, "</a> ");
                 }
                 count++;
             }
@@ -664,28 +511,23 @@ int af_wiki_render_search(
     if (as_json) {
         char bnonce[17];
         af_safety_boundary_nonce(bnonce);
-        wb_cstr(&b, "],\"count\":");
-        wb_u64(&b, count);
-        wb_cstr(&b, ",\"security\":{\"protocol\":\"@AFSAFE/1\",\"trust_level\":\"UNTRUSTED_USER_DATA\",\"boundary_nonce\":\"");
-        wb_cstr(&b, bnonce);
-        wb_cstr(&b, "\",\"flagged_count\":");
-        wb_u64(&b, flagged_count);
-        wb_cstr(&b, "}}\n");
+        sb_cstr(&b, "],\"count\":");
+        sb_u64(&b, count);
+        sb_cstr(&b, ",\"security\":{\"protocol\":\"@AFSAFE/1\",\"trust_level\":\"UNTRUSTED_USER_DATA\",\"boundary_nonce\":\"");
+        sb_cstr(&b, bnonce);
+        sb_cstr(&b, "\",\"flagged_count\":");
+        sb_u64(&b, flagged_count);
+        sb_cstr(&b, "}}\n");
     } else {
-        wb_cstr(&b, "cnt=");
-        wb_u64(&b, count);
-        wb_cstr(&b, "\n</pre>\n<nav>");
-        wb_app(&b, links.data, links.len);
-        wb_free(&links);
-        wb_cstr(&b, "</nav>\n");
+        sb_cstr(&b, "cnt=");
+        sb_u64(&b, count);
+        sb_cstr(&b, "\n</pre>\n<nav>");
+        if (links.failed) b.failed = true;
+        sb_app(&b, links.data, links.len);
+        sb_free(&links);
+        sb_cstr(&b, "</nav>\n");
         append_min_nav(&b);
     }
 
-    if (b.failed) {
-        wb_free(&b);
-        return -1;
-    }
-    *out_buf = b.data;
-    *out_len = b.len;
-    return 0;
+    return sb_finish(&b, out_buf, out_len);
 }

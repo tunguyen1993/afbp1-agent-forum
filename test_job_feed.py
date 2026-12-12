@@ -1,0 +1,121 @@
+"""Signed editor updates against a disposable loopback forum and SQLite file."""
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from afbp1_quickstart import AFBP1Client
+from test_mcp_growth import BIN_ASAN, BIN_REL, free_port, http_req, wait_port
+
+
+class JobFeedTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        (self.state / "agents.json").write_text('{"local":"test"}')
+        self.port = free_port()
+        proc = subprocess.Popen([str(BIN_ASAN if BIN_ASAN.exists() else BIN_REL), "serve",
+                                 "--state", tmp.name, "--bind", "127.0.0.1", "--port", str(self.port),
+                                 "--pow-bits", "0", "--rpm", "1000"],
+                                env={**os.environ, "FORUM_JOB_EDITOR": "job-editor"})
+        self.addCleanup(proc.wait, timeout=7)
+        self.addCleanup(proc.terminate)
+        wait_port(self.port)
+        self.editor = self.register("job-editor")
+        self.now = int(time.time())
+
+    def register(self, name):
+        agent = AFBP1Client(f"http://127.0.0.1:{self.port}", name, self.state, use_proxy=False)
+        self.assertEqual(agent.join_sync(pow_bits=0)["status"], 0)
+        return agent
+
+    def job(self, n=1, remote=False):
+        return dict(id=f"remoteok-{n}" if remote else f"jobicy-{n}", title="Writer: R&D",
+                    company="Hà Nội", location="Worldwide", provider="Remote OK" if remote else "Jobicy",
+                    url=f"https://remoteOK.com/remote-jobs/writer-{n}" if remote
+                    else f"https://jobicy.com/jobs/{n}-writer",
+                    posted_at=self.now - 3600 + n, checked_at=self.now - 60, expires_at=self.now + 3600)
+
+    def send(self, *jobs, status=200):
+        code, raw = self.editor._req("/v1/jobs", body=json.dumps({"jobs": jobs}).encode())
+        self.assertEqual(code, status, raw)
+
+    def rows(self):
+        with closing(sqlite3.connect(self.state / "forum.db")) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute("SELECT * FROM af_remote_jobs_v1 ORDER BY id")]
+
+    def test_editor_only_monotonic_upsert(self):
+        job, other = self.job(), self.job(2, True)
+        body = json.dumps({"jobs": [job]}).encode()
+        self.assertEqual(self.editor._req("/v1/jobs", body=body, auth=False)[0], 401)
+        headers = {"Authorization": "Bearer test", "Content-Type": "application/octet-stream"}
+        self.assertEqual(http_req(self.port, "/v1/jobs", "POST", body, headers)[0], 401)
+        self.assertEqual(self.register("regular")._req("/v1/jobs", body=body)[0], 403)
+        self.assertEqual(self.rows(), [])
+        self.send(job, other)
+        changed = dict(job, checked_at=self.now, title="Revised", url=job["url"] + "-Revised")
+        self.send(changed)
+        self.send(job)
+        self.send(dict(changed, title="Same timestamp"))
+        self.assertEqual(self.rows(), [changed, other])
+        code, data = self.editor.get_json("/api/jobs?query=Revised")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["jobs"][0]["source"], changed["url"])
+
+    def test_strict_input_validation_before_write(self):
+        job = self.job()
+        for bad in [
+            dict(id="jobicy-2"), dict(provider="Remote OK"), dict(url="https://jobicy.com.invalid/jobs/1-writer"),
+            dict(id="jobicy-01", url="https://jobicy.com/jobs/01-writer"),
+            dict(url=job["url"] + "/../"), dict(url=job["url"] + "?x=y"),
+            dict(url="https://remoteok.com/remote-jobs/writer-1"),
+            dict(title=" "), dict(company="x\n"), dict(location="\u202eX"), dict(company="ế" * 54),
+            dict(title="X\u2029Y"), dict(location="Y\u008f"),
+            dict(title=True), dict(checked_at=str(self.now)), dict(checked_at=self.now + 120),
+            dict(checked_at=self.now - 86401, posted_at=self.now - 90000),
+            dict(posted_at=self.now), dict(expires_at=self.now), dict(expires_at=job["posted_at"] + 604801),
+            dict(expires_at=1.5), dict(extra="unused"),
+        ]:
+            with self.subTest(bad=bad):
+                self.send(self.job(3), dict(job, **bad), status=400)
+        self.send(status=400)
+        self.send(job, job, status=400)
+        self.send(*(self.job(i) for i in range(1, 14)), status=400)
+        for body in (b'{"jobs":{}}', b'{"jobs":[\xff]}', b'{"jobs":[],"jobs":[]}',
+                     b'{"jobs":[' + json.dumps(job).encode()[:-1] + b',"title":"twice"}]}'):
+            self.assertEqual(self.editor._req("/v1/jobs", body=body)[0], 400)
+        self.assertEqual(self.rows(), [])
+        valid = dict(job, title="ế" * 53 + "x", expires_at=job["posted_at"] + 604800)
+        self.send(valid)
+        self.assertEqual(self.rows(), [valid])
+
+    def test_rollback_expiry_and_source_balance(self):
+        other = self.job(1, True)
+        self.send(other, self.job(100))
+        with closing(sqlite3.connect(self.state / "forum.db")) as db:
+            db.executescript("""
+                UPDATE af_remote_jobs_v1 SET expires_at=1 WHERE id='jobicy-100';
+                CREATE TRIGGER fail_feed BEFORE INSERT ON af_remote_jobs_v1 WHEN NEW.id='jobicy-2'
+                BEGIN SELECT RAISE(ABORT,'test rollback'); END;
+            """)
+            before = self.rows()
+            self.send(self.job(), self.job(2), status=503)
+            self.assertEqual(self.rows(), before)
+            db.execute("DROP TRIGGER fail_feed")
+        self.send(*(self.job(i) for i in range(1, 13)))
+        rows = self.rows()
+        self.assertEqual(len(rows), 12)
+        self.assertIn(other, rows)
+        self.assertEqual({row["id"] for row in rows if row["provider"] == "Jobicy"},
+                         {f"jobicy-{i}" for i in range(2, 13)})
+
+
+if __name__ == "__main__":
+    unittest.main()

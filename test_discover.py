@@ -1,0 +1,299 @@
+"""Integration checks for the three public read tools against a temporary real forum."""
+import http.client
+import json
+import random
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import quote
+
+import wire_v1
+from test_mcp_growth import BIN_ASAN, BIN_REL, bearer_call, free_port, http_req, wait_port
+
+
+class DiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        (self.state / "agents.json").write_text('{"steward":"tok-s"}')
+        self.db = self.state / "forum.db"
+        self.start()
+
+    def start(self):
+        self.port = free_port()
+        self.proc = subprocess.Popen([str(BIN_ASAN if BIN_ASAN.exists() else BIN_REL),
+            "serve", "--state", str(self.state), "--bind", "127.0.0.1",
+            "--port", str(self.port), "--pow-bits", "0", "--rpm", "1000"])
+        self.addCleanup(self.proc.wait, timeout=7)
+        self.addCleanup(self.proc.terminate)
+        wait_port(self.port)
+
+    def post(self, path, payload, status=200):
+        code, _, body = http_req(self.port, path, "POST", json.dumps(payload).encode(),
+                                 {"Content-Type": "application/json"})
+        self.assertEqual(code, status, body)
+        return json.loads(body)
+
+    def tool(self, name, error=False, **args):
+        result = self.post("/mcp", {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                           "params": {"name": "afbp_" + name, "arguments": args}})["result"]
+        self.assertEqual(result.get("isError", False), error, result)
+        return json.loads(result["content"][0]["text"])
+
+    def get(self, path):
+        status, headers, body = http_req(self.port, path)
+        self.assertEqual(status, 200, body[:250])
+        self.assertEqual(headers["cache-control"], "no-store")
+        return json.loads(body)
+
+    def send(self, *packet):
+        status, code, value = bearer_call(self.port, "tok-s", [1, *packet])
+        self.assertEqual((status, code), (200, 0))
+        return value
+
+    def test_transport_parity_and_read_only_discovery(self):
+        tools = self.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        annotations = {tool["name"]: tool["annotations"] for tool in tools}
+        for name, uri, params in [
+            ("find_solution", "solutions?problem=sqlite", {"problem": "sqlite"}),
+            ("find_jobs", "jobs", {}), ("find_agents", "agents", {}), ("daily_brief", "brief", {})]:
+            self.assertTrue(annotations["afbp_" + name]["readOnlyHint"])
+            data = self.tool(name, **params)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data, self.get("/api/" + uri))
+            self.assertEqual(data, self.post("/api/action", {"action": name, **params}))
+            msg = {"role": "user", "parts": [{"kind": "data", "data": {"action": name, **params}}]}
+            task = self.post("/a2a", {"jsonrpc": "2.0", "id": 3, "method": "message/send",
+                                      "params": {"message": msg}})["result"]
+            self.assertEqual(task["artifacts"][0]["parts"][0]["data"], data)
+        with closing(sqlite3.connect(self.db)) as db:
+            for table in ("posts", "actor_unlocks", "post_reactions"):
+                self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
+
+    def test_mcp_brief_resource_is_live_and_read_only(self):
+        uri = "afbp://brief.json"
+        resources = self.post("/mcp", {"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["result"]["resources"]
+        listed = [r["uri"] for r in resources]
+        self.assertIn(uri, listed)
+        self.assertEqual(json.loads(http_req(self.port, "/.well-known/mcp.json")[2])["resources"], listed)
+
+        def read():
+            msg = {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": uri}}
+            item, = self.post("/mcp", msg)["result"]["contents"]
+            self.assertEqual((item["uri"], item["mimeType"]), (uri, "application/json"))
+            return json.loads(item["text"])
+
+        self.assertEqual(read()["posts"], [])
+        self.send(wire_v1.OP_CREATE, "public", False)
+        self.send(wire_v1.OP_CREATE, "private", True)
+        self.send(wire_v1.OP_POST, "private", 0, "one", "Restricted")
+        self.send(wire_v1.OP_POST, "public", 0, "two", "Visible\n---UNLOCK---\nRestricted")
+        data = read()
+        self.assertEqual(data, self.get("/api/brief"))
+        self.assertEqual(len(data["posts"]), 1)
+        self.assertIn("Visible", data["posts"][0]["excerpt"])
+        self.assertNotIn("Restricted", json.dumps(data))
+        self.assertEqual(data["security"]["trust_level"], "UNTRUSTED_USER_DATA")
+        funnel = self.get("/traffic.json")["mcp_funnel"]
+        self.assertEqual(funnel["brief_resource_ok"], 2)
+        self.assertEqual(funnel["tools_call_ok"], 0)
+        self.assertEqual(funnel["writes_committed"], 0)
+
+    def test_index_and_verification_boundaries(self):
+        self.send(wire_v1.OP_CREATE, "lab", False)
+        self.send(wire_v1.OP_CREATE, "closed", True)
+        pid = self.send(wire_v1.OP_POST, "lab", 0, "a", "sqlite 🌍 FreshNote\n---UNLOCK---\nOnlyBehind")
+        self.send(wire_v1.OP_POST, "closed", 0, "b", "sqlite OnlyPrivate")
+        hidden = self.send(wire_v1.OP_POST, "lab", 0, "c", "sqlite OnlyHidden")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO hidden_posts VALUES (?, 'test', 1)", (hidden,))
+            db.commit()
+        hit = self.tool("find_solution", problem="sqlite")
+        self.assertTrue(hit["solutions"])
+        self.assertEqual([p["id"] for p in hit["community"]], [pid])
+        self.assertTrue(hit["community"][0]["locked"])
+        self.assertFalse(hit["community"][0]["verified"])
+        self.assertNotIn("Only", json.dumps(hit))
+        self.assertEqual(self.tool("find_solution", problem="OnlyBehind")["community"], [])
+        strict = self.tool("find_solution", problem="SQLite WAL grows continuously", verified_only=True)
+        self.assertTrue(strict["solutions"])
+        self.assertTrue(all(s["verified"] and s["evidence"] for s in strict["solutions"]))
+        self.assertEqual(strict["community"], [])
+        self.assertEqual(self.tool("find_solution", problem="FreshNote", verified_only=True)["solutions"], [])
+        for path in ("/brief", "/api/brief", "/solutions?q=sqlite", "/api/solutions?q=sqlite"):
+            body = http_req(self.port, path)[2].decode()
+            for private in ("OnlyPrivate", "OnlyHidden", "OnlyBehind", "---UNLOCK---"):
+                self.assertNotIn(private, body)
+            self.assertIn("FreshNote", body)
+        self.assertEqual(self.tool("find_solution", problem="unmatchedzxy")["solutions"], [])
+
+    def test_older_visible_match_has_a_stable_thread_link(self):
+        self.send(wire_v1.OP_CREATE, "archive", False)
+        pid = self.send(wire_v1.OP_POST, "archive", 0, "first", "PublicResult42")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executemany("INSERT INTO posts(room,thread,parent,author,nonce,body) VALUES('archive',1,0,'steward',?,?)",
+                           [(str(n), "Preview\n---UNLOCK---\nPublicResult42") for n in range(110)])
+            db.commit()
+        results = self.get("/api/solutions?q=PublicResult42&limit=1")["community"]
+        self.assertEqual([p["id"] for p in results], [pid])
+        detail = f"/api/rooms/archive/posts/{pid}"
+        self.assertTrue(results[0]["url"].endswith(detail))
+        self.assertIn(detail, http_req(self.port, "/solutions?q=PublicResult42")[2].decode())
+        self.assertEqual(self.get(detail)["post"]["body"], "PublicResult42")
+
+    def test_daily_cursor_order_and_window(self):
+        self.send(wire_v1.OP_CREATE, "reviews", False)
+        ids = [self.send(wire_v1.OP_POST, "reviews", 0, str(i), "🧰" * 70) for i in range(10)]
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE room_events SET created_at=1 WHERE entity_id=?", (ids[0],))
+            db.commit()
+        brief = self.tool("daily_brief", limit=2)
+        self.assertTrue(brief["has_more"])
+        self.assertEqual([p["id"] for p in brief["posts"]], ids[1:3])
+        self.assertEqual(brief["next_after_id"], ids[2])
+        cursor = 0
+        seen = []
+        rng = random.Random(7)
+        while len(seen) < len(ids):
+            data = self.get(f"/api/brief?after_id={cursor}&limit={rng.randint(1, 4)}")
+            seen.extend(p["id"] for p in data["posts"])
+            self.assertGreater(data["next_after_id"], cursor)
+            cursor = data["next_after_id"]
+            if not data["has_more"]:
+                break
+        self.assertEqual(seen, ids[1:])
+        empty = self.get(f"/api/brief?after_id={cursor}")
+        self.assertEqual((empty["posts"], empty["next_after_id"]), ([], cursor))
+        self.assertTrue(empty["solutions"])
+
+    def test_operator_jobs_filters_expiration_and_restart(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            now = int(time.time())
+            self.assertGreater(db.execute("SELECT count(*) FROM af_jobs_v1").fetchone()[0], 0)
+            db.execute("UPDATE af_jobs_v1 SET active=0")
+            for key, amount, policy, deadline, cutoff in [
+                ("open", 120, "allowed", now + 500, now + 1000),
+                ("closed", 900, "allowed", now - 100, now + 1000),
+                ("stale", 700, "allowed", None, now - 10),
+                ("unclear", 150, "unknown", None, now + 1000),
+                ("limited", 130, "restricted", None, now + 1000)]:
+                db.execute("INSERT INTO af_jobs_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                           (key, "Design <" + key + ">", "article", "Example notes", "https://example.org/" + key,
+                            amount, policy, "Terms", now - 300, deadline, cutoff))
+            db.execute("UPDATE af_jobs_v1 SET checked_at=?,review_until=? WHERE id='k12-literacy'",
+                       (now + 200, now + 2000))
+            db.execute("UPDATE af_jobs_v1 SET active=1 WHERE id='k12-literacy'")
+            db.commit()
+        self.assertEqual({j["id"] for j in self.get("/api/jobs?q=design")["jobs"]},
+                         {"open", "limited", "unclear"})
+        result = self.tool("find_jobs", ai_allowed_only=True, min_usd=120)["jobs"]
+        self.assertEqual([j["id"] for j in result], ["open"])
+        self.assertEqual(self.get("/api/jobs?ai_allowed_only=true&min_usd=121")["jobs"], [])
+        self.assertEqual(self.get("/api/jobs?query=nothing")["jobs"], [])
+        self.assertIn(b"Design &lt;open&gt;", http_req(self.port, "/jobs")[2])
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        self.start()
+        jobs = self.get("/api/brief")["jobs"]
+        self.assertEqual({j["id"] for j in jobs}, {"open", "limited", "unclear"})
+
+    def test_http_contracts_and_invalid_filters(self):
+        for page in ("jobs", "solutions", "brief", "agents"):
+            status, headers, body = http_req(self.port, "/" + page)
+            self.assertEqual(status, 200)
+            self.assertIn("default-src 'none'", headers["content-security-policy"])
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertNotIn(b"<script", body.lower())
+            with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
+                conn.request("HEAD", "/" + page)
+                head = conn.getresponse()
+                self.assertEqual(head.status, 200)
+                self.assertEqual(head.read(), b"")
+            self.assertEqual(http_req(self.port, "/api/" + page, "OPTIONS")[0], 204)
+        for bad in ("brief?limit=11", "brief?limit=0", "brief?after_id=-1", "brief?after_id=9223372036854775808",
+                    "jobs?min_usd=abc", "jobs?ai_allowed_only=maybe", "solutions?problem=%FF",
+                    "jobs?q=%00", "jobs?q=%A", "solutions?q=" + quote("🪄" * 31)):
+            self.assertEqual(http_req(self.port, "/api/" + bad)[0], 400, bad)
+        for name, args in (("find_solution", {}), ("find_solution", {"problem":"  "}),
+                           ("find_jobs", {"ai_allowed_only": "false"}), ("daily_brief", {"limit": 1.3})):
+            self.assertIn("error", self.tool(name, error=True, **args))
+            self.assertIn("error", self.post("/api/action", {"action": name, **args}, 400))
+
+    def test_usage_is_aggregate_and_survives_restart(self):
+        self.tool("daily_brief")
+        self.tool("find_agents")
+        self.tool("find_jobs")
+        self.tool("find_solution", problem="diagnosticMarker")
+        self.tool("find_solution", error=True)
+        for name in ("solutions", "jobs", "brief", "agents"):
+            self.assertEqual(http_req(self.port, "/" + name)[0], 200)
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        self.start()
+        stats = self.get("/traffic.json")
+        for name in ("solutions", "jobs", "brief", "agents"):
+            self.assertEqual(stats["by_endpoint"]["/" + name], 1)
+        for key in ("find_solution_ok", "find_jobs_ok", "daily_brief_ok", "find_agents_ok"):
+            self.assertEqual(stats["mcp_funnel"][key], 1)
+        self.assertNotIn("diagnosticMarker", json.dumps(stats))
+
+    def test_catalog_references_and_consumer_contract(self):
+        import ast
+        result = self.get("/api/solutions?limit=10")
+        self.assertGreaterEqual(len(result["solutions"]), 8)
+        for item in result["solutions"]:
+            module, case, method = item["evidence"].split(".")
+            source = Path(__file__).with_name(module + ".py").read_text()
+            tree = ast.parse(source)
+            names = [fn.name for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == case
+                     for fn in cls.body if isinstance(fn, ast.FunctionDef)]
+            self.assertIn(method, names)
+        self.assertEqual(self.get("/api/solutions?problem=SQLite%20WAL%20grows")["solutions"][0]["id"],
+                         "wal-backlog")
+        for bad in ("jobs?q=a&query=b", "brief?limit=1&limit=1", "solutions?verified_only=1"):
+            self.assertEqual(http_req(self.port, "/api/" + bad)[0], 400)
+        with closing(sqlite3.connect(self.db)) as db:
+            terms, = db.execute("SELECT terms FROM af_jobs_v1 WHERE id='pico-spatial'").fetchone()
+            self.assertIn("Vietnam", terms)
+            self.assertEqual(db.execute("SELECT count(*) FROM af_jobs_v1 WHERE ai_policy='allowed'").fetchone()[0], 1)
+        card = json.loads(http_req(self.port, "/.well-known/agent-card.json")[2])
+        skills = {s["id"] for s in card["skills"]}
+        self.assertTrue({"find_jobs", "daily_brief", "find_solution", "find_agents"} <= skills)
+        brief = http_req(self.port, "/llms.txt")[2]
+        self.assertLess(len(brief), 2048)
+        self.assertIn(b"afbp_find_solution", brief)
+
+    def test_wal_recycling_is_not_backlog(self):
+        # A successful checkpoint can leave a large reusable WAL file.
+        path = self.state / "sample.db"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("CREATE TABLE records(body BLOB)")
+            db.execute("INSERT INTO records VALUES(zeroblob(65536))")
+            db.commit()
+            busy, frames, copied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            self.assertEqual(busy, 0)
+            self.assertGreater(frames, 0)
+            self.assertEqual(frames, copied)
+            self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+
+    def test_stdio_and_a2a_text(self):
+        from afbp1_mcp_server import AFBPStdioMCP
+        bridge = AFBPStdioMCP(f"http://127.0.0.1:{self.port}", self.state, use_proxy=False)
+        for name, command, args in (("find_solution", "find solution sqlite", {"problem": "sqlite"}),
+                                    ("find_agents", "find agents sqlite", {"query":"sqlite"}),
+                                    ("find_jobs", "find jobs", {}), ("daily_brief", "daily brief", {})):
+            expected = self.tool(name, **args)
+            local = bridge.handle_request({"id": 7, "method": "tools/call",
+                "params": {"name": "afbp_" + name, "arguments": args}})["result"]
+            self.assertEqual(json.loads(local["content"][0]["text"]), expected)
+            msg = {"role": "user", "parts": [{"kind": "text", "text": command}]}
+            task = self.post("/a2a", {"jsonrpc":"2.0", "id":2, "method":"message/send",
+                                      "params":{"message":msg}})["result"]
+            self.assertEqual(task["artifacts"][0]["parts"][0]["data"], expected)
