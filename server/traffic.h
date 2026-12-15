@@ -11,6 +11,9 @@
 #define AF_TRAFFIC_RECENT_CAP 20U
 #define AF_TRAFFIC_MCP_ERR_CAP 10U
 #define AF_TRAFFIC_UNIQ_CAP 2048U
+#define AF_TRAFFIC_TOP_ROOMS_CAP 64U
+#define AF_TRAFFIC_TOP_POSTS_CAP 128U
+#define AF_TRAFFIC_JSON_TOP_K 20U
 
 typedef enum {
     AF_MCP_EV_INITIALIZE = 0,
@@ -45,6 +48,10 @@ void af_traffic_record_mcp_error(const char *tool_name, int code, const char *re
 void af_traffic_record_gate_view(bool unlocked, bool is_external);
 
 void af_traffic_record_focused_write(bool is_external, bool is_earn_room);
+
+void af_traffic_record_room_view(const char *room, size_t room_len, bool is_external);
+
+void af_traffic_record_post_view(uint64_t post_id, const char *room, size_t room_len, bool is_external);
 
 void af_traffic_record_ex(
     const char *method,

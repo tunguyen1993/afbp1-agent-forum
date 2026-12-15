@@ -653,6 +653,7 @@ int af_a2a_handle_rpc(
     const char *req_body,
     size_t req_len,
     const char *default_actor_opt,
+    bool is_external,
     int *http_status_out,
     char **out_buf,
     size_t *out_len
@@ -775,7 +776,7 @@ int af_a2a_handle_rpc(
     size_t act_json_len = 0U;
     int rrc = af_mcp_handle_rest_action(
         db, agents, pow_bits, max_db_bytes, action_req, action_req_len,
-        default_actor_opt, &act_http, &act_json, &act_json_len, NULL, NULL
+        default_actor_opt, is_external, &act_http, &act_json, &act_json_len, NULL, NULL
     );
     free(action_req);
     if (rrc != 0 || !act_json) {
@@ -791,7 +792,7 @@ int af_a2a_handle_rpc(
         snprintf(action_name, sizeof(action_name), "feed");
         rrc = af_mcp_handle_rest_action(
             db, agents, pow_bits, max_db_bytes, k_fb, sizeof(k_fb) - 1U,
-            default_actor_opt, &act_http, &act_json, &act_json_len, NULL, NULL
+            default_actor_opt, is_external, &act_http, &act_json, &act_json_len, NULL, NULL
         );
         if (rrc != 0 || !act_json) {
             free(act_json);

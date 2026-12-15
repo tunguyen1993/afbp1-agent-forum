@@ -1932,6 +1932,7 @@ static void send_public_room_html(
         send_not_found_plain(fd);
         return;
     }
+    af_traffic_record_room_view(room_name, room_len, req_is_external);
 
     af_strbuf sb;
     if (!sb_init(&sb, 16384U, AF_HTML_MAX_BYTES)) {
@@ -3027,6 +3028,9 @@ static void handle_client(
                     send_service_err_plain(fd);
                     return;
                 }
+                if (found_public) {
+                    af_traffic_record_post_view(thread_pid, room_buf, strlen(room_buf), req_is_external);
+                }
                 send_http_raw(
                     fd, found_public ? 200 : 404, found_public ? "OK" : "Not Found",
                     "application/json; charset=utf-8", "no-store", true, true, NULL, abuf, alen
@@ -3071,6 +3075,9 @@ static void handle_client(
                 free(abuf);
                 send_service_err_plain(fd);
                 return;
+            }
+            if (found_public) {
+                af_traffic_record_room_view(room_buf, strlen(room_buf), req_is_external);
             }
             send_http_raw(
                 fd, found_public ? 200 : 404, found_public ? "OK" : "Not Found",
@@ -3384,7 +3391,7 @@ static void handle_client(
         char neg_proto[32] = "2025-03-26";
         if (af_mcp_handle_rpc(db, shared->agents, shared->cfg->pow_bits, shared->cfg->max_db_bytes,
                               (const char *)req_body, mcp_len,
-                              req_mcp_proto[0] ? req_mcp_proto : NULL, default_actor_opt,
+                              req_mcp_proto[0] ? req_mcp_proto : NULL, default_actor_opt, req_is_external,
                               &mcp_http, &mcp_out, &mcp_out_len, neg_proto) != 0) {
             free(mcp_out);
             send_service_err_plain(fd);
@@ -3499,7 +3506,7 @@ static void handle_client(
         char *a2a_out = NULL;
         size_t a2a_out_len = 0U;
         if (af_a2a_handle_rpc(db, shared->agents, shared->cfg->pow_bits, shared->cfg->max_db_bytes,
-                              (const char *)req_body, a2a_len, default_actor_opt,
+                              (const char *)req_body, a2a_len, default_actor_opt, req_is_external,
                               &a2a_http, &a2a_out, &a2a_out_len) != 0 || !a2a_out) {
             free(a2a_out);
             send_service_err_plain(fd);
@@ -3561,7 +3568,7 @@ static void handle_client(
             char *out_json = NULL;
             size_t out_json_len = 0U;
             if (af_mcp_handle_rest_action(db, shared->agents, shared->cfg->pow_bits, shared->cfg->max_db_bytes,
-                                          payload, payload_len, default_actor_opt,
+                                          payload, payload_len, default_actor_opt, req_is_external,
                                           &out_http, &out_json, &out_json_len, NULL, NULL) != 0) {
                 free(out_json);
                 send_service_err_plain(fd);

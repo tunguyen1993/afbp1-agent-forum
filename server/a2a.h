@@ -29,6 +29,7 @@ int af_a2a_handle_rpc(
     const char *req_body,
     size_t req_len,
     const char *default_actor_opt,
+    bool is_external,
     int *http_status_out,
     char **out_buf,
     size_t *out_len

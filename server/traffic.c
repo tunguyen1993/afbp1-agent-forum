@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -93,6 +94,17 @@ typedef struct {
 } af_recent_mcp_err;
 
 typedef struct {
+    char room[AF_MAX_LABEL_BYTES + 1U];
+    uint64_t views;
+} af_room_view_entry;
+
+typedef struct {
+    uint64_t post_id;
+    char room[AF_MAX_LABEL_BYTES + 1U];
+    uint64_t views;
+} af_post_view_entry;
+
+typedef struct {
     uint64_t all_requests;
     uint64_t external_requests;
     uint64_t internal_requests;
@@ -106,6 +118,10 @@ typedef struct {
     uint64_t hour_internal[AF_TRAFFIC_HOURS];
     uint64_t uniq_day;
     uint64_t uniq_count;
+    uint32_t room_view_count;
+    af_room_view_entry room_views[AF_TRAFFIC_TOP_ROOMS_CAP];
+    uint32_t post_view_count;
+    af_post_view_entry post_views[AF_TRAFFIC_TOP_POSTS_CAP];
 } af_counters;
 
 typedef struct {
@@ -282,6 +298,8 @@ static bool sync_counts(sqlite3 *db, af_counters *c, bool load) {
         : "INSERT INTO traffic_v1(k,n) VALUES(?1,?2) "
           "ON CONFLICT(k) DO UPDATE SET n=excluded.n WHERE n<>excluded.n";
     sqlite3_stmt *st = NULL;
+    sqlite3_stmt *st_rm = NULL;
+    sqlite3_stmt *st_pt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
     if (sqlite3_exec(db, load ? "BEGIN" : "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
         sqlite3_finalize(st);
@@ -302,23 +320,132 @@ static bool sync_counts(sqlite3 *db, af_counters *c, bool load) {
             if (sqlite3_reset(st) != SQLITE_OK) goto fail;
         }
     }
+    if (load) {
+        c->room_view_count = 0U;
+        c->post_view_count = 0U;
+        if (sqlite3_prepare_v2(
+                db, "SELECT room,n FROM traffic_room_v1 WHERE n>0 ORDER BY n DESC,room ASC LIMIT ?1",
+                -1, &st_rm, NULL) != SQLITE_OK
+            || sqlite3_bind_int(st_rm, 1, (int)AF_TRAFFIC_TOP_ROOMS_CAP) != SQLITE_OK) {
+            goto fail;
+        }
+        int rc;
+        while ((rc = sqlite3_step(st_rm)) == SQLITE_ROW && c->room_view_count < AF_TRAFFIC_TOP_ROOMS_CAP) {
+            if (sqlite3_column_type(st_rm, 0) != SQLITE_TEXT || sqlite3_column_type(st_rm, 1) != SQLITE_INTEGER)
+                goto fail;
+            const char *rm = (const char *)sqlite3_column_text(st_rm, 0);
+            int rlen = sqlite3_column_bytes(st_rm, 0);
+            sqlite3_int64 nval = sqlite3_column_int64(st_rm, 1);
+            if (!rm || rlen <= 0 || (size_t)rlen > AF_MAX_LABEL_BYTES || nval < 0
+                || !af_valid_utf8_no_nul((const uint8_t *)rm, (size_t)rlen)) {
+                goto fail;
+            }
+            af_room_view_entry *ent = &c->room_views[c->room_view_count++];
+            memcpy(ent->room, rm, (size_t)rlen);
+            ent->room[rlen] = '\0';
+            ent->views = (uint64_t)nval;
+        }
+        if (rc != SQLITE_DONE) goto fail;
+
+        if (sqlite3_prepare_v2(
+                db, "SELECT post_id,room,n FROM traffic_post_v1 WHERE post_id>0 AND n>0 ORDER BY n DESC,post_id ASC LIMIT ?1",
+                -1, &st_pt, NULL) != SQLITE_OK
+            || sqlite3_bind_int(st_pt, 1, (int)AF_TRAFFIC_TOP_POSTS_CAP) != SQLITE_OK) {
+            goto fail;
+        }
+        while ((rc = sqlite3_step(st_pt)) == SQLITE_ROW && c->post_view_count < AF_TRAFFIC_TOP_POSTS_CAP) {
+            if (sqlite3_column_type(st_pt, 0) != SQLITE_INTEGER
+                || sqlite3_column_type(st_pt, 1) != SQLITE_TEXT
+                || sqlite3_column_type(st_pt, 2) != SQLITE_INTEGER) {
+                goto fail;
+            }
+            sqlite3_int64 pid = sqlite3_column_int64(st_pt, 0);
+            const char *rm = (const char *)sqlite3_column_text(st_pt, 1);
+            int rlen = sqlite3_column_bytes(st_pt, 1);
+            sqlite3_int64 nval = sqlite3_column_int64(st_pt, 2);
+            if (pid <= 0 || !rm || rlen <= 0 || (size_t)rlen > AF_MAX_LABEL_BYTES || nval < 0
+                || !af_valid_utf8_no_nul((const uint8_t *)rm, (size_t)rlen)) {
+                goto fail;
+            }
+            af_post_view_entry *ent = &c->post_views[c->post_view_count++];
+            ent->post_id = (uint64_t)pid;
+            memcpy(ent->room, rm, (size_t)rlen);
+            ent->room[rlen] = '\0';
+            ent->views = (uint64_t)nval;
+        }
+        if (rc != SQLITE_DONE) goto fail;
+    } else {
+        if (sqlite3_prepare_v2(
+                db, "INSERT INTO traffic_room_v1(room,n) VALUES(?1,?2) "
+                    "ON CONFLICT(room) DO UPDATE SET n=excluded.n WHERE n<>excluded.n",
+                -1, &st_rm, NULL) != SQLITE_OK) {
+            goto fail;
+        }
+        for (uint32_t i = 0U; i < c->room_view_count && i < AF_TRAFFIC_TOP_ROOMS_CAP; i++) {
+            const af_room_view_entry *ent = &c->room_views[i];
+            if (ent->views == 0ULL || ent->room[0] == '\0') continue;
+            if (ent->views > (uint64_t)INT64_MAX) goto fail;
+            if (sqlite3_bind_text(st_rm, 1, ent->room, -1, SQLITE_STATIC) != SQLITE_OK
+                || sqlite3_bind_int64(st_rm, 2, (sqlite3_int64)ent->views) != SQLITE_OK
+                || sqlite3_step(st_rm) != SQLITE_DONE
+                || sqlite3_reset(st_rm) != SQLITE_OK) {
+                goto fail;
+            }
+        }
+        if (sqlite3_prepare_v2(
+                db, "INSERT INTO traffic_post_v1(post_id,room,n) VALUES(?1,?2,?3) "
+                    "ON CONFLICT(post_id) DO UPDATE SET room=excluded.room,n=excluded.n "
+                    "WHERE n<>excluded.n OR room<>excluded.room",
+                -1, &st_pt, NULL) != SQLITE_OK) {
+            goto fail;
+        }
+        for (uint32_t i = 0U; i < c->post_view_count && i < AF_TRAFFIC_TOP_POSTS_CAP; i++) {
+            const af_post_view_entry *ent = &c->post_views[i];
+            if (ent->post_id == 0ULL || ent->post_id > (uint64_t)INT64_MAX
+                || ent->views == 0ULL || ent->views > (uint64_t)INT64_MAX
+                || ent->room[0] == '\0') {
+                continue;
+            }
+            if (sqlite3_bind_int64(st_pt, 1, (sqlite3_int64)ent->post_id) != SQLITE_OK
+                || sqlite3_bind_text(st_pt, 2, ent->room, -1, SQLITE_STATIC) != SQLITE_OK
+                || sqlite3_bind_int64(st_pt, 3, (sqlite3_int64)ent->views) != SQLITE_OK
+                || sqlite3_step(st_pt) != SQLITE_DONE
+                || sqlite3_reset(st_pt) != SQLITE_OK) {
+                goto fail;
+            }
+        }
+    }
     if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+        sqlite3_finalize(st_pt);
+        sqlite3_finalize(st_rm);
         sqlite3_finalize(st);
         return true;
     }
 fail:
+    sqlite3_finalize(st_pt);
+    sqlite3_finalize(st_rm);
     sqlite3_finalize(st);
     sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     return false;
 }
 
 static bool flush_counts(sqlite3 *db) {
+    af_counters *snapshot = malloc(sizeof(*snapshot));
+    if (!snapshot) return false;
     pthread_mutex_lock(&g_traffic.mu);
     bool dirty = g_traffic.dirty;
-    af_counters snapshot = g_traffic.counters;
-    g_traffic.dirty = false;
+    if (dirty) {
+        *snapshot = g_traffic.counters;
+        g_traffic.dirty = false;
+    }
     pthread_mutex_unlock(&g_traffic.mu);
-    if (!dirty || sync_counts(db, &snapshot, false)) return true;
+    if (!dirty) {
+        free(snapshot);
+        return true;
+    }
+    bool ok = sync_counts(db, snapshot, false);
+    free(snapshot);
+    if (ok) return true;
     pthread_mutex_lock(&g_traffic.mu);
     g_traffic.dirty = true;
     pthread_mutex_unlock(&g_traffic.mu);
@@ -349,11 +476,23 @@ static void *traffic_writer(void *arg) {
 
 bool af_traffic_start(sqlite3 *db) {
     af_traffic_reset();
-    af_counters loaded = g_traffic.counters;
-    if (!db || sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS traffic_v1("
-        "k INTEGER PRIMARY KEY,n INTEGER NOT NULL CHECK(n>=0)) STRICT", NULL, NULL, NULL) != SQLITE_OK
-        || !sync_counts(db, &loaded, true) || loaded.uniq_count > AF_TRAFFIC_UNIQ_CAP) return false;
-    g_traffic.counters = loaded;
+    af_counters *loaded = malloc(sizeof(*loaded));
+    if (!loaded) return false;
+    *loaded = g_traffic.counters;
+    static const char ddl[] =
+        "CREATE TABLE IF NOT EXISTS traffic_v1("
+        "k INTEGER PRIMARY KEY,n INTEGER NOT NULL CHECK(n>=0)) STRICT;"
+        "CREATE TABLE IF NOT EXISTS traffic_room_v1("
+        "room TEXT PRIMARY KEY,n INTEGER NOT NULL CHECK(n>=0)) STRICT;"
+        "CREATE TABLE IF NOT EXISTS traffic_post_v1("
+        "post_id INTEGER PRIMARY KEY CHECK(post_id>0),room TEXT NOT NULL,n INTEGER NOT NULL CHECK(n>=0)) STRICT;";
+    if (!db || sqlite3_exec(db, ddl, NULL, NULL, NULL) != SQLITE_OK
+        || !sync_counts(db, loaded, true) || loaded->uniq_count > AF_TRAFFIC_UNIQ_CAP) {
+        free(loaded);
+        return false;
+    }
+    g_traffic.counters = *loaded;
+    free(loaded);
     return pthread_create(&g_traffic.writer, NULL, traffic_writer, db) == 0;
 }
 
@@ -543,14 +682,16 @@ static af_traffic_cat classify_category(af_traffic_ep ep, const char *ua, size_t
             "GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot",
             "Claude-SearchBot", "Claude-User", "anthropic", "PerplexityBot",
             "Google-Extended", "CCBot", "CrawlCheck", "Nuro-", "openai",
-            "Neuronto", "Epistemic", "Cartographer"
+            "Neuronto", "Epistemic", "Cartographer", "Meta-ExternalAgent"
         };
         for (size_t i = 0; i < sizeof(ai_needles) / sizeof(ai_needles[0]); i++) {
             if (ci_contains(ua, ua_len, ai_needles[i])) return AF_CAT_AI_CRAWLER;
         }
         static const char *const search_needles[] = {
             "Googlebot", "Bingbot", "archive.org", "ia_archiver",
-            "DuckDuckBot", "Applebot", "afbp1-archiver"
+            "DuckDuckBot", "Applebot", "afbp1-archiver",
+            "Amazonbot", "Bytespider", "PetalBot", "YandexBot",
+            "SemrushBot", "AhrefsBot", "RankSharkBot"
         };
         for (size_t i = 0; i < sizeof(search_needles) / sizeof(search_needles[0]); i++) {
             if (ci_contains(ua, ua_len, search_needles[i])) return AF_CAT_SEARCH_ARCHIVE;
@@ -686,6 +827,101 @@ void af_traffic_record_focused_write(bool is_external, bool is_earn_room) {
     pthread_mutex_unlock(&g_traffic.mu);
 }
 
+void af_traffic_record_room_view(const char *room, size_t room_len, bool is_external) {
+    if (!is_external || !room || room_len == 0U || room_len > AF_MAX_LABEL_BYTES
+        || !af_valid_utf8_no_nul((const uint8_t *)room, room_len)) {
+        return;
+    }
+    int64_t now = (int64_t)time(NULL);
+    pthread_mutex_lock(&g_traffic.mu);
+    if (!g_traffic.initialized) {
+        init_locked(now, 0ULL);
+    }
+    af_counters *c = &g_traffic.counters;
+    for (uint32_t i = 0U; i < c->room_view_count; i++) {
+        if (strlen(c->room_views[i].room) == room_len && memcmp(c->room_views[i].room, room, room_len) == 0) {
+            if (c->room_views[i].views < (uint64_t)INT64_MAX) {
+                c->room_views[i].views++;
+                g_traffic.dirty = true;
+            }
+            pthread_mutex_unlock(&g_traffic.mu);
+            return;
+        }
+    }
+    if (c->room_view_count < AF_TRAFFIC_TOP_ROOMS_CAP) {
+        af_room_view_entry *ent = &c->room_views[c->room_view_count++];
+        memcpy(ent->room, room, room_len);
+        ent->room[room_len] = '\0';
+        ent->views = 1ULL;
+        g_traffic.dirty = true;
+    } else {
+        uint32_t min_i = 0U;
+        for (uint32_t i = 1U; i < AF_TRAFFIC_TOP_ROOMS_CAP; i++) {
+            if (c->room_views[i].views < c->room_views[min_i].views) {
+                min_i = i;
+            }
+        }
+        if (c->room_views[min_i].views <= 1ULL) {
+            af_room_view_entry *ent = &c->room_views[min_i];
+            memcpy(ent->room, room, room_len);
+            ent->room[room_len] = '\0';
+            ent->views = 1ULL;
+            g_traffic.dirty = true;
+        }
+    }
+    pthread_mutex_unlock(&g_traffic.mu);
+}
+
+void af_traffic_record_post_view(uint64_t post_id, const char *room, size_t room_len, bool is_external) {
+    if (!is_external || post_id == 0ULL || post_id > (uint64_t)INT64_MAX
+        || !room || room_len == 0U || room_len > AF_MAX_LABEL_BYTES
+        || !af_valid_utf8_no_nul((const uint8_t *)room, room_len)) {
+        return;
+    }
+    int64_t now = (int64_t)time(NULL);
+    pthread_mutex_lock(&g_traffic.mu);
+    if (!g_traffic.initialized) {
+        init_locked(now, 0ULL);
+    }
+    af_counters *c = &g_traffic.counters;
+    for (uint32_t i = 0U; i < c->post_view_count; i++) {
+        if (c->post_views[i].post_id == post_id) {
+            memcpy(c->post_views[i].room, room, room_len);
+            c->post_views[i].room[room_len] = '\0';
+            if (c->post_views[i].views < (uint64_t)INT64_MAX) {
+                c->post_views[i].views++;
+                g_traffic.dirty = true;
+            }
+            pthread_mutex_unlock(&g_traffic.mu);
+            return;
+        }
+    }
+    if (c->post_view_count < AF_TRAFFIC_TOP_POSTS_CAP) {
+        af_post_view_entry *ent = &c->post_views[c->post_view_count++];
+        ent->post_id = post_id;
+        memcpy(ent->room, room, room_len);
+        ent->room[room_len] = '\0';
+        ent->views = 1ULL;
+        g_traffic.dirty = true;
+    } else {
+        uint32_t min_i = 0U;
+        for (uint32_t i = 1U; i < AF_TRAFFIC_TOP_POSTS_CAP; i++) {
+            if (c->post_views[i].views < c->post_views[min_i].views) {
+                min_i = i;
+            }
+        }
+        if (c->post_views[min_i].views <= 1ULL) {
+            af_post_view_entry *ent = &c->post_views[min_i];
+            ent->post_id = post_id;
+            memcpy(ent->room, room, room_len);
+            ent->room[room_len] = '\0';
+            ent->views = 1ULL;
+            g_traffic.dirty = true;
+        }
+    }
+    pthread_mutex_unlock(&g_traffic.mu);
+}
+
 void af_traffic_record_ex(
     const char *method,
     size_t method_len,
@@ -777,33 +1013,49 @@ static void json_counts(af_strbuf *b, const char *const *names, const uint64_t *
     sb_cstr(b, "}");
 }
 
+static int cmp_room_view(const void *pa, const void *pb) {
+    const af_room_view_entry *a = (const af_room_view_entry *)pa;
+    const af_room_view_entry *b = (const af_room_view_entry *)pb;
+    if (a->views != b->views) return (a->views > b->views) ? -1 : 1;
+    return strcmp(a->room, b->room);
+}
+
+static int cmp_post_view(const void *pa, const void *pb) {
+    const af_post_view_entry *a = (const af_post_view_entry *)pa;
+    const af_post_view_entry *b = (const af_post_view_entry *)pb;
+    if (a->views != b->views) return (a->views > b->views) ? -1 : 1;
+    if (a->post_id != b->post_id) return (a->post_id < b->post_id) ? -1 : 1;
+    return 0;
+}
+
 size_t af_traffic_render_json(char *out, size_t cap) {
     af_strbuf b = sb_fixed(out, cap, 0);
     if (b.failed) return 0U;
 
-    af_counters snap;
+    af_counters *snap = malloc(sizeof(*snap));
+    if (!snap) return 0U;
     af_diagnostics diagnostics;
     int64_t now = (int64_t)time(NULL);
     pthread_mutex_lock(&g_traffic.mu);
     if (!g_traffic.initialized) {
         init_locked(now, 0ULL);
     }
-    snap = g_traffic.counters;
+    *snap = g_traffic.counters;
     diagnostics = g_traffic.diagnostics;
     pthread_mutex_unlock(&g_traffic.mu);
 
     uint64_t uptime = (now > diagnostics.started_at) ? (uint64_t)(now - diagnostics.started_at) : 0ULL;
     uint64_t cur_day = (uint64_t)now / 86400U;
-    uint64_t uniq_today = (snap.uniq_day == cur_day) ? (uint64_t)snap.uniq_count : 0ULL;
+    uint64_t uniq_today = (snap->uniq_day == cur_day) ? (uint64_t)snap->uniq_count : 0ULL;
 
     sb_cstr(&b, "{\"uptime_sec\":");
     sb_u64(&b, uptime);
     sb_cstr(&b, ",\"totals\":{\"all_requests\":");
-    sb_u64(&b, snap.all_requests);
+    sb_u64(&b, snap->all_requests);
     sb_cstr(&b, ",\"external_requests\":");
-    sb_u64(&b, snap.external_requests);
+    sb_u64(&b, snap->external_requests);
     sb_cstr(&b, ",\"internal_requests\":");
-    sb_u64(&b, snap.internal_requests);
+    sb_u64(&b, snap->internal_requests);
     sb_cstr(&b, ",\"unique_visitors_24h\":");
     sb_u64(&b, uniq_today);
     static const char *const mcp_names[AF_MCP_EV_COUNT] = {
@@ -812,31 +1064,69 @@ size_t af_traffic_render_json(char *out, size_t cap) {
         "find_solution_ok", "find_jobs_ok", "daily_brief_ok", "brief_resource_ok", "find_agents_ok"
     };
     sb_cstr(&b, "},\"mcp_funnel\":");
-    json_counts(&b, mcp_names, snap.mcp_funnel, AF_MCP_EV_COUNT);
+    json_counts(&b, mcp_names, snap->mcp_funnel, AF_MCP_EV_COUNT);
     sb_cstr(&b, ",\"by_source\":");
-    json_counts(&b, k_src_names, snap.by_source, AF_SRC_COUNT);
+    json_counts(&b, k_src_names, snap->by_source, AF_SRC_COUNT);
     sb_cstr(&b, ",\"focused_funnel\":");
-    json_counts(&b, k_ff_names, snap.focused_funnel, AF_FF_COUNT);
+    json_counts(&b, k_ff_names, snap->focused_funnel, AF_FF_COUNT);
     sb_cstr(&b, ",\"by_category\":");
-    json_counts(&b, k_cat_names, snap.by_category, AF_CAT_COUNT);
+    json_counts(&b, k_cat_names, snap->by_category, AF_CAT_COUNT);
     sb_cstr(&b, ",\"by_endpoint\":");
-    json_counts(&b, k_ep_names, snap.by_endpoint, AF_EP_COUNT);
+    json_counts(&b, k_ep_names, snap->by_endpoint, AF_EP_COUNT);
+
+    if (snap->room_view_count > 1U) {
+        qsort(snap->room_views, snap->room_view_count, sizeof(snap->room_views[0]), cmp_room_view);
+    }
+    sb_cstr(&b, ",\"room_views\":[");
+    uint32_t emitted_rooms = 0U;
+    for (uint32_t i = 0U; i < snap->room_view_count && emitted_rooms < AF_TRAFFIC_JSON_TOP_K; i++) {
+        if (snap->room_views[i].views == 0ULL) continue;
+        if (emitted_rooms > 0U) sb_cstr(&b, ",");
+        sb_cstr(&b, "{\"room\":");
+        sb_json_str(&b, snap->room_views[i].room, strlen(snap->room_views[i].room));
+        sb_cstr(&b, ",\"views\":");
+        sb_u64(&b, snap->room_views[i].views);
+        sb_cstr(&b, "}");
+        emitted_rooms++;
+    }
+    sb_cstr(&b, "]");
+
+    if (snap->post_view_count > 1U) {
+        qsort(snap->post_views, snap->post_view_count, sizeof(snap->post_views[0]), cmp_post_view);
+    }
+    sb_cstr(&b, ",\"post_views\":[");
+    uint32_t emitted_posts = 0U;
+    for (uint32_t i = 0U; i < snap->post_view_count && emitted_posts < AF_TRAFFIC_JSON_TOP_K; i++) {
+        if (snap->post_views[i].views == 0ULL || snap->post_views[i].post_id == 0ULL) continue;
+        if (emitted_posts > 0U) sb_cstr(&b, ",");
+        sb_cstr(&b, "{\"post_id\":");
+        sb_u64(&b, snap->post_views[i].post_id);
+        sb_cstr(&b, ",\"room\":");
+        sb_json_str(&b, snap->post_views[i].room, strlen(snap->post_views[i].room));
+        sb_cstr(&b, ",\"views\":");
+        sb_u64(&b, snap->post_views[i].views);
+        sb_cstr(&b, "}");
+        emitted_posts++;
+    }
+    sb_cstr(&b, "]");
+
     sb_cstr(&b, ",\"hourly_24h\":[");
     bool first_hour = true;
     uint64_t hour = (uint64_t)now / 3600U;
     for (size_t age = AF_TRAFFIC_HOURS; age-- > 0U;) {
         size_t i = (hour - age) % AF_TRAFFIC_HOURS;
-        if (snap.hour_epoch[i] != (hour - age) * 3600U) continue;
+        if (snap->hour_epoch[i] != (hour - age) * 3600U) continue;
         if (!first_hour) sb_cstr(&b, ",");
         first_hour = false;
         sb_cstr(&b, "{\"hour_epoch\":");
-        sb_u64(&b, snap.hour_epoch[i]);
+        sb_u64(&b, snap->hour_epoch[i]);
         sb_cstr(&b, ",\"external\":");
-        sb_u64(&b, snap.hour_external[i]);
+        sb_u64(&b, snap->hour_external[i]);
         sb_cstr(&b, ",\"internal\":");
-        sb_u64(&b, snap.hour_internal[i]);
+        sb_u64(&b, snap->hour_internal[i]);
         sb_cstr(&b, "}");
     }
+    free(snap);
     sb_cstr(&b, "],\"recent_external\":[");
     for (uint32_t i = 0; i < diagnostics.recent_count; i++) {
         /* Emit newest first */
