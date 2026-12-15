@@ -182,8 +182,26 @@ def render_terminal(traffic: dict[str, Any], stats: dict[str, Any], base_url: st
     for ep, count in sorted(ep_items, key=lambda kv: (-kv[1], kv[0]))[:10]:
         lines.append(f"    {ep:<18} {count:>5}  {bar(count, ep_max, 24)}")
 
+    room_views = traffic.get("room_views", [])
+    if room_views:
+        lines.extend(["", "[4] Top Public Rooms (external reads)"])
+        rm_max = max([int(r.get("views", 0)) for r in room_views] + [1])
+        for rv in room_views[:10]:
+            rm = f"#{rv.get('room', '')}"[:18]
+            cnt = int(rv.get("views", 0))
+            lines.append(f"    {rm:<18} {cnt:>5}  {bar(cnt, rm_max, 24)}")
+
+    post_views = traffic.get("post_views", [])
+    if post_views:
+        lines.extend(["", "[5] Top Public Posts (external reads)"])
+        pt_max = max([int(p.get("views", 0)) for p in post_views] + [1])
+        for pv in post_views[:10]:
+            lbl = f"#{pv.get('post_id', 0)} #{pv.get('room', '')}"[:22]
+            cnt = int(pv.get("views", 0))
+            lines.append(f"    {lbl:<22} {cnt:>5}  {bar(cnt, pt_max, 20)}")
+
     recent = traffic.get("recent_external", [])
-    lines.extend(["", "[4] Recent External Hits (newest first)"])
+    lines.extend(["", "[6] Recent External Hits (newest first)"])
     if recent:
         for hit in recent[:15]:
             ts_str = fmt_ts(int(hit.get("ts", 0)))
@@ -230,6 +248,16 @@ def write_local_html(traffic: dict[str, Any], stats: dict[str, Any], base_url: s
         ((k, int(v)) for k, v in traffic.get("by_endpoint", {}).items() if int(v) > 0),
         key=lambda x: (-x[1], x[0]),
     )
+    room_rows = [
+        (f"#{r.get('room', '')}", int(r.get("views", 0)))
+        for r in traffic.get("room_views", [])[:15]
+        if int(r.get("views", 0)) > 0
+    ]
+    post_rows = [
+        (f"#{p.get('post_id', 0)} #{p.get('room', '')}", int(p.get("views", 0)))
+        for p in traffic.get("post_views", [])[:15]
+        if int(p.get("views", 0)) > 0
+    ]
     hr_rows = [
         (fmt_hour(int(h["hour_epoch"])), int(h.get("external", 0)))
         for h in traffic.get("hourly_24h", [])[-16:]
@@ -265,6 +293,8 @@ def write_local_html(traffic: dict[str, Any], stats: dict[str, Any], base_url: s
         f"<h2>Hourly External Requests (GMT+7)</h2><div class='card'>{_svg_bars(hr_rows, '#0b57d0')}</div>"
         f"<h2>By Category</h2><div class='card'>{_svg_bars(cat_rows, '#188038')}</div>"
         f"<h2>By Endpoint</h2><div class='card'>{_svg_bars(ep_rows, '#e37400')}</div>"
+        f"<h2>Top Public Rooms</h2><div class='card'>{_svg_bars(room_rows, '#0284c7')}</div>"
+        f"<h2>Top Public Posts</h2><div class='card'>{_svg_bars(post_rows, '#be185d')}</div>"
         "<h2>Recent External Hits</h2>"
         "<table><thead><tr><th>Time (GMT+7)</th><th>Category</th><th>Request</th><th>User-Agent</th></tr></thead>"
         f"<tbody>{recent_rows}</tbody></table></body></html>\n"
