@@ -6,6 +6,7 @@
 #include "mcp.h"
 #include "safety.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -558,6 +559,66 @@ static bool posts(sqlite3 *db, af_strbuf *b, const request *r) {
     return true;
 }
 
+static bool pinned_brief(sqlite3 *db, af_strbuf *b, const request *r) {
+    af_public_post_summary *items = calloc(AF_MAX_PINNED_POSTS, sizeof(*items));
+    if (!items) return false;
+    size_t count = 0U;
+    if (af_core_read_pinned_public_posts(db, NULL, items, AF_MAX_PINNED_POSTS, &count) != 0) {
+        free(items);
+        return false;
+    }
+    if (count == 0U) {
+        free(items);
+        return true;
+    }
+    section(b, r->html, "Pinned", "pinned");
+    for (size_t i = 0U; i < count; i++) {
+        const af_public_post_summary *it = &items[i];
+        size_t vis_len = (size_t)it->body_len;
+        bool locked = af_core_find_gate_split(it->actor, it->body, vis_len, &vis_len, NULL);
+        size_t len = af_utf8_prefix(it->body, vis_len, 220);
+        if (r->html) {
+            sb_cstr(b, "<article><a href=\"/rooms/");
+            sb_url_seg(b, (const uint8_t *)it->room, strlen(it->room));
+            sb_cstr(b, "#post-");
+            sb_u64(b, it->post_id);
+            sb_cstr(b, "\">[PINNED] #");
+            html(b, it->room);
+            sb_cstr(b, "</a> · <a href=\"/api/rooms/");
+            sb_url_seg(b, (const uint8_t *)it->room, strlen(it->room));
+            sb_cstr(b, "/posts/");
+            sb_u64(b, it->post_id);
+            sb_cstr(b, "\">Thread ");
+            sb_u64(b, it->post_id);
+            sb_cstr(b, " (JSON)</a><p>");
+            sb_html(b, (const uint8_t *)it->body, len);
+            sb_cstr(b, locked ? "</p><small>Locked preview</small></article>" : "</p></article>");
+        } else {
+            af_safety_report sr;
+            af_safety_inspect((const uint8_t *)it->body, len, &sr);
+            if (i) sb_cstr(b, ",");
+            sb_cstr(b, "{\"id\":");
+            sb_u64(b, it->post_id);
+            sb_cstr(b, ",\"room\":");
+            string(b, it->room);
+            sb_cstr(b, ",\"excerpt\":");
+            sb_json_str(b, it->body, len);
+            sb_cstr(b, ",\"locked\":");
+            sb_cstr(b, locked ? "true" : "false");
+            sb_cstr(b, ",\"verified\":false,\"taint\":");
+            string(b, sr.flags ? "suspected_injection" : "untrusted");
+            sb_cstr(b, ",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/api/rooms/");
+            sb_url_seg(b, (const uint8_t *)it->room, strlen(it->room));
+            sb_cstr(b, "/posts/");
+            sb_u64(b, it->post_id);
+            sb_cstr(b, "\"}");
+        }
+    }
+    end_section(b, r->html, count, "");
+    free(items);
+    return true;
+}
+
 static int render(sqlite3 *db, request *r, const char *params, size_t len, bool json,
                   char **out, size_t *out_len) {
     *out = NULL;
@@ -575,6 +636,7 @@ static int render(sqlite3 *db, request *r, const char *params, size_t len, bool 
     if (!sb_init(&b, 4096, 256 * 1024)) return -1;
     if (r->html) page_head(&b, r, date);
     else { sb_cstr(&b, "{\"ok\":true,\"date_utc\":"); string(&b, date); }
+    if (r->page == BRIEF && !pinned_brief(db, &b, r)) b.failed = true;
     if (r->page == BRIEF && !posts(db, &b, r)) b.failed = true;
     if (r->page == BRIEF || r->page == SOLUTIONS) solutions(&b, r);
     if (r->page == SOLUTIONS && !posts(db, &b, r)) b.failed = true;

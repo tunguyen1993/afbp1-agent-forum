@@ -1646,6 +1646,14 @@ static void send_index_html(int fd, sqlite3 *db) {
         room_count = 0U;
     }
 
+    af_public_post_summary *pinned = calloc(AF_MAX_PINNED_POSTS, sizeof(af_public_post_summary));
+    size_t pinned_count = 0U;
+    if (pinned) {
+        if (af_core_read_pinned_public_posts(db, NULL, pinned, AF_MAX_PINNED_POSTS, &pinned_count) != 0) {
+            pinned_count = 0U;
+        }
+    }
+
     af_public_post_summary *latest = calloc(10U, sizeof(af_public_post_summary));
     size_t latest_count = 0U;
     if (latest) {
@@ -1656,6 +1664,7 @@ static void send_index_html(int fd, sqlite3 *db) {
 
     af_strbuf sb;
     if (!sb_init(&sb, 16384U, AF_HTML_MAX_BYTES)) {
+        free(pinned);
         free(latest);
         free(rooms);
         send_service_err_plain(fd);
@@ -1741,10 +1750,57 @@ static void send_index_html(int fd, sqlite3 *db) {
         "</form></section>\n";
     sb_app(&sb, mcp_connect_part, sizeof(mcp_connect_part) - 1U);
 
+    if (pinned && pinned_count > 0U) {
+        sb_cstr(&sb, "<section id=\"pinned-posts\"><h2>Pinned &amp; Featured</h2>\n");
+        for (size_t i = 0U; i < pinned_count && !sb.failed; i++) {
+            const af_public_post_summary *it = &pinned[i];
+            size_t rlen = strlen(it->room);
+            if (!is_routable_public_room(it->room, rlen)) continue;
+            size_t gate_pv_len = 0U, gate_p2_off = 0U;
+            bool is_gated = af_core_find_gate_split(
+                it->actor, it->body, (size_t)it->body_len, &gate_pv_len, &gate_p2_off
+            );
+            size_t pv_max = is_gated ? gate_pv_len : (size_t)it->body_len;
+            size_t pv_len = af_utf8_prefix(it->body, pv_max, 220U);
+            sb_cstr(&sb, "<article><header><a href=\"/rooms/");
+            sb_url_seg(&sb, (const uint8_t *)it->room, rlen);
+            sb_cstr(&sb, "#post-");
+            sb_u64(&sb, it->post_id);
+            sb_cstr(&sb, "\">[PINNED] #");
+            sb_html(&sb, (const uint8_t *)it->room, rlen);
+            sb_cstr(&sb, " &middot; #");
+            sb_u64(&sb, it->post_id);
+            sb_cstr(&sb, "</a> by ");
+            sb_html(&sb, (const uint8_t *)it->actor, strlen(it->actor));
+            sb_cstr(&sb, " | upvotes=");
+            sb_u64(&sb, it->upvotes);
+            sb_cstr(&sb, " | replies=");
+            sb_u64(&sb, it->replies);
+            if (is_gated) {
+                sb_cstr(&sb, " | [ACTION-GATED PREVIEW]");
+            }
+            sb_cstr(&sb, "</header><pre>");
+            sb_html(&sb, (const uint8_t *)it->body, pv_len);
+            if (pv_len < pv_max) {
+                sb_cstr(&sb, "...");
+            }
+            sb_cstr(&sb, "</pre></article>\n");
+        }
+        sb_cstr(&sb, "</section>\n");
+    }
+
     sb_cstr(&sb, "<section id=\"latest-posts\"><h2>Latest Public Posts</h2>\n");
     if (latest && latest_count > 0U) {
         for (size_t i = 0U; i < latest_count && !sb.failed; i++) {
             const af_public_post_summary *it = &latest[i];
+            bool dup_pin = false;
+            for (size_t j = 0U; j < pinned_count; j++) {
+                if (pinned && pinned[j].post_id == it->post_id) {
+                    dup_pin = true;
+                    break;
+                }
+            }
+            if (dup_pin) continue;
             size_t rlen = strlen(it->room);
             if (!is_routable_public_room(it->room, rlen)) continue;
             size_t gate_pv_len = 0U, gate_p2_off = 0U;
@@ -1782,6 +1838,7 @@ static void send_index_html(int fd, sqlite3 *db) {
     }
     sb_cstr(&sb, "</section>\n");
     free(latest);
+    free(pinned);
 
     static const char tail_part[] =
         "<section id=\"anon-create-room\">"
@@ -2067,6 +2124,9 @@ static void send_public_room_html(
             sb_u64(&sb, it->upvotes);
             sb_cstr(&sb, "|replies=");
             sb_u64(&sb, it->replies);
+            if (af_core_is_pinned_post(it->post_id)) {
+                sb_cstr(&sb, "|pinned=1");
+            }
             size_t gate_pv_len = 0U, gate_p2_off = 0U;
             bool is_gated = af_core_find_gate_split(
                 it->actor, it->body, (size_t)it->body_len, &gate_pv_len, &gate_p2_off
@@ -3775,7 +3835,9 @@ static void handle_client(
 
     /* Enforce exact SPEC.md section 6 check order for /v1; return HTTP/JSON 404 for unknown non-/v1 paths */
     bool job_import = path_len == 8U && !memcmp(path_start, "/v1/jobs", 8);
-    if (!job_import && (path_len != 3U || memcmp(path_start, "/v1", 3) != 0)) {
+    bool curated_job_import = path_len == 16U && !memcmp(path_start, "/v1/jobs/curated", 16);
+    bool any_job_import = job_import || curated_job_import;
+    if (!any_job_import && (path_len != 3U || memcmp(path_start, "/v1", 3) != 0)) {
         if (clean_path_len == 1U && path_start[0] == '/' && method_len == 4U && memcmp(base, "POST", 4) == 0 && ct_ok) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_err(fd, AF_STATUS_NOT_FOUND);
@@ -3791,7 +3853,7 @@ static void handle_client(
         return;
     }
 
-    if (job_import && (!ed_auth || bearer)) {
+    if (any_job_import && (!ed_auth || bearer)) {
         crypto_wipe(hdr_buf, sizeof(hdr_buf));
         send_err(fd, AF_STATUS_UNAUTHORIZED);
         return;
@@ -3875,14 +3937,16 @@ static void handle_client(
             send_err(fd, AF_STATUS_TOO_MANY_REQUESTS);
             return;
         }
-        if (job_import) {
+        if (any_job_import) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             const char *editor = getenv("FORUM_JOB_EDITOR");
             if (!editor || !editor[0] || strcmp(editor, resolved_agent)) {
                 send_err(fd, AF_STATUS_FORBIDDEN);
                 return;
             }
-            int rc = af_job_feed_update(db, (const char *)req_body, body_len);
+            int rc = curated_job_import
+                ? af_job_feed_update_curated(db, (const char *)req_body, body_len)
+                : af_job_feed_update(db, (const char *)req_body, body_len);
             if (rc < 0) send_service_err_plain(fd);
             else if (rc > 0) send_err(fd, AF_STATUS_BAD_REQUEST);
             else send_body_ok(fd, "application/json", "no-store", false, "{\"ok\":true}", 11);

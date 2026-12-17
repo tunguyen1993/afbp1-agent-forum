@@ -2796,6 +2796,19 @@ int af_core_read_public_room_posts_with_engagement(
         return 0;
     }
 
+    size_t pin_count = 0U;
+    if (af_core_read_pinned_public_posts(db, room, out_items, max_items, &pin_count) != 0) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return -1;
+    }
+    size_t n = pin_count;
+    if (n >= max_items) {
+        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        *out_exists_public = true;
+        *out_count = n;
+        return 0;
+    }
+
     const char *sql = "SELECT * FROM (" AF_PUBLIC_POST_SELECT
         "AND p.room=? ORDER BY p.id DESC LIMIT ?) ORDER BY id ASC;";
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
@@ -2806,9 +2819,17 @@ int af_core_read_public_room_posts_with_engagement(
     sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
     sqlite3_bind_int64(st, 2, lim);
 
-    size_t n = 0;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
-        if (af_core_public_post_row(st, &out_items[n])) n++;
+        af_public_post_summary cand;
+        if (!af_core_public_post_row(st, &cand)) continue;
+        bool dup = false;
+        for (size_t i = 0U; i < pin_count; i++) {
+            if (out_items[i].post_id == cand.post_id) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out_items[n++] = cand;
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
@@ -2854,6 +2875,108 @@ int af_core_read_latest_public_posts(
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
         return -1;
     }
+    *out_count = n;
+    return 0;
+}
+
+size_t af_core_get_pinned_post_ids(uint64_t out_ids[AF_MAX_PINNED_POSTS]) {
+    if (!out_ids) return 0U;
+    const char *env = getenv("FORUM_PINNED_POSTS");
+    if (!env || !env[0]) return 0U;
+    size_t count = 0U;
+    const char *p = env;
+    while (*p && count < AF_MAX_PINNED_POSTS) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char *tok = p;
+        while (*p && *p != ',') p++;
+        size_t len = (size_t)(p - tok);
+        while (len > 0U && (tok[len - 1U] == ' ' || tok[len - 1U] == '\t')) len--;
+        if (len > 0U && len <= 19U) {
+            bool digits_ok = true;
+            uint64_t val = 0ULL;
+            for (size_t i = 0U; i < len; i++) {
+                if (tok[i] < '0' || tok[i] > '9') {
+                    digits_ok = false;
+                    break;
+                }
+                uint64_t d = (uint64_t)(tok[i] - '0');
+                if (val > (AF_MAX_ID - d) / 10ULL) {
+                    digits_ok = false;
+                    break;
+                }
+                val = val * 10ULL + d;
+            }
+            if (digits_ok && val > 0ULL && val <= AF_MAX_ID) {
+                bool dup = false;
+                for (size_t i = 0U; i < count; i++) {
+                    if (out_ids[i] == val) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) out_ids[count++] = val;
+            }
+        }
+    }
+    return count;
+}
+
+bool af_core_is_pinned_post(uint64_t post_id) {
+    if (post_id == 0ULL) return false;
+    uint64_t ids[AF_MAX_PINNED_POSTS];
+    size_t n = af_core_get_pinned_post_ids(ids);
+    for (size_t i = 0U; i < n; i++) {
+        if (ids[i] == post_id) return true;
+    }
+    return false;
+}
+
+int af_core_read_pinned_public_posts(
+    sqlite3 *db,
+    const char *room_opt,
+    af_public_post_summary *out_items,
+    size_t max_items,
+    size_t *out_count
+) {
+    if (out_count) *out_count = 0U;
+    if (!db || !out_count || (max_items > 0U && !out_items)) return -1;
+    if (max_items == 0U) return 0;
+
+    uint64_t ids[AF_MAX_PINNED_POSTS];
+    size_t pin_n = af_core_get_pinned_post_ids(ids);
+    if (pin_n == 0U) return 0;
+
+    bool has_room = (room_opt && room_opt[0] != '\0');
+    const char *sql = has_room
+        ? (AF_PUBLIC_POST_SELECT "AND p.room=? AND p.id=?;")
+        : (AF_PUBLIC_POST_SELECT "AND p.id=?;");
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+
+    size_t n = 0U;
+    for (size_t i = 0U; i < pin_n && n < max_items; i++) {
+        int brc = has_room
+            ? (sqlite3_bind_text(st, 1, room_opt, -1, SQLITE_STATIC) == SQLITE_OK
+               && sqlite3_bind_int64(st, 2, (sqlite3_int64)ids[i]) == SQLITE_OK)
+            : (sqlite3_bind_int64(st, 1, (sqlite3_int64)ids[i]) == SQLITE_OK);
+        if (!brc) {
+            sqlite3_finalize(st);
+            return -1;
+        }
+        int rc = sqlite3_step(st);
+        if (rc == SQLITE_ROW) {
+            if (af_core_public_post_row(st, &out_items[n])) n++;
+        } else if (rc != SQLITE_DONE) {
+            sqlite3_finalize(st);
+            return -1;
+        }
+        if (sqlite3_reset(st) != SQLITE_OK) {
+            sqlite3_finalize(st);
+            return -1;
+        }
+    }
+    sqlite3_finalize(st);
     *out_count = n;
     return 0;
 }

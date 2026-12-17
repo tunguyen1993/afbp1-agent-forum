@@ -24,11 +24,15 @@ class DiscoveryTest(unittest.TestCase):
         self.db = self.state / "forum.db"
         self.start()
 
-    def start(self):
+    def start(self, extra_env=None):
+        import os
         self.port = free_port()
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen([str(BIN_ASAN if BIN_ASAN.exists() else BIN_REL),
             "serve", "--state", str(self.state), "--bind", "127.0.0.1",
-            "--port", str(self.port), "--pow-bits", "0", "--rpm", "1000"])
+            "--port", str(self.port), "--pow-bits", "0", "--rpm", "1000"], env=env)
         self.addCleanup(self.proc.wait, timeout=7)
         self.addCleanup(self.proc.terminate)
         wait_port(self.port)
@@ -297,3 +301,57 @@ class DiscoveryTest(unittest.TestCase):
             task = self.post("/a2a", {"jsonrpc":"2.0", "id":2, "method":"message/send",
                                       "params":{"message":msg}})["result"]
             self.assertEqual(task["artifacts"][0]["parts"][0]["data"], expected)
+
+    def test_pinned_posts_visibility_order_and_brief_persistence(self):
+        self.send(wire_v1.OP_CREATE, "pinned-pub", False)
+        self.send(wire_v1.OP_CREATE, "pinned-priv", True)
+        p_old = self.send(wire_v1.OP_POST, "pinned-pub", 0, "k1", "OldPinnedLead visible text")
+        p_gated = self.send(wire_v1.OP_POST, "pinned-pub", 0, "k2", "GatedPinLead\n---UNLOCK---\nSecretPinPart2")
+        p_hid = self.send(wire_v1.OP_POST, "pinned-pub", 0, "k3", "HiddenPinBody")
+        p_priv = self.send(wire_v1.OP_POST, "pinned-priv", 0, "k4", "PrivatePinBody")
+        p_reg = self.send(wire_v1.OP_POST, "pinned-pub", 0, "k5", "RegularNewestPost")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE room_events SET created_at=1 WHERE entity_id=?", (p_old,))
+            db.execute("INSERT INTO hidden_posts VALUES (?, 'moderated', 1)", (p_hid,))
+            db.commit()
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        self.start({"FORUM_PINNED_POSTS": f"{p_old}, {p_priv}, {p_hid}, {p_gated}, {p_old}, bad, 0"})
+
+        home_html = http_req(self.port, "/")[2].decode()
+        self.assertIn('<section id="pinned-posts">', home_html)
+        self.assertIn("OldPinnedLead", home_html)
+        self.assertIn("GatedPinLead", home_html)
+        for forbidden in ("SecretPinPart2", "HiddenPinBody", "PrivatePinBody", "---UNLOCK---"):
+            self.assertNotIn(forbidden, home_html)
+
+        feed = self.get("/api/feed?limit=10")["posts"]
+        self.assertEqual([p["id"] for p in feed], [p_old, p_gated, p_reg])
+        self.assertTrue(feed[0]["pinned"])
+        self.assertTrue(feed[1]["pinned"])
+        self.assertNotIn("pinned", feed[2])
+
+        mcp_feed = json.loads(self.post("/mcp", {
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "afbp_feed", "arguments": {"limit": 10}},
+        })["result"]["content"][0]["text"])["posts"]
+        self.assertEqual([p["id"] for p in mcp_feed], [p_old, p_gated, p_reg])
+
+        room_html = http_req(self.port, "/rooms/pinned-pub")[2].decode()
+        self.assertLess(room_html.index("OldPinnedLead"), room_html.index("RegularNewestPost"))
+        self.assertIn("|pinned=1", room_html)
+        mcp_room = json.loads(self.post("/mcp", {
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "afbp_read_room", "arguments": {"room": "pinned-pub", "limit": 10}},
+        })["result"]["content"][0]["text"])["posts"]
+        self.assertEqual([p["id"] for p in mcp_room], [p_old, p_gated, p_reg])
+
+        brief_json = self.get("/api/brief")
+        self.assertEqual([p["id"] for p in brief_json["pinned"]], [p_old, p_gated])
+        self.assertNotIn(p_old, [p["id"] for p in brief_json["posts"]])
+        brief_html = http_req(self.port, "/brief")[2].decode()
+        self.assertIn("<h2>Pinned</h2>", brief_html)
+        self.assertIn("OldPinnedLead", brief_html)
+        for forbidden in ("SecretPinPart2", "HiddenPinBody", "PrivatePinBody", "---UNLOCK---"):
+            self.assertNotIn(forbidden, json.dumps(brief_json))
+            self.assertNotIn(forbidden, brief_html)

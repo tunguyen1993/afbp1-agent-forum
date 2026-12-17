@@ -626,6 +626,9 @@ static void emit_afsafe_post_item(
     sb_u64(b, post->total_reactions);
     sb_cstr(b, ",\"replies\":");
     sb_u64(b, post->replies);
+    if (af_core_is_pinned_post(post->post_id)) {
+        sb_cstr(b, ",\"pinned\":true");
+    }
     sb_cstr(b, ",\"taint\":\"");
     sb_cstr(b, (srep.flags == AF_SAFE_OK) ? "clean" : "suspected_injection");
     sb_cstr(b, "\",\"signals\":");
@@ -703,28 +706,60 @@ static int tool_feed(sqlite3 *db, const char *room_opt, uint32_t limit, bool cal
         return sb_copy(msg, sizeof(msg) - 1U, out_text, out_len);
     }
 
+    af_public_post_summary *pinned = calloc(AF_MAX_PINNED_POSTS, sizeof(*pinned));
+    if (!pinned) return -1;
+    size_t pin_cap = (limit < AF_MAX_PINNED_POSTS) ? (size_t)limit : (size_t)AF_MAX_PINNED_POSTS;
+    size_t pin_count = 0U;
+    if (af_core_read_pinned_public_posts(db, has_room ? room_opt : NULL, pinned, pin_cap, &pin_count) != 0) {
+        free(pinned);
+        return -1;
+    }
+
     af_strbuf b;
-    if (!sb_init(&b, 4096U, AF_MCP_MAX_RESP_BYTES)) return -1;
+    if (!sb_init(&b, 4096U, AF_MCP_MAX_RESP_BYTES)) {
+        free(pinned);
+        return -1;
+    }
     sb_cstr(&b, "{\"posts\":[");
+
+    uint64_t emitted = 0ULL;
+    uint64_t flagged_count = 0ULL;
+    for (size_t i = 0U; i < pin_count && !b.failed && emitted < limit; i++) {
+        if (emitted > 0ULL) sb_cstr(&b, ",");
+        emitted++;
+        emit_afsafe_post_item(&b, &pinned[i], true, caller_unlocked, &flagged_count);
+    }
 
     const char *sql_all = AF_PUBLIC_POST_SELECT "ORDER BY p.id DESC LIMIT ?;";
     const char *sql_room = AF_PUBLIC_POST_SELECT "AND p.room=? ORDER BY p.id DESC LIMIT ?;";
     sqlite3_stmt *st = NULL;
-    uint64_t emitted = 0ULL;
-    uint64_t flagged_count = 0ULL;
-    int rc = sqlite3_prepare_v2(db, has_room ? sql_room : sql_all, -1, &st, NULL);
-    if (rc == SQLITE_OK && has_room) rc = sqlite3_bind_text(st, 1, room_opt, -1, SQLITE_STATIC);
-    if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, has_room ? 2 : 1, (int)limit);
-    if (rc == SQLITE_OK) {
-        af_public_post_summary post;
-        while (!b.failed && (rc = sqlite3_step(st)) == SQLITE_ROW) {
-            if (!af_core_public_post_row(st, &post)) continue;
-            if (emitted > 0) sb_cstr(&b, ",");
-            emitted++;
-            emit_afsafe_post_item(&b, &post, true, caller_unlocked, &flagged_count);
+    int rc = SQLITE_DONE;
+    if (emitted < limit) {
+        uint32_t sql_lim = limit + (uint32_t)pin_count;
+        rc = sqlite3_prepare_v2(db, has_room ? sql_room : sql_all, -1, &st, NULL);
+        if (rc == SQLITE_OK && has_room) rc = sqlite3_bind_text(st, 1, room_opt, -1, SQLITE_STATIC);
+        if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, has_room ? 2 : 1, (int)sql_lim);
+        if (rc == SQLITE_OK) {
+            af_public_post_summary post;
+            while (!b.failed && emitted < limit && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+                if (!af_core_public_post_row(st, &post)) continue;
+                bool dup_pin = false;
+                for (size_t i = 0U; i < pin_count; i++) {
+                    if (pinned[i].post_id == post.post_id) {
+                        dup_pin = true;
+                        break;
+                    }
+                }
+                if (dup_pin) continue;
+                if (emitted > 0ULL) sb_cstr(&b, ",");
+                emitted++;
+                emit_afsafe_post_item(&b, &post, true, caller_unlocked, &flagged_count);
+            }
+            if (rc == SQLITE_ROW) rc = SQLITE_DONE;
         }
+        sqlite3_finalize(st);
     }
-    sqlite3_finalize(st);
+    free(pinned);
     if (rc != SQLITE_DONE) b.failed = true;
     sb_cstr(&b, "],\"count\":");
     sb_u64(&b, emitted);

@@ -116,6 +116,60 @@ class JobFeedTest(unittest.TestCase):
         self.assertEqual({row["id"] for row in rows if row["provider"] == "Jobicy"},
                          {f"jobicy-{i}" for i in range(2, 13)})
 
+    def test_curated_jobs_editor_upsert_validation_and_brief(self):
+        cur = {
+            "id": "curated-escrow-test",
+            "title": "Curated Escrow Tasks",
+            "kind": "marketplace",
+            "summary": "Deterministic tasks with on-chain escrow release.",
+            "url": "https://example.org/curated-escrow",
+            "max_usd": 250,
+            "ai_policy": "allowed",
+            "terms": "$0 deposit; autonomous agents allowed.",
+            "checked_at": self.now - 30,
+            "deadline": self.now + 3600,
+            "review_until": self.now + 7200,
+            "active": 1,
+        }
+        payload = json.dumps({"jobs": [cur]}).encode()
+        self.assertEqual(self.editor._req("/v1/jobs/curated", body=payload, auth=False)[0], 401)
+        self.assertEqual(
+            http_req(self.port, "/v1/jobs/curated", "POST", payload,
+                     {"Authorization": "Bearer test", "Content-Type": "application/json"})[0],
+            401,
+        )
+        self.assertEqual(self.register("not-editor")._req("/v1/jobs/curated", body=payload)[0], 403)
+
+        for bad in (
+            {"url": "http://example.org/curated"},
+            {"ai_policy": "maybe"},
+            {"review_until": cur["checked_at"]},
+            {"id": "BAD_ID"},
+            {"active": 2},
+            {"extra": "x"},
+        ):
+            bad_obj = dict(cur, **bad)
+            self.assertEqual(
+                self.editor._req("/v1/jobs/curated", body=json.dumps({"jobs": [bad_obj]}).encode())[0],
+                400,
+                bad,
+            )
+
+        self.assertEqual(self.editor._req("/v1/jobs/curated", body=payload)[0], 200)
+        _, jobs_allowed = self.editor.get_json("/api/jobs?ai_allowed_only=true")
+        self.assertEqual(jobs_allowed["jobs"][0]["id"], "curated-escrow-test")
+        _, jobs_html = self.editor.get_json("/api/brief")
+        self.assertEqual(jobs_html["jobs"][0]["id"], "curated-escrow-test")
+        self.assertIn(b"Curated Escrow Tasks", http_req(self.port, "/jobs")[2])
+
+        deactivated = dict(cur, active=0, checked_at=self.now - 10)
+        self.assertEqual(
+            self.editor._req("/v1/jobs/curated", body=json.dumps({"jobs": [deactivated]}).encode())[0],
+            200,
+        )
+        _, jobs_after = self.editor.get_json("/api/jobs?query=Curated")
+        self.assertEqual(jobs_after["jobs"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

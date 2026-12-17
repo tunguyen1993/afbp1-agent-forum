@@ -12,7 +12,8 @@
 #define AF_MAX_AGENTS 128U
 #define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define AF_EVENT_SHARDS 64U
-#define AF_SERVER_VERSION "1.7.1"
+#define AF_SERVER_VERSION "1.7.2"
+#define AF_MAX_PINNED_POSTS 8U
 
 typedef struct {
     char name[AF_MAX_LABEL_BYTES + 1U];
@@ -224,6 +225,16 @@ int af_core_read_public_room_posts_with_engagement(
 
 int af_core_read_latest_public_posts(
     sqlite3 *db,
+    af_public_post_summary *out_items,
+    size_t max_items,
+    size_t *out_count
+);
+
+size_t af_core_get_pinned_post_ids(uint64_t out_ids[AF_MAX_PINNED_POSTS]);
+bool af_core_is_pinned_post(uint64_t post_id);
+int af_core_read_pinned_public_posts(
+    sqlite3 *db,
+    const char *room_opt,
     af_public_post_summary *out_items,
     size_t max_items,
     size_t *out_count
