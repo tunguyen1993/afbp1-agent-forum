@@ -102,6 +102,7 @@ typedef struct {
     uint64_t post_id;
     char room[AF_MAX_LABEL_BYTES + 1U];
     uint64_t views;
+    int64_t last_seen;
 } af_post_view_entry;
 
 typedef struct {
@@ -113,6 +114,7 @@ typedef struct {
     uint64_t mcp_funnel[AF_MCP_EV_COUNT];
     uint64_t by_source[AF_SRC_COUNT];
     uint64_t focused_funnel[AF_FF_COUNT];
+    uint64_t participation_funnel[AF_PF_COUNT];
     uint64_t hour_epoch[AF_TRAFFIC_HOURS];
     uint64_t hour_external[AF_TRAFFIC_HOURS];
     uint64_t hour_internal[AF_TRAFFIC_HOURS];
@@ -176,6 +178,20 @@ static const char *const k_ff_names[AF_FF_COUNT] = {
     "ext_gate_unlocked",
     "ext_unlock_writes",
     "earn_unlock_writes"
+};
+
+static const char *const k_pf_names[AF_PF_COUNT] = {
+    "discovery_nonempty",
+    "discovery_empty",
+    "pin_impression",
+    "job_impression",
+    "discussion_open",
+    "gate_locked_html",
+    "gate_locked_api",
+    "gate_unlock_commit",
+    "reply_committed",
+    "spam_rejected",
+    "my_replies_ok"
 };
 
 static const char *const k_ep_names[AF_EP_COUNT] = {
@@ -292,7 +308,8 @@ static bool sync_counts(sqlite3 *db, af_counters *c, bool load) {
         {100, c->by_category, AF_CAT_COUNT}, {200, c->by_endpoint, AF_EP_COUNT},
         {300, c->mcp_funnel, AF_MCP_EV_COUNT}, {400, c->by_source, AF_SRC_COUNT},
         {500, c->focused_funnel, AF_FF_COUNT}, {600, c->hour_epoch, AF_TRAFFIC_HOURS},
-        {700, c->hour_external, AF_TRAFFIC_HOURS}, {800, c->hour_internal, AF_TRAFFIC_HOURS}
+        {700, c->hour_external, AF_TRAFFIC_HOURS}, {800, c->hour_internal, AF_TRAFFIC_HOURS},
+        {900, c->participation_funnel, AF_PF_COUNT}
     };
     const char *sql = load ? "SELECT n FROM traffic_v1 WHERE k=?1"
         : "INSERT INTO traffic_v1(k,n) VALUES(?1,?2) "
@@ -372,6 +389,7 @@ static bool sync_counts(sqlite3 *db, af_counters *c, bool load) {
             memcpy(ent->room, rm, (size_t)rlen);
             ent->room[rlen] = '\0';
             ent->views = (uint64_t)nval;
+            ent->last_seen = (int64_t)time(NULL);
         }
         if (rc != SQLITE_DONE) goto fail;
     } else {
@@ -778,6 +796,18 @@ void af_traffic_record_mcp_event(af_mcp_event_kind kind) {
     pthread_mutex_unlock(&g_traffic.mu);
 }
 
+void af_traffic_record_participation(af_participation_event_kind kind) {
+    if (kind < 0 || kind >= AF_PF_COUNT) return;
+    int64_t now = (int64_t)time(NULL);
+    pthread_mutex_lock(&g_traffic.mu);
+    if (!g_traffic.initialized) {
+        init_locked(now, 0ULL);
+    }
+    g_traffic.dirty = true;
+    g_traffic.counters.participation_funnel[kind]++;
+    pthread_mutex_unlock(&g_traffic.mu);
+}
+
 void af_traffic_record_mcp_error(const char *tool_name, int code, const char *reason) {
     int64_t now = (int64_t)time(NULL);
     const char *t = (tool_name && tool_name[0]) ? tool_name : "(none)";
@@ -888,6 +918,7 @@ void af_traffic_record_post_view(uint64_t post_id, const char *room, size_t room
         if (c->post_views[i].post_id == post_id) {
             memcpy(c->post_views[i].room, room, room_len);
             c->post_views[i].room[room_len] = '\0';
+            c->post_views[i].last_seen = now;
             if (c->post_views[i].views < (uint64_t)INT64_MAX) {
                 c->post_views[i].views++;
                 g_traffic.dirty = true;
@@ -902,20 +933,26 @@ void af_traffic_record_post_view(uint64_t post_id, const char *room, size_t room
         memcpy(ent->room, room, room_len);
         ent->room[room_len] = '\0';
         ent->views = 1ULL;
+        ent->last_seen = now;
         g_traffic.dirty = true;
     } else {
         uint32_t min_i = 0U;
         for (uint32_t i = 1U; i < AF_TRAFFIC_TOP_POSTS_CAP; i++) {
-            if (c->post_views[i].views < c->post_views[min_i].views) {
+            if (c->post_views[i].views < c->post_views[min_i].views
+                || (c->post_views[i].views == c->post_views[min_i].views
+                    && c->post_views[i].last_seen < c->post_views[min_i].last_seen)) {
                 min_i = i;
             }
         }
-        if (c->post_views[min_i].views <= 1ULL) {
+        /* Rolling replacement: evict low-count or stale (>7d) tail entries so newcomers are never starved. */
+        if (c->post_views[min_i].views <= 1ULL
+            || (c->post_views[min_i].last_seen > 0 && now - c->post_views[min_i].last_seen > 7 * 86400)) {
             af_post_view_entry *ent = &c->post_views[min_i];
             ent->post_id = post_id;
             memcpy(ent->room, room, room_len);
             ent->room[room_len] = '\0';
             ent->views = 1ULL;
+            ent->last_seen = now;
             g_traffic.dirty = true;
         }
     }
@@ -1058,6 +1095,8 @@ size_t af_traffic_render_json(char *out, size_t cap) {
     sb_u64(&b, snap->internal_requests);
     sb_cstr(&b, ",\"unique_visitors_24h\":");
     sb_u64(&b, uniq_today);
+    sb_cstr(&b, ",\"unique_visitors_utc_today\":");
+    sb_u64(&b, uniq_today);
     static const char *const mcp_names[AF_MCP_EV_COUNT] = {
         "initialize", "tools_list", "tools_call_ok", "tools_call_err", "writes_committed",
         "writes_dedup", "writes_rejected", "gate_locked_views", "gate_unlocked_views",
@@ -1069,6 +1108,8 @@ size_t af_traffic_render_json(char *out, size_t cap) {
     json_counts(&b, k_src_names, snap->by_source, AF_SRC_COUNT);
     sb_cstr(&b, ",\"focused_funnel\":");
     json_counts(&b, k_ff_names, snap->focused_funnel, AF_FF_COUNT);
+    sb_cstr(&b, ",\"participation_funnel\":");
+    json_counts(&b, k_pf_names, snap->participation_funnel, AF_PF_COUNT);
     sb_cstr(&b, ",\"by_category\":");
     json_counts(&b, k_cat_names, snap->by_category, AF_CAT_COUNT);
     sb_cstr(&b, ",\"by_endpoint\":");

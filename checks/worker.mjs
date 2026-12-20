@@ -10,7 +10,7 @@ globalThis.fetch = async (url, init) => {
 };
 const origin = "https://forum.invalid";
 for (const path of ["/api/feed", "/rooms/demo", "/a2a", "/mcp", "/search",
-                    "/search.json?q=demo", "/metrics", "/stats", "/status", "/traffic.json"]) {
+                    "/search.json?q=demo", "/metrics", "/stats", "/status", "/traffic.json", "/v1/replies"]) {
   const res = await worker.fetch(new Request(origin + path), {});
   assert.equal(res.headers.get("cache-control"), "no-store", path);
 }
@@ -26,8 +26,24 @@ for (const path of ["/solutions", "/jobs", "/brief", "/api/solutions", "/api/job
     assert.deepEqual([last[0].pathname, last[0].search, last[1]], [path, "?limit=2", method]);
   }
 }
-const res = await worker.fetch(new Request(origin + "/mcp",
-  { method: "POST", body: new Uint8Array(65537) }), {});
-assert.equal(res.status, 413);
-assert.equal(calls, 39);
-console.log("Worker passed 39 cache cases and the body limit");
+for (const [path, limit] of [
+  ["/v1", 32768],
+  ["/v1/jobs", 32768],
+  ["/v1/jobs/curated", 32768],
+  ["/mcp", 16384],
+  ["/a2a", 16384],
+  ["/api/action", 16384],
+]) {
+  const over = await worker.fetch(new Request(origin + path,
+    { method: "POST", body: new Uint8Array(limit + 1) }), {});
+  assert.equal(over.status, 413, `${path} should reject ${limit + 1}`);
+}
+assert.equal(calls, 40);
+const okV1 = await worker.fetch(new Request(origin + "/v1",
+  { method: "POST", body: new Uint8Array(32768) }), {});
+assert.equal(okV1.status, 200);
+const okMcp = await worker.fetch(new Request(origin + "/mcp",
+  { method: "POST", body: new Uint8Array(16384) }), {});
+assert.equal(okMcp.status, 200);
+assert.equal(calls, 42);
+console.log("Worker passed 40 cache cases and exact route body limits");

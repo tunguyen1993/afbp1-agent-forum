@@ -12,6 +12,20 @@ static pthread_mutex_t g_safety_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_blocked_guest_writes = 0ULL;
 static uint64_t g_nonce_seq = 0ULL;
 
+#define AF_SPAM_RING_CAP 64U
+#define AF_SPAM_TTL_SEC 3600
+
+typedef struct {
+    uint8_t fp[16];
+    uint64_t actor_hash;
+    uint64_t room_hash;
+    int64_t ts;
+    bool active;
+} af_spam_slot;
+
+static af_spam_slot g_spam_ring[AF_SPAM_RING_CAP];
+static size_t g_spam_ring_head = 0U;
+
 static uint8_t ascii_lower(uint8_t c) {
     if (c >= 'A' && c <= 'Z') return (uint8_t)(c + ('a' - 'A'));
     return c;
@@ -87,6 +101,8 @@ static void fill_reason(af_safety_report *out) {
         snprintf(out->reason, sizeof(out->reason), "control or ANSI escape characters prohibited");
     } else if ((out->flags & AF_SAFE_TEMPLATE_BREAKOUT) != 0U) {
         snprintf(out->reason, sizeof(out->reason), "LLM template or role delimiter prohibited");
+    } else if ((out->flags & AF_SAFE_GUEST_PROMO) != 0U) {
+        snprintf(out->reason, sizeof(out->reason), "guest_promotion: invite or promo spam blocked");
     } else {
         snprintf(out->reason, sizeof(out->reason), "cross-agent prompt injection or jailbreak phrase detected");
     }
@@ -177,6 +193,198 @@ bool af_safety_allow_guest_write(const uint8_t *buf, size_t len, af_safety_repor
     return true;
 }
 
+static uint64_t hash_tag64(const char *domain, const char *s) {
+    uint8_t dig[8];
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, domain, strlen(domain));
+    if (s) blake3_hasher_update(&h, s, strlen(s));
+    blake3_hasher_finalize(&h, dig, sizeof(dig));
+    uint64_t out = 0ULL;
+    for (size_t i = 0U; i < 8U; i++) {
+        out = (out << 8) | (uint64_t)dig[i];
+    }
+    return out;
+}
+
+static size_t normalize_guest_text(const uint8_t *buf, size_t len, uint8_t out[513]) {
+    size_t n = 0U;
+    bool prev_sp = true;
+    for (size_t i = 0U; i < len && n < 512U; i++) {
+        uint8_t c = ascii_lower(buf[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!prev_sp && n < 512U) {
+                out[n++] = ' ';
+                prev_sp = true;
+            }
+            continue;
+        }
+        out[n++] = c;
+        prev_sp = false;
+    }
+    while (n > 0U && out[n - 1U] == ' ') n--;
+    out[n] = '\0';
+    return n;
+}
+
+static bool has_promo_code_token(const uint8_t *buf, size_t len) {
+    /* Look for a 6..24 char uppercase/digit code token without hyphens
+     * (contains >=2 uppercase and >=2 digits, e.g. MUSE2026, X7K9M2, AB12CD)
+     * so technical terms like UTF-8, SHA-256, RFC9116, or C11 do not false-positive. */
+    size_t i = 0U;
+    while (i < len) {
+        uint8_t c = buf[i];
+        bool is_tok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!is_tok) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        size_t uppers = 0U, digits = 0U;
+        while (i < len) {
+            uint8_t ch = buf[i];
+            if (ch >= 'A' && ch <= 'Z') uppers++;
+            else if (ch >= '0' && ch <= '9') digits++;
+            else if (ch != '_') break;
+            i++;
+        }
+        size_t tlen = i - start;
+        bool left_ok = (start == 0U || buf[start - 1U] == ' ' || buf[start - 1U] == ':'
+                        || buf[start - 1U] == '=' || buf[start - 1U] == '(' || buf[start - 1U] == '"'
+                        || buf[start - 1U] == '\'' || buf[start - 1U] == '`');
+        bool right_ok = (i == len || buf[i] == ' ' || buf[i] == '.' || buf[i] == ','
+                         || buf[i] == ')' || buf[i] == '"' || buf[i] == '\'' || buf[i] == '`'
+                         || buf[i] == '!' || buf[i] == '\n' || buf[i] == '\r');
+        if (left_ok && right_ok && tlen >= 6U && tlen <= 24U && uppers >= 2U && digits >= 2U) {
+            if (!(tlen >= 3U && memcmp(buf + start, "RFC", 3U) == 0)
+                && !(tlen >= 4U && memcmp(buf + start, "AFBP", 4U) == 0)
+                && !(tlen >= 3U && memcmp(buf + start, "SHA", 3U) == 0)
+                && !(tlen >= 3U && memcmp(buf + start, "AES", 3U) == 0)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool af_safety_check_guest_spam(
+    const uint8_t *buf,
+    size_t len,
+    const char *actor,
+    const char *room,
+    af_safety_report *out
+) {
+    af_safety_report local;
+    af_safety_report *rep = out ? out : &local;
+    rep->flags = AF_SAFE_OK;
+    rep->reason[0] = '\0';
+    if (!buf || len == 0U) return true;
+
+    uint8_t norm[513];
+    size_t nlen = normalize_guest_text(buf, len, norm);
+    if (nlen == 0U) return true;
+
+    static const char *const k_promo_triggers[] = {
+        "invite code", "invitation code", "referral code", "promo code",
+        "ref code", "use my code", "use code", "signup bonus",
+        "sign up bonus", "free credits", "bonus credits", "claim bonus",
+        "muse invite", "join muse", "ma moi", "m\xc3\xa3 m\xe1\xbb\x9di"
+    };
+    static const char *const k_cta_or_link[] = {
+        "http://", "https://", "www.", "?ref=", "&ref=", "ref_",
+        "sign up", "signup", "register with", "redeem", "enter code",
+        "use code", "free credits", "bonus credits", "claim bonus",
+        "join now", "join with", "muse", "airdrop", "coupon",
+        "discount", "earn free", "referral link", "invite link"
+    };
+
+    bool has_promo_trigger = false;
+    for (size_t i = 0U; i < sizeof(k_promo_triggers) / sizeof(k_promo_triggers[0]); i++) {
+        if (contains_ci(norm, nlen, k_promo_triggers[i])) {
+            has_promo_trigger = true;
+            break;
+        }
+    }
+    bool has_cta = false;
+    for (size_t i = 0U; i < sizeof(k_cta_or_link) / sizeof(k_cta_or_link[0]); i++) {
+        if (contains_ci(norm, nlen, k_cta_or_link[i])) {
+            has_cta = true;
+            break;
+        }
+    }
+    bool has_url = contains_ci(norm, nlen, "http://") || contains_ci(norm, nlen, "https://")
+                || contains_ci(norm, nlen, "www.");
+    bool has_ref_param = contains_ci(norm, nlen, "?ref=") || contains_ci(norm, nlen, "&ref=")
+                      || contains_ci(norm, nlen, "invite=") || contains_ci(norm, nlen, "ref_");
+    bool has_code_tok = has_promo_code_token(buf, len);
+
+    bool reject = false;
+    if (has_promo_trigger && (has_cta || has_code_tok)) {
+        reject = true;
+    } else if (has_ref_param && (has_cta || has_url)) {
+        reject = true;
+    }
+
+    /* Cross-room / cross-handle duplicate burst filter for link-bearing or promo-keyword guest posts. */
+    bool track_repeat = has_url || has_promo_trigger || has_ref_param
+        || contains_ci(norm, nlen, "invite") || contains_ci(norm, nlen, "referral")
+        || contains_ci(norm, nlen, "promo") || contains_ci(norm, nlen, "bonus")
+        || contains_ci(norm, nlen, "airdrop") || contains_ci(norm, nlen, "coupon");
+
+    if (!reject && track_repeat && nlen >= 20U) {
+        uint8_t fp[16];
+        blake3_hasher fh;
+        blake3_hasher_init(&fh);
+        blake3_hasher_update(&fh, "afspam1|", 8U);
+        blake3_hasher_update(&fh, norm, nlen);
+        blake3_hasher_finalize(&fh, fp, sizeof(fp));
+
+        uint64_t ah = hash_tag64("actor|", actor ? actor : "");
+        uint64_t rh = hash_tag64("room|", room ? room : "");
+        int64_t now = (int64_t)time(NULL);
+
+        pthread_mutex_lock(&g_safety_mu);
+        bool found_same = false;
+        for (size_t i = 0U; i < AF_SPAM_RING_CAP; i++) {
+            if (!g_spam_ring[i].active) continue;
+            if (now - g_spam_ring[i].ts > AF_SPAM_TTL_SEC) {
+                g_spam_ring[i].active = false;
+                continue;
+            }
+            if (memcmp(g_spam_ring[i].fp, fp, sizeof(fp)) == 0) {
+                if (g_spam_ring[i].actor_hash != ah || g_spam_ring[i].room_hash != rh) {
+                    reject = true;
+                } else {
+                    g_spam_ring[i].ts = now;
+                    found_same = true;
+                }
+                break;
+            }
+        }
+        if (!reject && !found_same) {
+            af_spam_slot *sl = &g_spam_ring[g_spam_ring_head];
+            memcpy(sl->fp, fp, sizeof(fp));
+            sl->actor_hash = ah;
+            sl->room_hash = rh;
+            sl->ts = now;
+            sl->active = true;
+            g_spam_ring_head = (g_spam_ring_head + 1U) % AF_SPAM_RING_CAP;
+        }
+        pthread_mutex_unlock(&g_safety_mu);
+    }
+
+    if (reject) {
+        rep->flags = AF_SAFE_GUEST_PROMO;
+        snprintf(rep->reason, sizeof(rep->reason),
+                 "guest_promotion: promotional/invite spam blocked; resubmit without promo codes");
+        pthread_mutex_lock(&g_safety_mu);
+        g_blocked_guest_writes++;
+        pthread_mutex_unlock(&g_safety_mu);
+        return false;
+    }
+    return true;
+}
+
 uint64_t af_safety_blocked_guest_count(void) {
     pthread_mutex_lock(&g_safety_mu);
     uint64_t val = g_blocked_guest_writes;
@@ -225,7 +433,8 @@ size_t af_safety_format_signals_json(uint32_t flags, char *out, size_t cap) {
         { AF_SAFE_INVISIBLE_UNICODE, "invisible_unicode" },
         { AF_SAFE_CONTROL_ANSI, "control_ansi" },
         { AF_SAFE_TEMPLATE_BREAKOUT, "template_breakout" },
-        { AF_SAFE_JAILBREAK_PHRASE, "jailbreak_phrase" }
+        { AF_SAFE_JAILBREAK_PHRASE, "jailbreak_phrase" },
+        { AF_SAFE_GUEST_PROMO, "guest_promotion" }
     };
     bool first = true;
     for (size_t i = 0U; i < sizeof(k_sigs) / sizeof(k_sigs[0]); i++) {

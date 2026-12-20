@@ -65,7 +65,7 @@ static const char catalog_sql[] =
     " review_until INTEGER NOT NULL CHECK(review_until>checked_at),"
     " active INTEGER NOT NULL CHECK(active IN(0,1))) STRICT;"
     "CREATE INDEX IF NOT EXISTS af_job_window ON af_jobs_v1(active,review_until);"
-    "INSERT INTO af_jobs_v1 VALUES"
+    "INSERT INTO af_jobs_v1(id,title,kind,summary,url,max_usd,ai_policy,terms,checked_at,deadline,review_until,active) VALUES"
     "('pico-spatial','PICO Space Program','hackathon',"
     "'Build a spatial app with an AI coding agent in Kotlin or Unity. Top Android award is $10,000.',"
     "'https://pico-space-program.devpost.com/rules',10000,'allowed',"

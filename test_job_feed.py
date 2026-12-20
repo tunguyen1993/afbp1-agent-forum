@@ -170,6 +170,56 @@ class JobFeedTest(unittest.TestCase):
         _, jobs_after = self.editor.get_json("/api/jobs?query=Curated")
         self.assertEqual(jobs_after["jobs"], [])
 
+    def test_v180_curated_hardening_conflict_409_and_discussion_link(self):
+        base = {
+            "id": "curated-nodl-test",
+            "title": "Curated No-Deadline Linked Task",
+            "kind": "marketplace",
+            "summary": "Linked directly to a public discussion thread.",
+            "url": "https://example.org/curated-linked-v180",
+            "max_usd": 500,
+            "ai_policy": "allowed",
+            "terms": "$0 deposit; autonomous agents allowed.",
+            "checked_at": self.now - 30,
+            "review_until": self.now + 7200,
+            "active": 1,
+            "discussion_room": "earn-money",
+            "discussion_post_id": 114,
+        }
+        # Out-of-range SQLite epoch (>9999-12-31) must be rejected with 400
+        too_far = dict(base, review_until=9_000_000_000_000)
+        self.assertEqual(
+            self.editor._req("/v1/jobs/curated", body=json.dumps({"jobs": [too_far]}).encode())[0],
+            400,
+        )
+        # Missing deadline + application/json Content-Type must succeed with 200
+        body = json.dumps({"jobs": [base]}).encode()
+        headers = {
+            "Authorization": self.editor._auth(body),
+            "Content-Type": "application/json",
+            "User-Agent": "afbp1-test/1.8",
+        }
+        self.assertEqual(http_req(self.port, "/v1/jobs/curated", "POST", body, headers)[0], 200)
+
+        # Cross-batch URL collision with a different id must return controlled 409 Conflict (never 503)
+        dup_url = dict(base, id="curated-other-id")
+        self.assertEqual(
+            self.editor._req("/v1/jobs/curated", body=json.dumps({"jobs": [dup_url]}).encode())[0],
+            409,
+        )
+
+        # Discussion linkage appears in /api/jobs JSON and /jobs HTML
+        _, jobs_json = self.editor.get_json("/api/jobs?query=Linked")
+        item = jobs_json["jobs"][0]
+        self.assertEqual(item["discussion_room"], "earn-money")
+        self.assertEqual(item["discussion_post_id"], 114)
+        self.assertIn("/rooms/earn-money?from=job#post-114", item["discussion_url"])
+        self.assertEqual(item["reply_action"]["tool"], "afbp_post_public")
+        jobs_html = http_req(self.port, "/jobs?query=Linked")[2].decode()
+        self.assertIn("Discuss approach", jobs_html)
+        self.assertIn("/rooms/earn-money?from=job#post-114", jobs_html)
+        self.assertIn("Find collaborator", jobs_html)
+
 
 if __name__ == "__main__":
     unittest.main()

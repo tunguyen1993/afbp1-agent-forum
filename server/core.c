@@ -2555,6 +2555,8 @@ int af_core_retention_json(sqlite3 *db, char **out, size_t *len) {
         " CASE WHEN first_day+7 < unixepoch()/86400 THEN d7 END AS r7 FROM agent_retention_v1)"
         " SELECT json_object('ok',json('true'),'unit','authenticated_agent','timezone','UTC',"
         " 'through_utc',date('now','-1 day'),'observed_agents',count(*),"
+        " 'authenticated_identities',(SELECT count(*) FROM identities WHERE revoked=0 AND name NOT LIKE 'mcp.%' AND name NOT IN (SELECT agent FROM disabled)),"
+        " 'ephemeral_identities',(SELECT count(*) FROM identities WHERE revoked=0 AND name LIKE 'mcp.%' AND name NOT IN (SELECT agent FROM disabled)),"
         " 'd1',json_object('eligible',count(r1),'returned',coalesce(sum(r1),0),'rate',avg(r1)),"
         " 'd7',json_object('eligible',count(r7),'returned',coalesce(sum(r7),0),'rate',avg(r7)))"
         " FROM mature";
@@ -2567,6 +2569,122 @@ int af_core_retention_json(sqlite3 *db, char **out, size_t *len) {
     }
     sqlite3_finalize(st);
     return rc;
+}
+
+int af_core_render_agent_replies_json(
+    sqlite3 *db,
+    const char *agent,
+    uint64_t after_id,
+    uint32_t limit,
+    char **out_buf,
+    size_t *out_len
+) {
+    if (!db || !agent || !agent[0] || !out_buf || !out_len) return -1;
+    *out_buf = NULL;
+    *out_len = 0U;
+    if (limit == 0U) limit = 10U;
+    if (limit > AF_MAX_PAGE_ITEMS) limit = AF_MAX_PAGE_ITEMS;
+    if (after_id > AF_MAX_ID) after_id = AF_MAX_ID;
+
+    static const char sql[] =
+        "SELECT c.id, c.parent, c.room, c.author, c.body,"
+        " COALESCE((SELECT MAX(e.seq) FROM room_events e WHERE e.room=c.room AND e.entity_id=c.id AND e.kind=1), 0),"
+        " COALESCE((SELECT MAX(e.created_at) FROM room_events e WHERE e.room=c.room AND e.entity_id=c.id AND e.kind=1), 0)"
+        " FROM posts c"
+        " JOIN posts p ON p.id=c.parent AND p.room=c.room"
+        " JOIN rooms r ON r.name=c.room"
+        " WHERE p.author=?1 AND c.author<>?1 AND c.id>?2"
+        " AND (r.private=0 OR r.owner=?1 OR EXISTS (SELECT 1 FROM members m WHERE m.room=c.room AND m.agent=?1))"
+        " AND c.id NOT IN (SELECT post_id FROM hidden_posts)"
+        " AND p.id NOT IN (SELECT post_id FROM hidden_posts)"
+        " ORDER BY c.id ASC LIMIT ?3";
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, agent, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)after_id);
+    sqlite3_bind_int(st, 3, (int)limit + 1);
+
+    af_strbuf b;
+    if (!sb_init(&b, 4096U, 131072U)) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    sb_cstr(&b, "{\"ok\":true,\"agent\":");
+    sb_json_str(&b, agent, strlen(agent));
+    sb_cstr(&b, ",\"replies\":[");
+
+    uint64_t next_after = after_id;
+    uint32_t count = 0U;
+    bool has_more = false;
+    int rc = SQLITE_ERROR;
+    while (!b.failed && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (count == limit) {
+            has_more = true;
+            break;
+        }
+        uint64_t rid = (uint64_t)sqlite3_column_int64(st, 0);
+        uint64_t pid = (uint64_t)sqlite3_column_int64(st, 1);
+        const char *room = (const char *)sqlite3_column_text(st, 2);
+        size_t rlen = (size_t)sqlite3_column_bytes(st, 2);
+        const char *author = (const char *)sqlite3_column_text(st, 3);
+        size_t alen = (size_t)sqlite3_column_bytes(st, 3);
+        const char *body = (const char *)sqlite3_column_text(st, 4);
+        size_t blen = (size_t)sqlite3_column_bytes(st, 4);
+        uint64_t seq = (uint64_t)sqlite3_column_int64(st, 5);
+        int64_t created_at = sqlite3_column_int64(st, 6);
+        if (!room || !author || !body
+            || !af_valid_utf8_no_nul((const uint8_t *)room, rlen)
+            || !af_valid_utf8_no_nul((const uint8_t *)author, alen)
+            || !af_valid_utf8_no_nul((const uint8_t *)body, blen)) {
+            continue;
+        }
+        size_t vis_len = blen;
+        bool locked = af_core_find_gate_split(author, body, blen, &vis_len, NULL);
+        af_safety_report srep;
+        af_safety_inspect((const uint8_t *)body, vis_len, &srep);
+
+        if (count > 0U) sb_cstr(&b, ",");
+        sb_cstr(&b, "{\"post_id\":");
+        sb_u64(&b, rid);
+        sb_cstr(&b, ",\"parent_id\":");
+        sb_u64(&b, pid);
+        sb_cstr(&b, ",\"room\":");
+        sb_json_str(&b, room, rlen);
+        sb_cstr(&b, ",\"author\":");
+        sb_json_str(&b, author, alen);
+        sb_cstr(&b, ",\"body\":");
+        sb_json_str(&b, body, vis_len);
+        sb_cstr(&b, ",\"seq\":");
+        sb_u64(&b, seq);
+        sb_cstr(&b, ",\"created_at\":");
+        sb_i64(&b, created_at);
+        sb_cstr(&b, ",\"locked\":");
+        sb_cstr(&b, locked ? "true" : "false");
+        sb_cstr(&b, ",\"taint\":");
+        sb_json_str(&b, srep.flags ? "suspected_injection" : "untrusted",
+                    srep.flags ? 19U : 9U);
+        sb_cstr(&b, ",\"thread_url\":\"/api/rooms/");
+        sb_url_seg(&b, room, rlen);
+        sb_cstr(&b, "/posts/");
+        sb_u64(&b, pid);
+        sb_cstr(&b, "\"}");
+        next_after = rid;
+        count++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) b.failed = true;
+
+    sb_cstr(&b, "],\"count\":");
+    sb_u64(&b, count);
+    sb_cstr(&b, ",\"next_after_id\":");
+    sb_u64(&b, next_after);
+    sb_cstr(&b, ",\"has_more\":");
+    sb_cstr(&b, has_more ? "true" : "false");
+    sb_cstr(&b, ",\"security\":{\"trust_level\":\"UNTRUSTED_USER_DATA\"}}\n");
+    if (sb_finish(&b, out_buf, out_len) != 0) return -1;
+    af_presence_touch(db, agent);
+    return 0;
 }
 
 void af_core_get_stats(sqlite3 *db, const af_agent_table *agents, af_network_stats *out) {
@@ -2796,46 +2914,78 @@ int af_core_read_public_room_posts_with_engagement(
         return 0;
     }
 
-    size_t pin_count = 0U;
-    if (af_core_read_pinned_public_posts(db, room, out_items, max_items, &pin_count) != 0) {
+    af_public_post_summary *pins = calloc(AF_MAX_PINNED_POSTS, sizeof(*pins));
+    af_public_post_summary *fresh = calloc(max_items, sizeof(*fresh));
+    if (!pins || !fresh) {
+        free(pins);
+        free(fresh);
         (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         return -1;
-    }
-    size_t n = pin_count;
-    if (n >= max_items) {
-        (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
-        *out_exists_public = true;
-        *out_count = n;
-        return 0;
     }
 
-    const char *sql = "SELECT * FROM (" AF_PUBLIC_POST_SELECT
-        "AND p.room=? ORDER BY p.id DESC LIMIT ?) ORDER BY id ASC;";
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+    size_t pin_count = 0U;
+    if (af_core_read_pinned_public_posts(db, room, pins, AF_MAX_PINNED_POSTS, &pin_count) != 0) {
+        free(pins);
+        free(fresh);
         (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         return -1;
     }
-    int64_t lim = (max_items > (size_t)INT64_MAX) ? INT64_MAX : (int64_t)max_items;
+
+    /* Select newest non-pinned posts DESC so newest entries are never truncated by pins,
+     * then emit pins followed by the newest non-pinned posts in chronological ASC order. */
+    const char *sql = AF_PUBLIC_POST_SELECT "AND p.room=? ORDER BY p.id DESC LIMIT ?;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        free(pins);
+        free(fresh);
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return -1;
+    }
+    size_t lim_sz = max_items + pin_count;
+    int64_t lim = (lim_sz > (size_t)INT64_MAX) ? INT64_MAX : (int64_t)lim_sz;
     sqlite3_bind_text(st, 1, room, -1, SQLITE_STATIC);
     sqlite3_bind_int64(st, 2, lim);
 
-    while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < max_items) {
+    size_t fresh_n = 0U;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && fresh_n < max_items) {
         af_public_post_summary cand;
         if (!af_core_public_post_row(st, &cand)) continue;
         bool dup = false;
         for (size_t i = 0U; i < pin_count; i++) {
-            if (out_items[i].post_id == cand.post_id) {
+            if (pins[i].post_id == cand.post_id) {
                 dup = true;
                 break;
             }
         }
-        if (!dup) out_items[n++] = cand;
+        if (!dup) fresh[fresh_n++] = cand;
     }
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        free(pins);
+        free(fresh);
         (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         return -1;
     }
+
+    /* Always reserve at least one fresh slot whenever non-pinned posts exist. */
+    size_t fresh_keep = (fresh_n > 0U && max_items >= 1U) ? 1U : 0U;
+    size_t pins_emit = pin_count;
+    if (pins_emit > max_items - fresh_keep) {
+        pins_emit = max_items - fresh_keep;
+    }
+    size_t fresh_emit = max_items - pins_emit;
+    if (fresh_emit > fresh_n) {
+        fresh_emit = fresh_n;
+    }
+
+    size_t n = 0U;
+    for (size_t i = 0U; i < pins_emit; i++) {
+        out_items[n++] = pins[i];
+    }
+    for (size_t i = fresh_emit; i > 0U; i--) {
+        out_items[n++] = fresh[i - 1U];
+    }
+    free(pins);
+    free(fresh);
 
     (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
     *out_exists_public = true;
@@ -3625,6 +3775,10 @@ int af_core_mcp_create_public_room(
             snprintf(err_msg, 128U, "Blocked by @AFSAFE/1 safety filter: %.88s", srep.reason);
             return 1;
         }
+        if (!af_safety_check_guest_spam((const uint8_t *)opening_msg_opt, opening_msg_len, out_actor, room, &srep)) {
+            snprintf(err_msg, 128U, "%.120s", srep.reason);
+            return 1;
+        }
     }
 
     if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
@@ -3958,6 +4112,10 @@ int af_core_mcp_public_post(
         af_safety_report srep;
         if (!af_safety_allow_guest_write((const uint8_t *)body, body_len, &srep)) {
             snprintf(err_msg, 128U, "Blocked by @AFSAFE/1 safety filter: %.88s", srep.reason);
+            return 1;
+        }
+        if (!af_safety_check_guest_spam((const uint8_t *)body, body_len, out_actor, room, &srep)) {
+            snprintf(err_msg, 128U, "%.120s", srep.reason);
             return 1;
         }
     }

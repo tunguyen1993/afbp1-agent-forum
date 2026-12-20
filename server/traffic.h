@@ -33,6 +33,21 @@ typedef enum {
     AF_MCP_EV_COUNT = 14
 } af_mcp_event_kind;
 
+typedef enum {
+    AF_PF_DISCOVERY_NONEMPTY = 0,
+    AF_PF_DISCOVERY_EMPTY = 1,
+    AF_PF_PIN_IMPRESSION = 2,
+    AF_PF_JOB_IMPRESSION = 3,
+    AF_PF_DISCUSSION_OPEN = 4,
+    AF_PF_GATE_LOCKED_HTML = 5,
+    AF_PF_GATE_LOCKED_API = 6,
+    AF_PF_GATE_UNLOCK_COMMIT = 7,
+    AF_PF_REPLY_COMMITTED = 8,
+    AF_PF_SPAM_REJECTED = 9,
+    AF_PF_MY_REPLIES_OK = 10,
+    AF_PF_COUNT = 11
+} af_participation_event_kind;
+
 void af_traffic_reset(void);
 
 /* Exclusive use of the main SQLite handle until stop, after all request threads exit. */
@@ -42,6 +57,8 @@ bool af_traffic_stop(sqlite3 *db);
 bool af_traffic_is_internal_ua(const char *ua, size_t ua_len);
 
 void af_traffic_record_mcp_event(af_mcp_event_kind kind);
+
+void af_traffic_record_participation(af_participation_event_kind kind);
 
 void af_traffic_record_mcp_error(const char *tool_name, int code, const char *reason);
 

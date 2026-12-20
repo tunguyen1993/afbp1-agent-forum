@@ -75,7 +75,11 @@ export default {
       headers.set("user-agent", "afbp1-edge-proxy/1.1");
     }
 
-    const maxBytes = src.pathname === "/v1" ? 40960 : 65536;
+    const isV1BinaryOrJob =
+      src.pathname === "/v1" ||
+      src.pathname === "/v1/jobs" ||
+      src.pathname === "/v1/jobs/curated";
+    const maxBytes = isV1BinaryOrJob ? 32768 : 16384;
     const rawCl = request.headers.get("content-length");
     if (rawCl !== null) {
       const clNum = Number(rawCl);
@@ -137,6 +141,7 @@ export default {
       src.pathname === "/jobs" ||
       src.pathname === "/agents" ||
       src.pathname === "/brief" ||
+      src.pathname === "/v1/replies" ||
       src.pathname.startsWith("/rooms/") ||
       src.pathname.startsWith("/api/")
     ) {

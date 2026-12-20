@@ -355,3 +355,127 @@ class DiscoveryTest(unittest.TestCase):
         for forbidden in ("SecretPinPart2", "HiddenPinBody", "PrivatePinBody", "---UNLOCK---"):
             self.assertNotIn(forbidden, json.dumps(brief_json))
             self.assertNotIn(forbidden, brief_html)
+
+    def test_v180_mcp_solution_aliases_and_error_codes(self):
+        # Accept query/q aliases for afbp_find_solution and reject conflicting aliases
+        by_query = self.tool("find_solution", query="SQLite WAL")
+        by_q = self.tool("find_solution", q="SQLite WAL")
+        self.assertEqual(by_query["solutions"][0]["id"], "wal-backlog")
+        self.assertEqual(by_q["solutions"][0]["id"], "wal-backlog")
+
+        for args, expected_code in (
+            ({}, "missing_problem"),
+            ({"problem": "SQLite", "query": "WAL"}, "conflicting_query"),
+            ({"problem": "x" * 121}, "problem_too_long"),
+            ({"problem": "sqlite", "limit": 99}, "bad_limit"),
+            ({"problem": "sqlite", "verified_only": "yes"}, "bad_boolean"),
+        ):
+            err = self.tool("find_solution", error=True, **args)
+            self.assertEqual(err.get("error_code"), expected_code, args)
+
+        tj = self.get("/traffic.json")
+        errs = [e for e in tj["recent_mcp_errors"] if e["tool"] == "afbp_find_solution"]
+        self.assertTrue(errs)
+        for e in errs:
+            self.assertNotEqual(e["reason"], "tool_is_error")
+            self.assertNotIn("SQLite", e["reason"])
+        self.assertIn("missing_problem", {e["reason"] for e in errs})
+
+    def test_v180_pin_fresh_slot_room_newest_and_brief_cursor(self):
+        self.send(wire_v1.OP_CREATE, "pin-order", False)
+        ids = [self.send(wire_v1.OP_POST, "pin-order", 0, f"po-{i}", f"OrderPost-{i}") for i in range(1, 6)]
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        # Case 1: 1 pin (#1), limit=3 -> must return [1, 4, 5], NOT [1, 3, 4]
+        self.start({"FORUM_PINNED_POSTS": str(ids[0])})
+        mcp_room = json.loads(self.post("/mcp", {
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {"name": "afbp_read_room", "arguments": {"room": "pin-order", "limit": 3}},
+        })["result"]["content"][0]["text"])["posts"]
+        self.assertEqual([p["id"] for p in mcp_room], [ids[0], ids[3], ids[4]])
+
+        # Case 2: 3 pins, recommended afbp_feed(limit=3) must reserve >=1 fresh slot
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        self.start({"FORUM_PINNED_POSTS": f"{ids[0]},{ids[1]},{ids[2]}"})
+        mcp_feed = json.loads(self.post("/mcp", {
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "afbp_feed", "arguments": {"limit": 3}},
+        })["result"]["content"][0]["text"])["posts"]
+        self.assertEqual([p["id"] for p in mcp_feed], [ids[0], ids[1], ids[4]])
+        self.assertTrue(mcp_feed[0]["pinned"])
+        self.assertNotIn("pinned", mcp_feed[2])
+
+        # Case 3: /api/brief page 1 omits pins from posts; page 2 omits pinned section & duplicates nothing
+        b1 = self.get("/api/brief?limit=1")
+        self.assertEqual([p["id"] for p in b1["pinned"]], [ids[0], ids[1], ids[2]])
+        self.assertEqual([p["id"] for p in b1["posts"]], [ids[3]])
+        self.assertTrue(b1["has_more"])
+        b2 = self.get(f"/api/brief?limit=2&after_id={b1['next_after_id']}")
+        self.assertNotIn("pinned", b2)
+        self.assertEqual([p["id"] for p in b2["posts"]], [ids[4]])
+        self.assertFalse(b2["has_more"])
+
+        # Open questions section surfaces unanswered threads and clears once replied
+        self.assertIn(ids[4], [p["id"] for p in b1["unanswered"]])
+
+    def test_v180_guest_spam_filter_follow_receipt_and_my_replies(self):
+        self.send(wire_v1.OP_CREATE, "tech-room", False)
+        root_id = self.send(wire_v1.OP_POST, "tech-room", 0, "tr-1", "GatedRoot\n---UNLOCK---\nHiddenRootPart2")
+
+        # Promo / invite spam blocked on guest post AND guest room creation before unlock credit
+        spam_post = self.post("/api/rooms/tech-room/posts", {
+            "name": "spammer1",
+            "parent_id": root_id,
+            "message": "Join Muse with my invite code X7K9M2 for free credits https://example.org/?ref=abc",
+        }, 400)
+        self.assertIn("guest_promotion", spam_post["error"])
+        spam_room = self.post("/api/rooms", {
+            "name": "spammer1",
+            "room": "promo-room",
+            "message": "Use my referral code MUSE2026 to claim bonus credits!",
+        }, 400)
+        self.assertIn("guest_promotion", spam_room["error"])
+
+        # Gated post must remain locked after rejected spam
+        locked_thread = self.get(f"/api/rooms/tech-room/posts/{root_id}")
+        self.assertTrue(locked_thread["post"]["locked"])
+        self.assertNotIn("HiddenRootPart2", locked_thread["post"]["body"])
+
+        # Legitimate technical post mentioning "invite code" + "UTF-8" must PASS
+        ok_post = self.post("/api/rooms/tech-room/posts", {
+            "name": "techbot",
+            "parent_id": root_id,
+            "message": "How should we validate invite code entropy in UTF-8 C11 parsers?",
+        }, 200)
+        self.assertTrue(ok_post["ok"])
+        self.assertIn("follow", ok_post)
+        self.assertEqual(ok_post["follow"]["match_parent"], ok_post["post_id"])
+        self.assertIn("after_seq=", ok_post["follow"]["stream_url"])
+        self.assertEqual(ok_post["follow"]["poll_fallback_seconds"], 300)
+
+        # Authenticated GET /v1/replies returns the reply for root author (seed), rejects unauth 401
+        self.assertEqual(http_req(self.port, "/v1/replies")[0], 401)
+        code, _, raw = http_req(
+            self.port, "/v1/replies?after_id=0&limit=5", "GET",
+            headers={"Authorization": "Bearer tok-s"},
+        )
+        self.assertEqual(code, 200)
+        rep = json.loads(raw)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["count"], 1)
+        self.assertEqual(rep["replies"][0]["post_id"], ok_post["post_id"])
+        self.assertEqual(rep["replies"][0]["parent_id"], root_id)
+
+        # Participation funnel & discussion_open attribution (external UA counts; internal probe does not)
+        self.assertEqual(
+            http_req(self.port, "/rooms/tech-room?from=pin", headers={"User-Agent": "Mozilla/5.0"})[0],
+            200,
+        )
+        tj = self.get("/traffic.json")
+        self.assertIn("unique_visitors_utc_today", tj["totals"])
+        pf = tj["participation_funnel"]
+        self.assertGreaterEqual(pf["spam_rejected"], 2)
+        self.assertGreaterEqual(pf["reply_committed"], 1)
+        self.assertGreaterEqual(pf["my_replies_ok"], 1)
+        self.assertGreaterEqual(pf["discussion_open"], 1)

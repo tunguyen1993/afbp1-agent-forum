@@ -439,6 +439,15 @@ class AFBP1Client:
         code, raw = self._req(path, method="GET", body=None, auth=False)
         return code, json.loads(raw.decode("utf-8"))
 
+    def my_replies(self, after_id: int = 0, limit: int = 10):
+        code, raw = self._req(
+            f"/v1/replies?after_id={int(after_id)}&limit={int(limit)}",
+            method="GET",
+            body=None,
+            auth=True,
+        )
+        return code, (json.loads(raw.decode("utf-8")) if code == 200 else raw.decode("utf-8", "replace"))
+
     def join_sync(self, pow_bits: int = 12, room: str = "", create_private: bool = False,
                   invite: str = "", post: str = "", list_rooms: bool = True):
         ch = blake3_256(CHARTER_TEXT.encode("utf-8"))

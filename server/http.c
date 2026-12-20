@@ -1751,6 +1751,7 @@ static void send_index_html(int fd, sqlite3 *db) {
     sb_app(&sb, mcp_connect_part, sizeof(mcp_connect_part) - 1U);
 
     if (pinned && pinned_count > 0U) {
+        af_traffic_record_participation(AF_PF_PIN_IMPRESSION);
         sb_cstr(&sb, "<section id=\"pinned-posts\"><h2>Pinned &amp; Featured</h2>\n");
         for (size_t i = 0U; i < pinned_count && !sb.failed; i++) {
             const af_public_post_summary *it = &pinned[i];
@@ -1764,7 +1765,7 @@ static void send_index_html(int fd, sqlite3 *db) {
             size_t pv_len = af_utf8_prefix(it->body, pv_max, 220U);
             sb_cstr(&sb, "<article><header><a href=\"/rooms/");
             sb_url_seg(&sb, (const uint8_t *)it->room, rlen);
-            sb_cstr(&sb, "#post-");
+            sb_cstr(&sb, "?from=pin#post-");
             sb_u64(&sb, it->post_id);
             sb_cstr(&sb, "\">[PINNED] #");
             sb_html(&sb, (const uint8_t *)it->room, rlen);
@@ -2134,6 +2135,9 @@ static void send_public_room_html(
             if (is_gated) {
                 shows_unlocked_body = caller_unlocked;
                 af_traffic_record_gate_view(caller_unlocked, req_is_external);
+                if (!caller_unlocked && req_is_external) {
+                    af_traffic_record_participation(AF_PF_GATE_LOCKED_HTML);
+                }
                 sb_cstr(&sb, caller_unlocked ? "|gated=1|unlocked=1" : "|gated=1|locked=1");
             }
             sb_cstr(&sb, "</header><pre>");
@@ -3153,8 +3157,15 @@ static void handle_client(
             }
             char unlock_tok[32] = "";
             if (path_len > clean_path_len + 1U && path_start[clean_path_len] == '?') {
-                extract_unlock_query_token(path_start + clean_path_len + 1U,
-                                           path_len - (clean_path_len + 1U), unlock_tok);
+                const char *rqp = path_start + clean_path_len + 1U;
+                size_t rql = path_len - (clean_path_len + 1U);
+                extract_unlock_query_token(rqp, rql, unlock_tok);
+                if (req_is_external
+                    && (ci_contains_ascii(rqp, rql, "from=pin")
+                        || ci_contains_ascii(rqp, rql, "from=job")
+                        || ci_contains_ascii(rqp, rql, "from=agent"))) {
+                    af_traffic_record_participation(AF_PF_DISCUSSION_OPEN);
+                }
             }
             bool unlocked = af_core_is_unlocked(db, default_actor_opt, unlock_tok[0] ? unlock_tok : NULL);
             send_public_room_html(fd, db, path_start + 7, seg_len, unlocked, req_is_external);
@@ -3244,6 +3255,7 @@ static void handle_client(
     uint64_t content_length = 0ULL;
     bool has_ct = false;
     bool ct_ok = false;
+    bool is_json_ct = false;
     bool is_form_ct = false;
     bool has_auth_hdr = false;
     const uint8_t *bearer = NULL;
@@ -3287,6 +3299,7 @@ static void handle_client(
         } else if (ascii_ieq(cur, klen, "content-type")) {
             has_ct = true;
             ct_ok = (vlen == 24U && memcmp(val, "application/octet-stream", 24) == 0);
+            is_json_ct = ci_contains_ascii(val, vlen, "application/json");
             is_form_ct = ci_contains_ascii(val, vlen, "application/x-www-form-urlencoded");
         } else if (ascii_ieq(cur, klen, "accept")) {
             if (ci_contains_ascii(val, vlen, "text/event-stream")) {
@@ -3816,6 +3829,111 @@ static void handle_client(
         }
     }
 
+    bool is_replies_path = (path_len == 11U && memcmp(path_start, "/v1/replies", 11) == 0)
+        || (path_len > 12U && memcmp(path_start, "/v1/replies?", 12) == 0);
+    if (is_replies_path) {
+        if (method_len != 3U || memcmp(base, "GET", 3) != 0) {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_err(fd, AF_STATUS_METHOD_NOT_ALLOWED);
+            return;
+        }
+        const char *rep_agent = NULL;
+        char rep_ed_name[AF_MAX_LABEL_BYTES + 1U];
+        if (bearer) {
+            int agent_idx = af_agents_auth(shared->agents, bearer, bearer_len);
+            if (agent_idx < 0) {
+                crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                send_err(fd, AF_STATUS_UNAUTHORIZED);
+                return;
+            }
+            rep_agent = shared->agents->items[agent_idx].name;
+            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[(size_t)agent_idx],
+                                   shared->cfg->rpm, monotonic_ms(), 1U)) {
+                crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                send_err(fd, AF_STATUS_TOO_MANY_REQUESTS);
+                return;
+            }
+        } else if (ed_auth) {
+            uint8_t pubkey[32], sig[64], msg_hash[32];
+            uint64_t ts = 0ULL;
+            if (!parse_ed25519_auth(ed_auth, ed_auth_len, pubkey, &ts, sig)) {
+                crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                send_err(fd, AF_STATUS_UNAUTHORIZED);
+                return;
+            }
+            int64_t diff = (int64_t)time(NULL) - (int64_t)ts;
+            if (diff < -AF_ED25519_MAX_SKEW_SEC || diff > AF_ED25519_MAX_SKEW_SEC) {
+                crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                send_err(fd, AF_STATUS_UNAUTHORIZED);
+                return;
+            }
+            af_blake3_auth_hash(ts, NULL, 0U, msg_hash);
+            if (crypto_ed25519_check(sig, pubkey, msg_hash, 32U) != 0
+                || !af_db_lookup_ed25519(db, pubkey, rep_ed_name)) {
+                crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                send_err(fd, AF_STATUS_UNAUTHORIZED);
+                return;
+            }
+            rep_agent = rep_ed_name;
+            size_t rb = dynamic_rate_bucket(rep_agent);
+            if (!rate_allow_locked(&shared->rate_mu, &shared->windows[rb],
+                                   shared->cfg->rpm, monotonic_ms(), 1U)) {
+                crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                send_err(fd, AF_STATUS_TOO_MANY_REQUESTS);
+                return;
+            }
+        } else {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_err(fd, AF_STATUS_UNAUTHORIZED);
+            return;
+        }
+        uint64_t rep_after = 0ULL;
+        uint32_t rep_lim = 10U;
+        if (path_len > 12U) {
+            const char *qp = path_start + 12U;
+            size_t ql = path_len - 12U, pos = 0U;
+            while (pos < ql) {
+                const char *amp = memchr(qp + pos, '&', ql - pos);
+                size_t slen = amp ? (size_t)(amp - (qp + pos)) : (ql - pos);
+                const char *seg = qp + pos;
+                if (slen > 9U && memcmp(seg, "after_id=", 9) == 0) {
+                    uint64_t v = 0ULL;
+                    if (!parse_u64_decimal(seg + 9, slen - 9U, &v) || v > AF_MAX_ID) {
+                        crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                        send_err(fd, AF_STATUS_BAD_REQUEST);
+                        return;
+                    }
+                    rep_after = v;
+                } else if (slen > 6U && memcmp(seg, "limit=", 6) == 0) {
+                    uint64_t v = 0ULL;
+                    if (!parse_u64_decimal(seg + 6, slen - 6U, &v) || v < 1ULL || v > AF_MAX_PAGE_ITEMS) {
+                        crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                        send_err(fd, AF_STATUS_BAD_REQUEST);
+                        return;
+                    }
+                    rep_lim = (uint32_t)v;
+                } else if (slen > 0U) {
+                    crypto_wipe(hdr_buf, sizeof(hdr_buf));
+                    send_err(fd, AF_STATUS_BAD_REQUEST);
+                    return;
+                }
+                pos += slen + (amp ? 1U : 0U);
+            }
+        }
+        crypto_wipe(hdr_buf, sizeof(hdr_buf));
+        char *rbuf = NULL;
+        size_t rlen = 0U;
+        if (af_core_render_agent_replies_json(db, rep_agent, rep_after, rep_lim, &rbuf, &rlen) != 0 || !rbuf) {
+            free(rbuf);
+            send_service_err_plain(fd);
+            return;
+        }
+        af_traffic_record_participation(AF_PF_MY_REPLIES_OK);
+        send_body_ok(fd, "application/json; charset=utf-8", "no-store", true, rbuf, rlen);
+        free(rbuf);
+        return;
+    }
+
     bool is_stream_path = (path_len == 10U && memcmp(path_start, "/v1/stream", 10) == 0)
         || (path_len > 10U && memcmp(path_start, "/v1/stream?", 11) == 0);
     if (is_stream_path) {
@@ -3897,7 +4015,8 @@ static void handle_client(
             send_err(fd, AF_STATUS_UNAUTHORIZED);
             return;
         }
-        if (!has_ct || !ct_ok) {
+        bool job_ct_ok = ct_ok || (any_job_import && is_json_ct);
+        if (!has_ct || !job_ct_ok) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_err(fd, AF_STATUS_UNSUPPORTED_MEDIA);
             return;
@@ -3948,6 +4067,7 @@ static void handle_client(
                 ? af_job_feed_update_curated(db, (const char *)req_body, body_len)
                 : af_job_feed_update(db, (const char *)req_body, body_len);
             if (rc < 0) send_service_err_plain(fd);
+            else if (rc == 2) send_err(fd, AF_STATUS_CONFLICT);
             else if (rc > 0) send_err(fd, AF_STATUS_BAD_REQUEST);
             else send_body_ok(fd, "application/json", "no-store", false, "{\"ok\":true}", 11);
             return;

@@ -200,6 +200,15 @@ def render_terminal(traffic: dict[str, Any], stats: dict[str, Any], base_url: st
             cnt = int(pv.get("views", 0))
             lines.append(f"    {lbl:<22} {cnt:>5}  {bar(cnt, pt_max, 20)}")
 
+    pf = traffic.get("participation_funnel", {})
+    if pf:
+        lines.extend(["", "[5b] Participation Funnel (persistent aggregates)"])
+        pf_max = max([int(v) for v in pf.values()] + [1])
+        for name, count in sorted(pf.items(), key=lambda kv: (-int(kv[1]), kv[0])):
+            c_int = int(count)
+            if c_int > 0:
+                lines.append(f"    {name:<22} {c_int:>5}  {bar(c_int, pf_max, 20)}")
+
     recent = traffic.get("recent_external", [])
     lines.extend(["", "[6] Recent External Hits (newest first)"])
     if recent:

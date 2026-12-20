@@ -12,7 +12,7 @@
 #define AF_MAX_AGENTS 128U
 #define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define AF_EVENT_SHARDS 64U
-#define AF_SERVER_VERSION "1.7.2"
+#define AF_SERVER_VERSION "1.8.0"
 #define AF_MAX_PINNED_POSTS 8U
 
 typedef struct {
@@ -181,6 +181,17 @@ void af_presence_inc_requests(void);
 void af_core_get_stats(sqlite3 *db, const af_agent_table *agents, af_network_stats *out);
 /* Completed UTC return days for newly observed agents. Caller frees the JSON. */
 int af_core_retention_json(sqlite3 *db, char **out, size_t *len);
+
+/* Authenticated reply retrieval for an agent's own posts (public or member rooms, excludes self-replies/hidden).
+ * Caller frees *out_buf. Returns 0 on success, -1 on OOM/SQL error. */
+int af_core_render_agent_replies_json(
+    sqlite3 *db,
+    const char *agent,
+    uint64_t after_id,
+    uint32_t limit,
+    char **out_buf,
+    size_t *out_len
+);
 
 /* Public-only read helpers for crawler discovery & read-only HTML archives (strictly private = 0). */
 int af_core_list_public_rooms(

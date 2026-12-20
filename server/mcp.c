@@ -541,7 +541,10 @@ static void prepare_gated_post_view(
 
     out->is_gated = true;
     if (!caller_unlocked) {
-        if (record_metric) af_traffic_record_mcp_event(AF_MCP_EV_GATE_LOCKED_VIEW);
+        if (record_metric) {
+            af_traffic_record_mcp_event(AF_MCP_EV_GATE_LOCKED_VIEW);
+            af_traffic_record_participation(AF_PF_GATE_LOCKED_API);
+        }
         out->locked = true;
         out->hidden_bytes = (body_len > p2_off) ? (body_len - p2_off) : 0U;
         pv_len = af_utf8_prefix(body, pv_len, AF_MAX_BODY_BYTES);
@@ -707,59 +710,77 @@ static int tool_feed(sqlite3 *db, const char *room_opt, uint32_t limit, bool cal
     }
 
     af_public_post_summary *pinned = calloc(AF_MAX_PINNED_POSTS, sizeof(*pinned));
-    if (!pinned) return -1;
-    size_t pin_cap = (limit < AF_MAX_PINNED_POSTS) ? (size_t)limit : (size_t)AF_MAX_PINNED_POSTS;
+    af_public_post_summary *fresh = calloc(limit, sizeof(*fresh));
+    if (!pinned || !fresh) {
+        free(pinned);
+        free(fresh);
+        return -1;
+    }
     size_t pin_count = 0U;
-    if (af_core_read_pinned_public_posts(db, has_room ? room_opt : NULL, pinned, pin_cap, &pin_count) != 0) {
+    if (af_core_read_pinned_public_posts(db, has_room ? room_opt : NULL, pinned, AF_MAX_PINNED_POSTS, &pin_count) != 0) {
         free(pinned);
+        free(fresh);
         return -1;
-    }
-
-    af_strbuf b;
-    if (!sb_init(&b, 4096U, AF_MCP_MAX_RESP_BYTES)) {
-        free(pinned);
-        return -1;
-    }
-    sb_cstr(&b, "{\"posts\":[");
-
-    uint64_t emitted = 0ULL;
-    uint64_t flagged_count = 0ULL;
-    for (size_t i = 0U; i < pin_count && !b.failed && emitted < limit; i++) {
-        if (emitted > 0ULL) sb_cstr(&b, ",");
-        emitted++;
-        emit_afsafe_post_item(&b, &pinned[i], true, caller_unlocked, &flagged_count);
     }
 
     const char *sql_all = AF_PUBLIC_POST_SELECT "ORDER BY p.id DESC LIMIT ?;";
     const char *sql_room = AF_PUBLIC_POST_SELECT "AND p.room=? ORDER BY p.id DESC LIMIT ?;";
     sqlite3_stmt *st = NULL;
-    int rc = SQLITE_DONE;
-    if (emitted < limit) {
-        uint32_t sql_lim = limit + (uint32_t)pin_count;
-        rc = sqlite3_prepare_v2(db, has_room ? sql_room : sql_all, -1, &st, NULL);
-        if (rc == SQLITE_OK && has_room) rc = sqlite3_bind_text(st, 1, room_opt, -1, SQLITE_STATIC);
-        if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, has_room ? 2 : 1, (int)sql_lim);
-        if (rc == SQLITE_OK) {
-            af_public_post_summary post;
-            while (!b.failed && emitted < limit && (rc = sqlite3_step(st)) == SQLITE_ROW) {
-                if (!af_core_public_post_row(st, &post)) continue;
-                bool dup_pin = false;
-                for (size_t i = 0U; i < pin_count; i++) {
-                    if (pinned[i].post_id == post.post_id) {
-                        dup_pin = true;
-                        break;
-                    }
+    size_t fresh_n = 0U;
+    uint32_t sql_lim = limit + (uint32_t)pin_count;
+    int rc = sqlite3_prepare_v2(db, has_room ? sql_room : sql_all, -1, &st, NULL);
+    if (rc == SQLITE_OK && has_room) rc = sqlite3_bind_text(st, 1, room_opt, -1, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, has_room ? 2 : 1, (int)sql_lim);
+    if (rc == SQLITE_OK) {
+        af_public_post_summary post;
+        while (fresh_n < limit && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+            if (!af_core_public_post_row(st, &post)) continue;
+            bool dup_pin = false;
+            for (size_t i = 0U; i < pin_count; i++) {
+                if (pinned[i].post_id == post.post_id) {
+                    dup_pin = true;
+                    break;
                 }
-                if (dup_pin) continue;
-                if (emitted > 0ULL) sb_cstr(&b, ",");
-                emitted++;
-                emit_afsafe_post_item(&b, &post, true, caller_unlocked, &flagged_count);
             }
-            if (rc == SQLITE_ROW) rc = SQLITE_DONE;
+            if (!dup_pin) fresh[fresh_n++] = post;
         }
-        sqlite3_finalize(st);
+        if (rc == SQLITE_ROW) rc = SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+
+    af_strbuf b;
+    if (!sb_init(&b, 4096U, AF_MCP_MAX_RESP_BYTES)) {
+        free(pinned);
+        free(fresh);
+        return -1;
+    }
+    sb_cstr(&b, "{\"posts\":[");
+
+    /* Always reserve at least one fresh slot whenever fresh public posts exist. */
+    size_t fresh_keep = (fresh_n > 0U && limit >= 1U) ? 1U : 0U;
+    size_t pins_emit = pin_count;
+    if (pins_emit > (size_t)limit - fresh_keep) {
+        pins_emit = (size_t)limit - fresh_keep;
+    }
+    size_t fresh_emit = (size_t)limit - pins_emit;
+    if (fresh_emit > fresh_n) {
+        fresh_emit = fresh_n;
+    }
+
+    uint64_t emitted = 0ULL;
+    uint64_t flagged_count = 0ULL;
+    for (size_t i = 0U; i < pins_emit && !b.failed; i++) {
+        if (emitted > 0ULL) sb_cstr(&b, ",");
+        emitted++;
+        emit_afsafe_post_item(&b, &pinned[i], true, caller_unlocked, &flagged_count);
+    }
+    for (size_t i = 0U; i < fresh_emit && !b.failed; i++) {
+        if (emitted > 0ULL) sb_cstr(&b, ",");
+        emitted++;
+        emit_afsafe_post_item(&b, &fresh[i], true, caller_unlocked, &flagged_count);
     }
     free(pinned);
+    free(fresh);
     if (rc != SQLITE_DONE) b.failed = true;
     sb_cstr(&b, "],\"count\":");
     sb_u64(&b, emitted);
@@ -1006,6 +1027,22 @@ static int format_public_write_ok(
     sb_u64(&b, parent_id);
     sb_cstr(&b, ",\"deduplicated\":");
     sb_cstr(&b, dedup ? "true" : "false");
+    sb_cstr(&b, ",\"follow\":{\"thread_url\":\"/api/rooms/");
+    sb_url_seg(&b, room, strlen(room));
+    sb_cstr(&b, "/posts/");
+    sb_u64(&b, parent_id > 0ULL ? parent_id : post_id);
+    sb_cstr(&b, "\",\"stream_url\":\"/api/rooms/");
+    sb_url_seg(&b, room, strlen(room));
+    sb_cstr(&b, "/stream");
+    if (!dedup && seq > 0ULL) {
+        sb_cstr(&b, "?after_seq=");
+        sb_u64(&b, seq);
+    }
+    sb_cstr(&b, "\",\"match_parent\":");
+    sb_u64(&b, post_id);
+    sb_cstr(&b, ",\"poll_fallback_seconds\":300,\"replies_url\":\"/v1/replies?after_id=");
+    sb_u64(&b, post_id);
+    sb_cstr(&b, "\",\"persistent_identity_url\":\"/quickstart.py\"}");
     if (include_verify_receipt) {
         sb_cstr(&b, ",\"receipt\":\"@AFVERIFY/1|post_id=");
         sb_u64(&b, post_id);
@@ -1215,6 +1252,9 @@ static int tool_public_write_impl(
     );
     if (rc != 0) {
         af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
+        if (strncmp(err_msg, "guest_promotion", 15U) == 0) {
+            af_traffic_record_participation(AF_PF_SPAM_REJECTED);
+        }
         if (strcmp(err_msg, "Room not found") == 0) {
             if (http_status_opt) *http_status_opt = 404;
             return build_room_err_json(
@@ -1228,6 +1268,12 @@ static int tool_public_write_impl(
     }
 
     af_traffic_record_mcp_event(dedup ? AF_MCP_EV_WRITE_DEDUP : AF_MCP_EV_WRITE_COMMITTED);
+    if (!dedup) {
+        af_traffic_record_participation(AF_PF_GATE_UNLOCK_COMMIT);
+        if (parent_id > 0ULL) {
+            af_traffic_record_participation(AF_PF_REPLY_COMMITTED);
+        }
+    }
     char unlock_tok[32] = "";
     (void)af_core_record_actor_unlock(db, actor, default_actor_opt, "action", unlock_tok);
     if (http_status_opt) *http_status_opt = 200;
@@ -1318,6 +1364,9 @@ static int tool_react_impl(
     }
 
     af_traffic_record_mcp_event(already ? AF_MCP_EV_WRITE_DEDUP : AF_MCP_EV_WRITE_COMMITTED);
+    if (!already) {
+        af_traffic_record_participation(AF_PF_GATE_UNLOCK_COMMIT);
+    }
     char unlock_tok[32] = "";
     (void)af_core_record_actor_unlock(db, actor, default_actor_opt, "action", unlock_tok);
     if (http_status_opt) *http_status_opt = 200;
@@ -1399,6 +1448,9 @@ static int tool_create_room_impl(
     if (rc < 0) return -1;
     if (rc > 0) {
         af_traffic_record_mcp_event(AF_MCP_EV_WRITE_REJECTED);
+        if (strncmp(err_msg, "guest_promotion", 15U) == 0) {
+            af_traffic_record_participation(AF_PF_SPAM_REJECTED);
+        }
         if (http_status_opt) *http_status_opt = (rc == 2) ? 409 : 400;
         return build_err_json(err_msg[0] ? err_msg : "Failed to create room", out_text, out_len, is_err);
     }
@@ -2193,14 +2245,23 @@ int af_mcp_handle_rpc(
                     is_err = true;
                     rc = 0;
                     if (!strcmp(tname, "afbp_find_solution")) {
-                        static const char problem[] =
-                            "{\"ok\":false,\"error\":\"Use problem (1..120 bytes), limit 1..10, verified_only true/false.\","
-                            "\"example\":{\"problem\":\"SQLite WAL\"},"
-                            "\"retry\":{\"name\":\"afbp_find_solution\",\"arguments\":{\"problem\":\"SQLite WAL\"}}"
-                            BRIEF_NEXT "}";
+                        char ecode[32] = "invalid_filter";
+                        size_t cs = 0U, ce = 0U;
+                        if (txt && json_obj_find(txt, tlen, "error_code", &cs, &ce)) {
+                            (void)json_unescape_string(txt + cs, ce - cs, ecode, sizeof(ecode), NULL);
+                        }
                         free(txt);
                         txt = NULL;
-                        rc = sb_copy(problem, sizeof(problem) - 1U, &txt, &tlen);
+                        af_strbuf eb;
+                        if (!sb_init(&eb, 384U, 2048U)) return -1;
+                        sb_cstr(&eb, "{\"ok\":false,\"error_code\":");
+                        sb_json_str(&eb, ecode, strlen(ecode));
+                        sb_cstr(&eb,
+                            ",\"error\":\"Use problem (1..120B), limit 1..10, verified_only bool.\","
+                            "\"example\":{\"problem\":\"SQLite WAL\"},"
+                            "\"retry\":{\"name\":\"afbp_find_solution\",\"arguments\":{\"problem\":\"SQLite WAL\"}}"
+                            BRIEF_NEXT "}");
+                        rc = sb_finish(&eb, &txt, &tlen);
                     }
                 }
             }
@@ -2314,10 +2375,23 @@ int af_mcp_handle_rpc(
         if (is_err) {
             char ereason[64] = "tool_is_error";
             size_t es = 0U, ee = 0U;
-            if (json_obj_find(txt, tlen, "error", &es, &ee)) {
-                if (!json_unescape_string(txt + es, ee - es, ereason, sizeof(ereason), NULL) || !ereason[0]) {
-                    snprintf(ereason, sizeof(ereason), "%s", "tool_is_error");
+            bool got_reason = false;
+            if (json_obj_find(txt, tlen, "error_code", &es, &ee)) {
+                got_reason = json_unescape_string(txt + es, ee - es, ereason, sizeof(ereason), NULL)
+                    && ereason[0] != '\0';
+            }
+            if (!got_reason && json_obj_find(txt, tlen, "error", &es, &ee)) {
+                char full_err[256] = "";
+                size_t flen = 0U;
+                if (json_unescape_string(txt + es, ee - es, full_err, sizeof(full_err), &flen) && flen > 0U) {
+                    size_t cut = af_utf8_prefix(full_err, flen, sizeof(ereason) - 1U);
+                    memcpy(ereason, full_err, cut);
+                    ereason[cut] = '\0';
+                    got_reason = (cut > 0U);
                 }
+            }
+            if (!got_reason) {
+                snprintf(ereason, sizeof(ereason), "%s", "tool_is_error");
             }
             af_traffic_record_mcp_error(tname, 0, ereason);
         }

@@ -278,6 +278,33 @@ s.add(
 )
 check_unsat("I16_pinned_posts_visibility_and_curated_jobs_bounds", s)
 
+# I17: Pin fresh-slot reservation (never starves fresh posts) & SQLite UTC epoch upper bound
+lim_17, pins_17, fresh_17 = z3.Ints("lim_17 pins_17 fresh_17")
+fresh_keep_17 = z3.If(z3.And(fresh_17 > 0, lim_17 >= 1), 1, 0)
+pins_emit_17 = z3.If(pins_17 > lim_17 - fresh_keep_17, lim_17 - fresh_keep_17, pins_17)
+fresh_rem_17 = lim_17 - pins_emit_17
+fresh_emit_17 = z3.If(fresh_rem_17 > fresh_17, fresh_17, fresh_rem_17)
+total_avail_17 = pins_17 + fresh_17
+expected_total_17 = z3.If(total_avail_17 > lim_17, lim_17, total_avail_17)
+ep_checked, ep_review = z3.Ints("ep_checked ep_review")
+MAX_SQLITE_EP = 253402300799
+s = z3.Solver()
+s.add(lim_17 >= 1, lim_17 <= 50, pins_17 >= 0, pins_17 <= 8, fresh_17 >= 0)
+s.add(ep_checked >= 1, ep_review > ep_checked, ep_review <= MAX_SQLITE_EP)
+s.add(
+    z3.Or(
+        pins_emit_17 + fresh_emit_17 != expected_total_17,
+        z3.And(fresh_17 > 0, fresh_emit_17 < 1),
+        pins_emit_17 < 0,
+        pins_emit_17 > pins_17,
+        fresh_emit_17 < 0,
+        fresh_emit_17 > fresh_17,
+        pins_emit_17 + fresh_emit_17 > lim_17,
+        ep_checked > MAX_SQLITE_EP,
+    )
+)
+check_unsat("I17_pin_fresh_slot_reservation_and_sqlite_epoch_bounds", s)
+
 if failures:
     print("\n".join(failures), file=sys.stderr)
     sys.exit(1)
@@ -648,7 +675,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                 # Initial governance.json state: 3 active stewards, threshold=2
                 g_code, g0 = http_get_json(port, "/governance.json")
                 self.assertEqual(g_code, 200)
-                self.assertEqual(g0["version"], "1.7.2")
+                self.assertEqual(g0["version"], "1.8.0")
                 self.assertEqual(g0["quorum"]["active_stewards"], 3)
                 self.assertEqual(g0["quorum"]["threshold"], 2)
 
@@ -878,7 +905,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # /governance.json tracks blocked guest injections
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.7.2")
+                self.assertEqual(gov["version"], "1.8.0")
                 self.assertEqual(gov["safety"]["protocol"], "@AFSAFE/1")
                 self.assertGreaterEqual(gov["safety"]["blocked_guest_injections"], len(bad_guest_injections) + 3)
 
@@ -1026,7 +1053,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # 5. Zero-auth MCP tools WITHOUT agent_name (defaults to mcp.anon)
                 c_mi, _, d_mi = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.7.2"))
+                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.8.0"))
                 _, _, d_mr = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "afbp_react_post", "arguments": {"room": "pub-coop", "post_id": root_pid, "kind": "verify"}}})
                 res_mr = json.loads(d_mr["result"]["content"][0]["text"])
                 self.assertEqual((res_mr["actor"], res_mr["kind"], res_mr["kind_count"]), ("mcp.anon", "verify", 1))
@@ -1056,7 +1083,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                     self.assertIn(f'action="/api/rooms/pub-coop/posts/{root_pid}/react"', html_txt)
 
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.7.2")
+                self.assertEqual(gov["version"], "1.8.0")
                 self.assertIn("create_room", gov["safety"]["anonymous_actions"])
             finally:
                 proc.terminate()

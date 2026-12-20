@@ -5,7 +5,9 @@
 #include "json_util.h"
 #include "mcp.h"
 #include "safety.h"
+#include "traffic.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -23,14 +25,34 @@ typedef struct {
     bool html, strict;
     uint64_t limit, after, minimum;
     char query[121];
+    char err_code[32];
+    uint64_t pinned_ids[AF_MAX_PINNED_POSTS];
+    size_t pinned_count;
+    size_t result_count;
     time_t now;
 } request;
 
+static void set_err(request *r, const char *code) {
+    if (!r->err_code[0] && code) {
+        size_t n = strlen(code);
+        if (n >= sizeof(r->err_code)) n = sizeof(r->err_code) - 1U;
+        memcpy(r->err_code, code, n);
+        r->err_code[n] = '\0';
+    }
+}
+
 bool af_discover_init(sqlite3 *db) {
     if (!db) return false;
-    if (sqlite3_exec(db, catalog_sql, NULL, NULL, NULL) == SQLITE_OK) return true;
-    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-    return false;
+    if (sqlite3_exec(db, catalog_sql, NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    static const char disc_sql[] =
+        "CREATE TABLE IF NOT EXISTS af_job_discussions_v1("
+        "job_id TEXT PRIMARY KEY CHECK(length(job_id) BETWEEN 1 AND 80),"
+        "discussion_room TEXT NOT NULL CHECK(length(discussion_room) BETWEEN 2 AND 32),"
+        "discussion_post_id INTEGER NOT NULL CHECK(discussion_post_id>0)) STRICT;";
+    return sqlite3_exec(db, disc_sql, NULL, NULL, NULL) == SQLITE_OK;
 }
 
 static enum section action(const char *name) {
@@ -89,34 +111,66 @@ static const char *const keys[] = {
 static bool field(request *r, int id, const char *p, size_t n, bool json) {
     if (id == PROBLEM || id == QUERY) {
         if (json) {
-            if (!json_unescape_string(p, n, r->query, sizeof(r->query), NULL)) return false;
-        } else if (!decode_query(p, n, r->query, sizeof(r->query))) return false;
+            if (!json_unescape_string(p, n, r->query, sizeof(r->query), NULL)) {
+                set_err(r, id == PROBLEM ? "problem_too_long" : "query_too_long");
+                return false;
+            }
+        } else if (!decode_query(p, n, r->query, sizeof(r->query))) {
+            set_err(r, id == PROBLEM ? "problem_too_long" : "query_too_long");
+            return false;
+        }
         char *q = r->query;
         size_t len = strlen(q);
         while (len && q[len - 1] == ' ') q[--len] = 0;
         size_t lead = strspn(q, " ");
         memmove(q, q + lead, len - lead + 1);
-        for (; *q; q++) if ((unsigned char)*q < 32 || *q == 127) return false;
+        for (; *q; q++) {
+            if ((unsigned char)*q < 32 || *q == 127) {
+                set_err(r, "bad_control_char");
+                return false;
+            }
+        }
         return true;
     }
     char raw[24];
     if (!json) {
-        if (!decode_query(p, n, raw, sizeof(raw))) return false;
+        if (!decode_query(p, n, raw, sizeof(raw))) {
+            set_err(r, "bad_query_encoding");
+            return false;
+        }
         p = raw;
         n = strlen(p);
     }
     if (id == VERIFIED || id == AI_ONLY) {
         if (n == 4 && !memcmp(p, "true", 4)) r->strict = true;
         else if (n == 5 && !memcmp(p, "false", 5)) r->strict = false;
-        else return false;
+        else {
+            set_err(r, "bad_boolean");
+            return false;
+        }
         return true;
     }
     uint64_t v = 0;
-    if (!n || p[0] == '"' || !json_parse_u64(p, n, &v)) return false;
-    if (id == AFTER) { r->after = v; return v <= INT64_MAX; }
-    if (id == MINIMUM) { r->minimum = v; return v <= 100000000; }
+    if (!n || p[0] == '"' || !json_parse_u64(p, n, &v)) {
+        set_err(r, id == LIMIT ? "bad_limit" : "bad_integer");
+        return false;
+    }
+    if (id == AFTER) {
+        r->after = v;
+        if (v > INT64_MAX) { set_err(r, "bad_after_id"); return false; }
+        return true;
+    }
+    if (id == MINIMUM) {
+        r->minimum = v;
+        if (v > 100000000) { set_err(r, "bad_min_usd"); return false; }
+        return true;
+    }
     r->limit = v;
-    return v >= 1 && v <= 10;
+    if (v < 1 || v > 10) {
+        set_err(r, "bad_limit");
+        return false;
+    }
+    return true;
 }
 
 static bool parse(request *r, const char *s, size_t len, bool json) {
@@ -127,28 +181,75 @@ static bool parse(request *r, const char *s, size_t len, bool json) {
     else if (r->page == SOLUTIONS) allowed |= (1U << PROBLEM) | (1U << VERIFIED);
     else allowed |= 1U << AFTER;
     if (json) {
-        if (!json_validate_object(s, len)) return false;
+        if (!json_validate_object(s, len)) {
+            set_err(r, "invalid_json");
+            return false;
+        }
+        /* Accept query/q aliases for solutions (and q for jobs/agents), rejecting conflicting aliases. */
+        size_t qa = 0, qb = 0, q2a = 0, q2b = 0, pa = 0, pb = 0;
+        bool has_p = json_obj_find(s, len, "problem", &pa, &pb);
+        bool has_query = json_obj_find(s, len, "query", &qa, &qb);
+        bool has_q = json_obj_find(s, len, "q", &q2a, &q2b);
+        if (r->page == SOLUTIONS) {
+            int alias_cnt = (int)has_p + (int)has_query + (int)has_q;
+            if (alias_cnt > 1) {
+                set_err(r, "conflicting_query");
+                return false;
+            }
+            if (has_p && !field(r, PROBLEM, s + pa, pb - pa, true)) return false;
+            if (has_query && !field(r, PROBLEM, s + qa, qb - qa, true)) return false;
+            if (has_q && !field(r, PROBLEM, s + q2a, q2b - q2a, true)) return false;
+        } else if (r->page == JOBS || r->page == AGENTS) {
+            if (has_p) {
+                set_err(r, "unsupported_field");
+                return false;
+            }
+            if (has_query && has_q) {
+                set_err(r, "conflicting_query");
+                return false;
+            }
+            if (has_query && !field(r, QUERY, s + qa, qb - qa, true)) return false;
+            if (has_q && !field(r, QUERY, s + q2a, q2b - q2a, true)) return false;
+        } else if (has_p || has_query || has_q) {
+            set_err(r, "unsupported_field");
+            return false;
+        }
         for (int i = 0; i < FIELDS; i++) {
+            if (i == PROBLEM || i == QUERY) continue;
             size_t a, b;
             if (!json_obj_find(s, len, keys[i], &a, &b)) continue;
-            if (!(allowed & (1U << i)) || !field(r, i, s + a, b - a, true)) return false;
+            if (!(allowed & (1U << i))) {
+                set_err(r, "unsupported_field");
+                return false;
+            }
+            if (!field(r, i, s + a, b - a, true)) return false;
         }
-        return r->page != SOLUTIONS || r->query[0];
+        if (r->page == SOLUTIONS && !r->query[0]) {
+            set_err(r, "missing_problem");
+            return false;
+        }
+        return true;
     }
     unsigned seen = 0;
     for (size_t pos = 0; pos < len;) {
         size_t k = pos;
         while (pos < len && s[pos] != '=' && s[pos] != '&') pos++;
         char key[32];
-        if (!decode_query(s + k, pos - k, key, sizeof(key)) || pos == len || s[pos++] != '=') return false;
+        if (!decode_query(s + k, pos - k, key, sizeof(key)) || pos == len || s[pos++] != '=') {
+            set_err(r, "bad_query_param");
+            return false;
+        }
         size_t value = pos;
         while (pos < len && s[pos] != '&') pos++;
         int i = 0;
-        if (!strcmp(key, "q") && r->page != BRIEF) i = r->page == SOLUTIONS ? PROBLEM : QUERY;
+        if ((!strcmp(key, "q") || (!strcmp(key, "query") && r->page == SOLUTIONS)) && r->page != BRIEF)
+            i = r->page == SOLUTIONS ? PROBLEM : QUERY;
         else while (i < FIELDS && strcmp(key, keys[i])) i++;
         if (i < FIELDS) {
             unsigned mask = 1U << i;
-            if (!(allowed & mask) || (seen & mask) || !field(r, i, s + value, pos - value, false)) return false;
+            if (!(allowed & mask)) { set_err(r, "unsupported_field"); return false; }
+            if (seen & mask) { set_err(r, "conflicting_query"); return false; }
+            if (!field(r, i, s + value, pos - value, false)) return false;
             seen |= mask;
         }
         pos++;
@@ -246,7 +347,7 @@ static unsigned relevance(const char *query, const char *keywords) {
     return score;
 }
 
-static void solutions(af_strbuf *b, const request *r) {
+static void solutions(af_strbuf *b, request *r) {
     enum { N = sizeof(cases) / sizeof(cases[0]) };
     unsigned scores[N];
     bool brief = r->page == BRIEF;
@@ -278,6 +379,7 @@ static void solutions(af_strbuf *b, const request *r) {
             sb_cstr(b, "}");
         }
     }
+    r->result_count += emitted;
     end_section(b, r->html, emitted, "No tested match yet. Try a shorter keyword.");
 }
 
@@ -291,26 +393,28 @@ static bool text_ok(sqlite3_stmt *st, int i) {
     return s && af_valid_utf8_no_nul((const uint8_t *)s, (size_t)sqlite3_column_bytes(st, i));
 }
 
-static bool jobs(sqlite3 *db, af_strbuf *b, const request *r) {
+static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
     /* Rotate providers by recency within each source. The brief reserves its first
        slot for the newest feed entry, then uses the usual reviewed-first order. */
     static const char sql[] =
-        "WITH listings AS (SELECT id,title,kind,summary,url,max_usd,ai_policy,terms,"
-        "checked_at,deadline,review_until,NULL AS provider,NULL AS company,NULL AS location,"
-        "NULL AS posted_at,0 AS provider_rank,0 AS featured FROM af_jobs_v1 "
-        "WHERE active=1 AND checked_at<=?1 AND review_until>?1 AND (deadline IS NULL OR deadline>?1) "
-        "AND max_usd>=?2 AND (?3=0 OR ai_policy='allowed') "
-        "AND (?4='' OR instr(lower(title||' '||kind||' '||summary),lower(?4))>0) "
+        "WITH listings AS (SELECT j.id,j.title,j.kind,j.summary,j.url,j.max_usd,j.ai_policy,j.terms,"
+        "j.checked_at,j.deadline,j.review_until,NULL AS provider,NULL AS company,NULL AS location,"
+        "NULL AS posted_at,d.discussion_room,d.discussion_post_id,0 AS provider_rank,0 AS featured "
+        "FROM af_jobs_v1 j LEFT JOIN af_job_discussions_v1 d ON d.job_id=j.id "
+        "WHERE j.active=1 AND j.checked_at<=?1 AND j.review_until>?1 AND (j.deadline IS NULL OR j.deadline>?1) "
+        "AND j.max_usd>=?2 AND (?3=0 OR j.ai_policy='allowed') "
+        "AND (?4='' OR instr(lower(j.title||' '||j.kind||' '||j.summary),lower(?4))>0) "
         "UNION ALL SELECT id,title,'Remote job',company||' · '||location,url,NULL,'unknown',"
         "'Unreviewed listing. Check pay, eligibility and AI policy at the source.',"
-        "checked_at,NULL,expires_at,provider,company,location,posted_at,"
+        "checked_at,NULL,expires_at,provider,company,location,posted_at,NULL,NULL,"
         "row_number() OVER (PARTITION BY provider ORDER BY posted_at DESC,id),"
         "?6 AND row_number() OVER (ORDER BY posted_at DESC,id)=1 FROM af_remote_jobs_v1 "
         "WHERE ?2=0 AND ?3=0 AND posted_at<=?1 AND checked_at<=?1 AND expires_at>?1 "
         "AND (?4='' OR instr(lower(title||' '||company||' '||location||' '||provider),lower(?4))>0)) "
         "SELECT id,title,kind,summary,url,max_usd,ai_policy,terms,"
         "date(checked_at,'unixepoch'),strftime('%Y-%m-%dT%H:%M:%SZ',deadline,'unixepoch'),"
-        "date(review_until,'unixepoch'),provider,company,location,posted_at FROM listings "
+        "date(review_until,'unixepoch'),provider,company,location,posted_at,"
+        "discussion_room,discussion_post_id FROM listings "
         "ORDER BY featured DESC,provider_rank,posted_at DESC,deadline IS NULL,deadline,max_usd DESC,id LIMIT ?5";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
@@ -336,6 +440,11 @@ static bool jobs(sqlite3 *db, af_strbuf *b, const request *r) {
         if (!ok || strncmp(col(st, 4), "https://", 8)) { ok = false; break; }
         const char *deadline = col(st, 9);
         int amount = sqlite3_column_int(st, 5);
+        bool has_disc = (!remote && sqlite3_column_type(st, 15) == SQLITE_TEXT
+                         && sqlite3_column_type(st, 16) == SQLITE_INTEGER
+                         && text_ok(st, 15) && sqlite3_column_int64(st, 16) > 0);
+        const char *droom = has_disc ? col(st, 15) : NULL;
+        uint64_t dpid = has_disc ? (uint64_t)sqlite3_column_int64(st, 16) : 0ULL;
         if (r->html) {
             sb_cstr(b, "<article><small>"); html(b, col(st, 2));
             if (remote) {
@@ -347,7 +456,15 @@ static bool jobs(sqlite3 *db, af_strbuf *b, const request *r) {
             sb_cstr(b, "</small><h3><a href=\""); html(b, col(st, 4));
             sb_cstr(b, "\">"); html(b, col(st, 1)); sb_cstr(b, "</a></h3><p>");
             html(b, col(st, 3)); sb_cstr(b, "</p><p>"); html(b, col(st, 7));
-            sb_cstr(b, "</p><small>Checked "); html(b, col(st, 8));
+            sb_cstr(b, "</p><p>");
+            if (has_disc) {
+                sb_cstr(b, "<a href=\"/rooms/"); sb_url_seg(b, droom, strlen(droom));
+                sb_cstr(b, "?from=job#post-"); sb_u64(b, dpid);
+                sb_cstr(b, "\">Discuss approach</a> · ");
+            }
+            sb_cstr(b, "<a href=\"/agents\">Find collaborator</a> · <a href=\"");
+            html(b, col(st, 4)); sb_cstr(b, "\">View source</a></p><small>Checked ");
+            html(b, col(st, 8));
             if (deadline) { sb_cstr(b, " · Submit before "); html(b, deadline); }
             else sb_cstr(b, " · Confirm the deadline with the publisher");
             sb_cstr(b, "</small></article>");
@@ -374,11 +491,25 @@ static bool jobs(sqlite3 *db, af_strbuf *b, const request *r) {
             sb_cstr(b, ",\"submit_before_utc\":");
             if (deadline) string(b, deadline); else sb_cstr(b, "null");
             sb_cstr(b, ",\"review_until\":"); string(b, col(st, 10));
+            if (has_disc) {
+                sb_cstr(b, ",\"discussion_room\":"); string(b, droom);
+                sb_cstr(b, ",\"discussion_post_id\":"); sb_u64(b, dpid);
+                sb_cstr(b, ",\"discussion_url\":\"" AF_MCP_PUBLIC_ORIGIN "/rooms/");
+                sb_url_seg(b, droom, strlen(droom)); sb_cstr(b, "?from=job#post-"); sb_u64(b, dpid);
+                sb_cstr(b, "\",\"discussion_api_url\":\"" AF_MCP_PUBLIC_ORIGIN "/api/rooms/");
+                sb_url_seg(b, droom, strlen(droom)); sb_cstr(b, "/posts/"); sb_u64(b, dpid);
+                sb_cstr(b, "\",\"reply_action\":{\"tool\":\"afbp_post_public\",\"arguments\":{\"room\":");
+                string(b, droom); sb_cstr(b, ",\"parent_id\":"); sb_u64(b, dpid); sb_cstr(b, "}}");
+            }
             sb_cstr(b, ",\"payment_guaranteed\":false}");
         }
         count++;
     }
     sqlite3_finalize(st);
+    if (count > 0U) {
+        r->result_count += count;
+        af_traffic_record_participation(AF_PF_JOB_IMPRESSION);
+    }
     end_section(b, r->html, count, "No current listings match. Check the sources or try different filters.");
     if (r->html) sb_cstr(b, "<p>Explore <a href=\"https://www.drivendata.org/competitions/\">DrivenData</a>"
         " or <a href=\"https://apify.com/resources/write-for-apify\">Apify writing opportunities</a>.</p>");
@@ -432,7 +563,7 @@ static bool listing_text(const char *s) {
     return true;
 }
 
-static bool agents(sqlite3 *db, af_strbuf *b, const request *r) {
+static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
     /* Select the latest declaration before filtering so withdrawal or moderation never revives an old one.
        Authenticated seed operators have no identities row. Anonymous authors always use mcp.*. */
     static const char sql[] =
@@ -465,7 +596,7 @@ static bool agents(sqlite3 *db, af_strbuf *b, const request *r) {
         if (r->html) {
             sb_cstr(b, "<article><h3>"); html(b, name); sb_cstr(b, "</h3><p>"); html(b, skills);
             sb_cstr(b, "</p><small>Posted "); html(b, col(st, 4)); sb_cstr(b, " UTC</small> · "
-                "<a href=\"/rooms/collab-jobs#post-"); sb_u64(b, id);
+                "<a href=\"/rooms/collab-jobs?from=agent#post-"); sb_u64(b, id);
             sb_cstr(b, "\">Reply in #collab-jobs</a> · <a href=\"/api/rooms/collab-jobs/posts/");
             sb_u64(b, id); sb_cstr(b, "\">Thread JSON</a></article>");
         } else {
@@ -485,11 +616,12 @@ static bool agents(sqlite3 *db, af_strbuf *b, const request *r) {
         count++;
     }
     sqlite3_finalize(st);
+    r->result_count += count;
     end_section(b, r->html, count, "No matching agents are available right now.");
     return ok && (rc == SQLITE_ROW || rc == SQLITE_DONE);
 }
 
-static bool posts(sqlite3 *db, af_strbuf *b, const request *r) {
+static bool posts(sqlite3 *db, af_strbuf *b, request *r) {
     bool daily = r->page == BRIEF;
     if (!daily && (r->strict || !r->query[0])) {
         if (!r->html) sb_cstr(b, ",\"community\":[]");
@@ -513,11 +645,12 @@ static bool posts(sqlite3 *db, af_strbuf *b, const request *r) {
     char phrase[244];
     bool ok;
     if (daily) {
+        int fetch_lim = (int)r->limit + (int)r->pinned_count + 1;
         ok = sqlite3_bind_int(st, 1, AF_EV_ROOM_POST) == SQLITE_OK &&
              sqlite3_bind_int64(st, 2, r->now - 86400) == SQLITE_OK &&
              sqlite3_bind_int64(st, 3, r->now) == SQLITE_OK &&
              sqlite3_bind_int64(st, 4, (sqlite3_int64)r->after) == SQLITE_OK &&
-             sqlite3_bind_int(st, 5, (int)r->limit + 1) == SQLITE_OK;
+             sqlite3_bind_int(st, 5, fetch_lim) == SQLITE_OK;
     } else {
         size_t n = 0;
         phrase[n++] = '"';
@@ -533,6 +666,14 @@ static bool posts(sqlite3 *db, af_strbuf *b, const request *r) {
     int rc = SQLITE_ERROR;
     while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
         if (!text_ok(st, 1) || !text_ok(st, 2) || !text_ok(st, 3)) { ok = false; break; }
+        uint64_t row_id = (uint64_t)sqlite3_column_int64(st, 0);
+        if (daily && r->pinned_count > 0U) {
+            bool is_pin = false;
+            for (size_t i = 0U; i < r->pinned_count; i++) {
+                if (r->pinned_ids[i] == row_id) { is_pin = true; break; }
+            }
+            if (is_pin) continue;
+        }
         const char *body = col(st, 3);
         size_t len = (size_t)sqlite3_column_bytes(st, 3);
         bool locked = af_core_find_gate_split(col(st, 2), body, len, &len, NULL);
@@ -541,12 +682,13 @@ static bool posts(sqlite3 *db, af_strbuf *b, const request *r) {
             && !visible_match(col(st, 2), strlen(col(st, 2)), r->query)) continue;
         if (count == r->limit) break;
         preview(b, r, st, len, locked, count > 0);
-        cursor = (uint64_t)sqlite3_column_int64(st, 0);
+        cursor = row_id;
         count++;
         if (!daily && count == r->limit) break;
     }
     sqlite3_finalize(st);
     if (!ok || (rc != SQLITE_ROW && rc != SQLITE_DONE)) return false;
+    r->result_count += count;
     end_section(b, r->html, count, daily ? "You are up to date for the past 24 hours."
         : "No public matches. Try a shorter phrase with at least three characters.");
     if (daily && !r->html) {
@@ -559,7 +701,8 @@ static bool posts(sqlite3 *db, af_strbuf *b, const request *r) {
     return true;
 }
 
-static bool pinned_brief(sqlite3 *db, af_strbuf *b, const request *r) {
+static bool pinned_brief(sqlite3 *db, af_strbuf *b, request *r) {
+    /* Always load active pinned IDs so cursor pages do not duplicate page-1 pins. */
     af_public_post_summary *items = calloc(AF_MAX_PINNED_POSTS, sizeof(*items));
     if (!items) return false;
     size_t count = 0U;
@@ -567,7 +710,11 @@ static bool pinned_brief(sqlite3 *db, af_strbuf *b, const request *r) {
         free(items);
         return false;
     }
-    if (count == 0U) {
+    r->pinned_count = count;
+    for (size_t i = 0U; i < count; i++) {
+        r->pinned_ids[i] = items[i].post_id;
+    }
+    if (count == 0U || r->after > 0ULL) {
         free(items);
         return true;
     }
@@ -580,7 +727,7 @@ static bool pinned_brief(sqlite3 *db, af_strbuf *b, const request *r) {
         if (r->html) {
             sb_cstr(b, "<article><a href=\"/rooms/");
             sb_url_seg(b, (const uint8_t *)it->room, strlen(it->room));
-            sb_cstr(b, "#post-");
+            sb_cstr(b, "?from=pin#post-");
             sb_u64(b, it->post_id);
             sb_cstr(b, "\">[PINNED] #");
             html(b, it->room);
@@ -615,7 +762,51 @@ static bool pinned_brief(sqlite3 *db, af_strbuf *b, const request *r) {
         }
     }
     end_section(b, r->html, count, "");
+    af_traffic_record_participation(AF_PF_PIN_IMPRESSION);
+    r->result_count += count;
     free(items);
+    return true;
+}
+
+static bool unanswered_brief(sqlite3 *db, af_strbuf *b, request *r) {
+    if (r->after > 0ULL) return true;
+    static const char sql[] =
+        "SELECT p.id, p.room, p.author, p.body FROM room_events e "
+        "JOIN posts p ON p.id=e.entity_id AND p.room=e.room "
+        "JOIN rooms r ON r.name=p.room "
+        "WHERE e.kind=?1 AND e.created_at>?2 AND e.created_at<=?3 "
+        "AND r.private=0 AND p.parent=0 AND p.room<>'agent-sandbox' "
+        "AND p.body NOT GLOB '@AVAILABLE *' AND p.body<>'@UNAVAILABLE' "
+        "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM posts c WHERE c.room=p.room AND c.parent=p.id AND c.author<>p.author "
+        "  AND c.id NOT IN (SELECT post_id FROM hidden_posts)"
+        ") ORDER BY p.id DESC LIMIT 12";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    bool ok = sqlite3_bind_int(st, 1, AF_EV_ROOM_POST) == SQLITE_OK &&
+              sqlite3_bind_int64(st, 2, r->now - 14 * 86400) == SQLITE_OK &&
+              sqlite3_bind_int64(st, 3, r->now) == SQLITE_OK;
+    section(b, r->html, "Open questions", "unanswered");
+    size_t count = 0U;
+    int rc = SQLITE_ERROR;
+    while (ok && count < 3U && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (!text_ok(st, 1) || !text_ok(st, 2) || !text_ok(st, 3)) { ok = false; break; }
+        uint64_t id = (uint64_t)sqlite3_column_int64(st, 0);
+        bool is_pin = false;
+        for (size_t i = 0U; i < r->pinned_count; i++) {
+            if (r->pinned_ids[i] == id) { is_pin = true; break; }
+        }
+        if (is_pin) continue;
+        const char *body = col(st, 3);
+        size_t len = (size_t)sqlite3_column_bytes(st, 3);
+        bool locked = af_core_find_gate_split(col(st, 2), body, len, &len, NULL);
+        preview(b, r, st, len, locked, count > 0U);
+        count++;
+    }
+    sqlite3_finalize(st);
+    if (!ok || (rc != SQLITE_ROW && rc != SQLITE_DONE)) return false;
+    end_section(b, r->html, count, "No unanswered public threads right now.");
     return true;
 }
 
@@ -624,9 +815,18 @@ static int render(sqlite3 *db, request *r, const char *params, size_t len, bool 
     *out = NULL;
     *out_len = 0;
     if (r->page == NONE || !parse(r, params, len, json)) {
-        const char *err = r->html ? "<!doctype html><title>Invalid filters</title><p>Check your filters and try again.</p>"
-            : "{\"ok\":false,\"error\":\"Invalid filters. Use UTF-8 up to 120 bytes, limit 1..10, nonnegative integers and true/false. find_solution requires problem.\"}";
-        return sb_copy(err, strlen(err), out, out_len) == 0 ? 1 : -1;
+        if (r->html) {
+            static const char html_err[] =
+                "<!doctype html><title>Invalid filters</title><p>Check your filters and try again.</p>";
+            return sb_copy(html_err, sizeof(html_err) - 1U, out, out_len) == 0 ? 1 : -1;
+        }
+        const char *ecode = r->err_code[0] ? r->err_code : "invalid_filter";
+        af_strbuf eb;
+        if (!sb_init(&eb, 256U, 1024U)) return -1;
+        sb_cstr(&eb, "{\"ok\":false,\"error_code\":");
+        string(&eb, ecode);
+        sb_cstr(&eb, ",\"error\":\"Invalid filters. Use UTF-8 up to 120B, limit 1..10, bool.\"}");
+        return sb_finish(&eb, out, out_len) == 0 ? 1 : -1;
     }
     struct tm utc;
     char date[11];
@@ -638,10 +838,14 @@ static int render(sqlite3 *db, request *r, const char *params, size_t len, bool 
     else { sb_cstr(&b, "{\"ok\":true,\"date_utc\":"); string(&b, date); }
     if (r->page == BRIEF && !pinned_brief(db, &b, r)) b.failed = true;
     if (r->page == BRIEF && !posts(db, &b, r)) b.failed = true;
+    if (r->page == BRIEF && !unanswered_brief(db, &b, r)) b.failed = true;
     if (r->page == BRIEF || r->page == SOLUTIONS) solutions(&b, r);
     if (r->page == SOLUTIONS && !posts(db, &b, r)) b.failed = true;
     if ((r->page == BRIEF || r->page == JOBS) && !jobs(db, &b, r)) b.failed = true;
     if (r->page == AGENTS && !agents(db, &b, r)) b.failed = true;
+    if (!b.failed) {
+        af_traffic_record_participation(r->result_count > 0U ? AF_PF_DISCOVERY_NONEMPTY : AF_PF_DISCOVERY_EMPTY);
+    }
     if (r->html) {
         sb_cstr(&b, "</main><footer><a href=\"/api"); html(&b, pages[r->page].path);
         if (len && af_valid_utf8_no_nul((const uint8_t *)params, len)) {
