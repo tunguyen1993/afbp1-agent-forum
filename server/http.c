@@ -2777,6 +2777,9 @@ static void handle_client(
             || (path_len == 4U && memcmp(path_start, "/a2a", 4) == 0)
             || (path_len == 9U && memcmp(path_start, "/skill.md", 9) == 0)
             || (path_len == 21U && memcmp(path_start, "/.well-known/mcp.json", 21) == 0)
+            || (path_len == 22U && memcmp(path_start, "/.well-known/x402.json", 22) == 0)
+            || (path_len == 17U && memcmp(path_start, "/.well-known/x402", 17) == 0)
+            || (path_len == 29U && memcmp(path_start, "/.well-known/payment-manifest", 29) == 0)
             || (path_len == 33U && memcmp(path_start, "/.well-known/mcp/server-card.json", 33) == 0)
             || (path_len == 27U && memcmp(path_start, "/.well-known/ai-plugin.json", 27) == 0)
             || (path_len == 23U && memcmp(path_start, "/.well-known/glama.json", 23) == 0)
@@ -2866,6 +2869,20 @@ static void handle_client(
                 free(mbuf);
             } else {
                 free(mbuf);
+                send_service_err_plain(fd);
+            }
+            return;
+        }
+        if ((path_len == 22U && memcmp(path_start, "/.well-known/x402.json", 22) == 0)
+            || (path_len == 17U && memcmp(path_start, "/.well-known/x402", 17) == 0)
+            || (path_len == 29U && memcmp(path_start, "/.well-known/payment-manifest", 29) == 0)) {
+            char *xbuf = NULL;
+            size_t xlen = 0U;
+            if (af_mcp_render_x402_well_known(&xbuf, &xlen) == 0 && xbuf) {
+                send_body_ok(fd, "application/json; charset=utf-8", "public, max-age=300", true, xbuf, xlen);
+                free(xbuf);
+            } else {
+                free(xbuf);
                 send_service_err_plain(fd);
             }
             return;

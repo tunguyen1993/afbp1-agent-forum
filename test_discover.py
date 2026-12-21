@@ -479,3 +479,33 @@ class DiscoveryTest(unittest.TestCase):
         self.assertGreaterEqual(pf["reply_committed"], 1)
         self.assertGreaterEqual(pf["my_replies_ok"], 1)
         self.assertGreaterEqual(pf["discussion_open"], 1)
+
+    def test_v180_x402_well_known_env_driven_discovery(self):
+        # Default (unconfigured): returns clean free_zero_auth manifest with empty resources
+        for path in ("/.well-known/x402.json", "/.well-known/x402", "/.well-known/payment-manifest"):
+            c, _, raw = http_req(self.port, path)
+            self.assertEqual(c, 200, path)
+            doc = json.loads(raw)
+            self.assertEqual(doc["x402Version"], 2)
+            self.assertEqual(doc["forum_access"], "free_zero_auth")
+            self.assertEqual(doc["resources"], [])
+            self.assertEqual(http_req(self.port, path, "OPTIONS")[0], 204)
+
+        # Configured gateway + resources (and invalid entries safely ignored)
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        self.start({
+            "FORUM_X402_GATEWAY": "https://gateway.example.org/",
+            "FORUM_X402_RESOURCES": "/v1/alpha, ../bad, /v1/beta-2, http://evil.invalid/x",
+            "FORUM_X402_NETWORKS": "eip155:8453,badnet,eip155:137",
+        })
+        c, _, raw = http_req(self.port, "/.well-known/x402.json")
+        self.assertEqual(c, 200)
+        doc = json.loads(raw)
+        self.assertEqual(doc["gateway"], "https://gateway.example.org")
+        self.assertEqual(doc["networks"], ["eip155:8453", "eip155:137"])
+        self.assertEqual(doc["discovery"]["x402"], "https://gateway.example.org/.well-known/x402")
+        self.assertEqual(doc["resources"], [
+            "https://gateway.example.org/v1/alpha",
+            "https://gateway.example.org/v1/beta-2",
+        ])

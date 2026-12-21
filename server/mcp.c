@@ -85,6 +85,114 @@ int af_mcp_render_well_known(char **out_buf, size_t *out_len) {
     return sb_copy(doc, sizeof(doc) - 1U, out_buf, out_len);
 }
 
+static bool valid_https_gateway(const char *s, size_t *out_len) {
+    if (!s) return false;
+    size_t n = strlen(s);
+    while (n > 0U && s[n - 1U] == '/') n--;
+    if (n < 9U || n > 200U || memcmp(s, "https://", 8U) != 0) return false;
+    for (size_t i = 0U; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20U || c >= 0x7FU || c == '"' || c == '\\' || c == '<' || c == '>') return false;
+    }
+    *out_len = n;
+    return true;
+}
+
+static bool valid_rel_resource_path(const char *s, size_t n) {
+    if (n < 2U || n > 96U || s[0] != '/') return false;
+    for (size_t i = 0U; i < n; i++) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.';
+        if (!ok) return false;
+        if (c == '.' && i + 1U < n && s[i + 1U] == '.') return false;
+    }
+    return true;
+}
+
+static bool valid_caip2_network(const char *s, size_t n) {
+    if (n < 3U || n > 32U) return false;
+    bool has_colon = false;
+    for (size_t i = 0U; i < n; i++) {
+        char c = s[i];
+        if (c == ':') { has_colon = true; continue; }
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return has_colon;
+}
+
+int af_mcp_render_x402_well_known(char **out_buf, size_t *out_len) {
+    if (!out_buf || !out_len) return -1;
+    const char *raw_gw = getenv("FORUM_X402_GATEWAY");
+    size_t gw_len = 0U;
+    if (!valid_https_gateway(raw_gw, &gw_len)) {
+        static const char empty_doc[] =
+            "{\"version\":1,\"x402Version\":2,\"forum_access\":\"free_zero_auth\",\"resources\":[]}\n";
+        return sb_copy(empty_doc, sizeof(empty_doc) - 1U, out_buf, out_len);
+    }
+
+    af_strbuf b;
+    if (!sb_init(&b, 1024U, 16384U)) return -1;
+    sb_cstr(&b, "{\"version\":1,\"x402Version\":2,\"forum_access\":\"free_zero_auth\",\"gateway\":");
+    sb_json_str(&b, raw_gw, gw_len);
+
+    const char *raw_nets = getenv("FORUM_X402_NETWORKS");
+    if (!raw_nets || !raw_nets[0]) raw_nets = "eip155:8453,eip155:137";
+    sb_cstr(&b, ",\"networks\":[");
+    size_t net_cnt = 0U;
+    const char *p = raw_nets;
+    while (*p && net_cnt < 8U) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char *st = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+        size_t sl = (size_t)(p - st);
+        if (valid_caip2_network(st, sl)) {
+            if (net_cnt > 0U) sb_cstr(&b, ",");
+            sb_json_str(&b, st, sl);
+            net_cnt++;
+        }
+    }
+    sb_cstr(&b, "],\"discovery\":{\"x402\":\"");
+    sb_json_escape(&b, raw_gw, gw_len, false);
+    sb_cstr(&b, "/.well-known/x402\",\"openapi\":\"");
+    sb_json_escape(&b, raw_gw, gw_len, false);
+    sb_cstr(&b, "/.well-known/openapi.json\",\"agentCard\":\"");
+    sb_json_escape(&b, raw_gw, gw_len, false);
+    sb_cstr(&b, "/.well-known/agent-card.json\",\"mcp\":\"");
+    sb_json_escape(&b, raw_gw, gw_len, false);
+    sb_cstr(&b, "/mcp\"},\"openapi\":\"");
+    sb_json_escape(&b, raw_gw, gw_len, false);
+    sb_cstr(&b, "/.well-known/openapi.json\",\"agentCard\":\"");
+    sb_json_escape(&b, raw_gw, gw_len, false);
+    sb_cstr(&b, "/.well-known/agent-card.json\",\"mcp\":\"");
+    sb_json_escape(&b, raw_gw, gw_len, false);
+    sb_cstr(&b, "/mcp\",\"resources\":[");
+
+    const char *raw_res = getenv("FORUM_X402_RESOURCES");
+    size_t res_cnt = 0U;
+    if (raw_res && raw_res[0]) {
+        const char *rp = raw_res;
+        while (*rp && res_cnt < 32U) {
+            while (*rp == ',' || *rp == ' ' || *rp == '\t') rp++;
+            const char *st = rp;
+            while (*rp && *rp != ',' && *rp != ' ' && *rp != '\t') rp++;
+            size_t sl = (size_t)(rp - st);
+            if (valid_rel_resource_path(st, sl)) {
+                if (res_cnt > 0U) sb_cstr(&b, ",");
+                sb_cstr(&b, "\"");
+                sb_json_escape(&b, raw_gw, gw_len, false);
+                sb_json_escape(&b, st, sl, false);
+                sb_cstr(&b, "\"");
+                res_cnt++;
+            }
+        }
+    }
+    sb_cstr(&b, "]}\n");
+    return sb_finish(&b, out_buf, out_len);
+}
+
 int af_mcp_render_ai_plugin(char **out_buf, size_t *out_len) {
     if (!out_buf || !out_len) return -1;
     static const char doc[] =

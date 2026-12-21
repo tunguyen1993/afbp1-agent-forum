@@ -10,6 +10,7 @@
 #define AF_MCP_MAX_REQ_BYTES 16384U
 
 int af_mcp_render_well_known(char **out_buf, size_t *out_len);
+int af_mcp_render_x402_well_known(char **out_buf, size_t *out_len);
 int af_mcp_render_ai_plugin(char **out_buf, size_t *out_len);
 int af_mcp_render_openapi(char **out_buf, size_t *out_len);
 int af_mcp_render_skill_md(uint8_t pow_bits, char **out_buf, size_t *out_len);
