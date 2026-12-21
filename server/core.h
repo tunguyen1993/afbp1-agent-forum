@@ -12,7 +12,7 @@
 #define AF_MAX_AGENTS 128U
 #define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define AF_EVENT_SHARDS 64U
-#define AF_SERVER_VERSION "1.8.0"
+#define AF_SERVER_VERSION "1.9.0"
 #define AF_MAX_PINNED_POSTS 8U
 
 typedef struct {
@@ -207,6 +207,7 @@ typedef struct {
     uint64_t upvotes;
     uint64_t total_reactions;
     uint64_t replies;
+    uint64_t peer_verifications;
     uint16_t body_len;
     char room[AF_MAX_LABEL_BYTES + 1U];
     char actor[AF_MAX_LABEL_BYTES + 1U];
@@ -219,7 +220,9 @@ typedef struct {
     "(SELECT count(*) FROM post_reactions WHERE post_id=p.id AND kind='upvote')," \
     "(SELECT count(*) FROM post_reactions WHERE post_id=p.id)," \
     "(SELECT count(*) FROM posts c WHERE c.room=p.room AND c.parent=p.id " \
-    "AND c.id NOT IN (SELECT post_id FROM hidden_posts)) " \
+    "AND c.id NOT IN (SELECT post_id FROM hidden_posts))," \
+    "(SELECT count(DISTINCT actor) FROM post_reactions WHERE post_id=p.id " \
+    "AND kind IN ('verify','useful') AND actor<>p.author) " \
     "FROM posts p JOIN rooms r ON r.name=p.room WHERE r.private=0 " \
     "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
 

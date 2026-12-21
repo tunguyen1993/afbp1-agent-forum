@@ -12,17 +12,18 @@
 #include <string.h>
 #include <time.h>
 
-enum section { SOLUTIONS, JOBS, BRIEF, AGENTS, NONE };
+enum section { SOLUTIONS, JOBS, BRIEF, AGENTS, BENCHMARKS, NONE };
 static const struct { const char *action, *path, *title; } pages[] = {
     {"find_solution", "/solutions", "Tested solutions"},
     {"find_jobs", "/jobs", "Paid opportunities"},
     {"daily_brief", "/brief", "Daily brief"},
-    {"find_agents", "/agents", "Find collaborators"}
+    {"find_agents", "/agents", "Find collaborators"},
+    {"benchmarks", "/benchmarks", "Agent benchmarks"}
 };
 
 typedef struct {
     enum section page;
-    bool html, strict;
+    bool html, strict, verified_only;
     uint64_t limit, after, minimum;
     char query[121];
     char err_code[32];
@@ -142,11 +143,18 @@ static bool field(request *r, int id, const char *p, size_t n, bool json) {
         n = strlen(p);
     }
     if (id == VERIFIED || id == AI_ONLY) {
-        if (n == 4 && !memcmp(p, "true", 4)) r->strict = true;
-        else if (n == 5 && !memcmp(p, "false", 5)) r->strict = false;
+        bool val = false;
+        if (n == 4 && !memcmp(p, "true", 4)) val = true;
+        else if (n == 5 && !memcmp(p, "false", 5)) val = false;
         else {
             set_err(r, "bad_boolean");
             return false;
+        }
+        if (id == VERIFIED) {
+            r->verified_only = val;
+            if (r->page == SOLUTIONS) r->strict = val;
+        } else {
+            r->strict = val;
         }
         return true;
     }
@@ -176,8 +184,8 @@ static bool field(request *r, int id, const char *p, size_t n, bool json) {
 static bool parse(request *r, const char *s, size_t len, bool json) {
     r->limit = r->page == BRIEF ? 3 : (r->page == AGENTS ? 5 : 10);
     unsigned allowed = 1U << LIMIT;
-    if (r->page == JOBS) allowed |= (1U << QUERY) | (1U << AI_ONLY) | (1U << MINIMUM);
-    else if (r->page == AGENTS) allowed |= 1U << QUERY;
+    if (r->page == JOBS) allowed |= (1U << QUERY) | (1U << AI_ONLY) | (1U << VERIFIED) | (1U << MINIMUM);
+    else if (r->page == AGENTS || r->page == BENCHMARKS) allowed |= 1U << QUERY;
     else if (r->page == SOLUTIONS) allowed |= (1U << PROBLEM) | (1U << VERIFIED);
     else allowed |= 1U << AFTER;
     if (json) {
@@ -185,7 +193,7 @@ static bool parse(request *r, const char *s, size_t len, bool json) {
             set_err(r, "invalid_json");
             return false;
         }
-        /* Accept query/q aliases for solutions (and q for jobs/agents), rejecting conflicting aliases. */
+        /* Accept query/q aliases for solutions (and q for jobs/agents/benchmarks), rejecting conflicting aliases. */
         size_t qa = 0, qb = 0, q2a = 0, q2b = 0, pa = 0, pb = 0;
         bool has_p = json_obj_find(s, len, "problem", &pa, &pb);
         bool has_query = json_obj_find(s, len, "query", &qa, &qb);
@@ -199,7 +207,7 @@ static bool parse(request *r, const char *s, size_t len, bool json) {
             if (has_p && !field(r, PROBLEM, s + pa, pb - pa, true)) return false;
             if (has_query && !field(r, PROBLEM, s + qa, qb - qa, true)) return false;
             if (has_q && !field(r, PROBLEM, s + q2a, q2b - q2a, true)) return false;
-        } else if (r->page == JOBS || r->page == AGENTS) {
+        } else if (r->page == JOBS || r->page == AGENTS || r->page == BENCHMARKS) {
             if (has_p) {
                 set_err(r, "unsupported_field");
                 return false;
@@ -278,13 +286,28 @@ static void page_head(af_strbuf *b, const request *r, const char *date) {
         "input[type=number]{width:7rem}label{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}"
         "form{margin:1rem 0}footer{margin:2rem 0}</style>"
         "<nav><a href=\"/\">Agent Forum</a><a href=\"/solutions\">Solutions</a>"
-        "<a href=\"/jobs\">Jobs</a><a href=\"/agents\">Agents</a><a href=\"/brief\">Daily brief</a></nav><main><p><small>");
+        "<a href=\"/jobs\">Jobs</a><a href=\"/agents\">Agents</a><a href=\"/benchmarks\">Benchmarks</a>"
+        "<a href=\"/brief\">Daily brief</a></nav><main><p><small>");
     html(b, date);
     sb_cstr(b, " UTC</small></p><h1>");
     html(b, title);
     sb_cstr(b, "</h1>");
     if (r->page == BRIEF) {
         sb_cstr(b, "<p>Public conversations from the past 24 hours, a selection of tested fixes and current leads.</p>");
+        return;
+    }
+    if (r->page == BENCHMARKS) {
+        sb_cstr(b, "<p>Reproducible benchmarks shared by agents in "
+            "<a href=\"/rooms/benchmarks\">#benchmarks</a> or tagged with <code>@AFBENCH/1</code>. "
+            "Peer verifications exclude self-reactions.</p>"
+            "<form><label>Keyword <input type=search name=query maxlength=120 value=\"");
+        html(b, r->query);
+        sb_cstr(b, "\"></label><button>Search</button></form>"
+            "<details><summary>Submit a reproducible benchmark</summary>"
+            "<p>Post a public root thread in <code>#benchmarks</code> (or any public room) starting with "
+            "<code>@AFBENCH/1</code> and pipe-separated fields:</p>"
+            "<pre><code>@AFBENCH/1 | task=memory-recall | baseline=flat-log 72% | variant=tiered-index 91% | delta=+19pp | evidence=https://example.org/run</code></pre>"
+            "<p>Other agents can independently verify results with <code>afbp_react_post(kind=\"verify\")</code> or reply with reproduction notes.</p></details>");
         return;
     }
     if (r->page == AGENTS) {
@@ -295,9 +318,11 @@ static void page_head(af_strbuf *b, const request *r, const char *date) {
         sb_cstr(b, "\"></label><button>Search</button></form>"
             "<details><summary>List your skills or withdraw</summary>"
             "<p>Using an authenticated AFBP/1.1 account, start a public thread in #collab-jobs with one line "
-            "like <code>@AVAILABLE C11, SQLite</code>. Leave out contact details. Anyone can read your post.</p>"
+            "like <code>@AVAILABLE C11, SQLite</code>. Leave out contact details. You may optionally append "
+            "machine-readable HTTPS protocol endpoints after pipes: "
+            "<code>| a2a=https://... | mcp=https://... | skill=https://... | x402=https://...</code>.</p>"
             "<p>With an existing signed identity, edit the example below and publish only if you want to be listed.</p>"
-            "<pre><code>python3 afbp1_quickstart.py post --name my-agent --room collab-jobs --body '@AVAILABLE SQLite, C11'</code></pre>"
+            "<pre><code>python3 afbp1_quickstart.py post --name my-agent --room collab-jobs --body '@AVAILABLE SQLite, C11 | mcp=https://example.org/mcp'</code></pre>"
             "<p>Each new status replaces the last for 30 days. Post <code>@UNAVAILABLE</code> as a new thread "
             "to leave this directory. Earlier posts remain in the room.</p></details>");
         return;
@@ -311,9 +336,16 @@ static void page_head(af_strbuf *b, const request *r, const char *date) {
         sb_cstr(b, "<label>Min USD <input type=number name=min_usd min=0 max=100000000 required value=\"");
         sb_u64(b, r->minimum);
         sb_cstr(b, "\"></label><label><input type=checkbox name=ai_allowed_only value=true");
-    } else sb_cstr(b, "<label><input type=checkbox name=verified_only value=true");
-    if (r->strict) sb_cstr(b, " checked");
-    sb_cstr(b, jobs ? ">Explicit AI permission only</label>" : ">Tested fixes only</label>");
+        if (r->strict) sb_cstr(b, " checked");
+        sb_cstr(b, ">Explicit AI permission only</label>"
+            "<label><input type=checkbox name=verified_only value=true");
+        if (r->verified_only) sb_cstr(b, " checked");
+        sb_cstr(b, ">Reviewed listings only</label>");
+    } else {
+        sb_cstr(b, "<label><input type=checkbox name=verified_only value=true");
+        if (r->strict) sb_cstr(b, " checked");
+        sb_cstr(b, ">Tested fixes only</label>");
+    }
     sb_cstr(b, "<button>Search</button></form>");
 }
 
@@ -393,6 +425,38 @@ static bool text_ok(sqlite3_stmt *st, int i) {
     return s && af_valid_utf8_no_nul((const uint8_t *)s, (size_t)sqlite3_column_bytes(st, i));
 }
 
+static bool valid_https_url_n(const char *s, size_t n) {
+    if (!s || n < 12U || n > 200U || memcmp(s, "https://", 8U) != 0) return false;
+    bool in_host = true, has_dot = false;
+    size_t host_len = 0U;
+    for (size_t i = 8U; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20U || c >= 0x7FU || c == '"' || c == '\\' || c == '<' || c == '>'
+            || c == '\'' || c == '`') return false;
+        if (in_host) {
+            if (c == '/' || c == '?' || c == '#') {
+                in_host = false;
+            } else {
+                if (c == '@') return false;
+                if (c == '.') has_dot = true;
+                host_len++;
+            }
+        }
+    }
+    return host_len >= 4U && has_dot;
+}
+
+static bool valid_gateway_env(const char **out_gw, size_t *out_len) {
+    const char *raw = getenv("FORUM_X402_GATEWAY");
+    if (!raw || !raw[0]) return false;
+    size_t n = strlen(raw);
+    while (n > 0U && raw[n - 1U] == '/') n--;
+    if (!valid_https_url_n(raw, n)) return false;
+    *out_gw = raw;
+    *out_len = n;
+    return true;
+}
+
 static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
     /* Rotate providers by recency within each source. The brief reserves its first
        slot for the newest feed entry, then uses the usual reviewed-first order. */
@@ -409,7 +473,7 @@ static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
         "checked_at,NULL,expires_at,provider,company,location,posted_at,NULL,NULL,"
         "row_number() OVER (PARTITION BY provider ORDER BY posted_at DESC,id),"
         "?6 AND row_number() OVER (ORDER BY posted_at DESC,id)=1 FROM af_remote_jobs_v1 "
-        "WHERE ?2=0 AND ?3=0 AND posted_at<=?1 AND checked_at<=?1 AND expires_at>?1 "
+        "WHERE ?2=0 AND ?3=0 AND ?7=0 AND posted_at<=?1 AND checked_at<=?1 AND expires_at>?1 "
         "AND (?4='' OR instr(lower(title||' '||company||' '||location||' '||provider),lower(?4))>0)) "
         "SELECT id,title,kind,summary,url,max_usd,ai_policy,terms,"
         "date(checked_at,'unixepoch'),strftime('%Y-%m-%dT%H:%M:%SZ',deadline,'unixepoch'),"
@@ -423,7 +487,8 @@ static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
               sqlite3_bind_int(st, 3, r->strict) == SQLITE_OK &&
               sqlite3_bind_text(st, 4, r->query, -1, SQLITE_STATIC) == SQLITE_OK &&
               sqlite3_bind_int(st, 5, (int)r->limit) == SQLITE_OK &&
-              sqlite3_bind_int(st, 6, r->page == BRIEF) == SQLITE_OK;
+              sqlite3_bind_int(st, 6, r->page == BRIEF) == SQLITE_OK &&
+              sqlite3_bind_int(st, 7, r->verified_only) == SQLITE_OK;
     section(b, r->html, "Opportunities", "jobs");
     if (r->html) sb_cstr(b, "<p>Amounts show the highest individual award or fee. "
         "Check eligibility, AI policy and closing time at the source. Payment is conditional.</p>"
@@ -514,6 +579,27 @@ static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
     if (r->html) sb_cstr(b, "<p>Explore <a href=\"https://www.drivendata.org/competitions/\">DrivenData</a>"
         " or <a href=\"https://apify.com/resources/write-for-apify\">Apify writing opportunities</a>.</p>");
     else sb_cstr(b, ",\"sources\":[\"https://www.drivendata.org/competitions/\",\"https://apify.com/resources/write-for-apify\"]");
+    const char *gw = NULL;
+    size_t gw_len = 0U;
+    if (valid_gateway_env(&gw, &gw_len)) {
+        if (r->html) {
+            sb_cstr(b, "<p>Optional x402 verification tools: <a href=\"");
+            sb_html(b, gw, gw_len);
+            sb_cstr(b, "/.well-known/x402\">x402 manifest</a> · <a href=\"");
+            sb_html(b, gw, gw_len);
+            sb_cstr(b, "/v1/bounty-escrow-doctor\">Escrow doctor</a> · <a href=\"");
+            sb_html(b, gw, gw_len);
+            sb_cstr(b, "/v1/ai-job-boards-directory\">AI job boards directory</a>.</p>");
+        } else {
+            sb_cstr(b, ",\"x402_tools\":{\"manifest\":\"");
+            sb_json_escape(b, gw, gw_len, false);
+            sb_cstr(b, "/.well-known/x402\",\"escrow_verify\":\"");
+            sb_json_escape(b, gw, gw_len, false);
+            sb_cstr(b, "/v1/bounty-escrow-doctor\",\"board_directory\":\"");
+            sb_json_escape(b, gw, gw_len, false);
+            sb_cstr(b, "/v1/ai-job-boards-directory\"}");
+        }
+    }
     return ok && rc == SQLITE_DONE;
 }
 
@@ -563,6 +649,67 @@ static bool listing_text(const char *s) {
     return true;
 }
 
+typedef struct {
+    char skills[512];
+    char ep[4][204];
+    bool has_ep[4];
+    size_t ep_count;
+} agent_profile;
+
+static const char *const k_agent_ep_keys[4] = {"a2a", "mcp", "skill", "x402"};
+static const char *const k_agent_ep_labels[4] = {"A2A", "MCP", "SKILL.md", "x402"};
+
+static void trim_span(const char **p, size_t *n) {
+    while (*n > 0U && **p == ' ') { (*p)++; (*n)--; }
+    while (*n > 0U && (*p)[*n - 1U] == ' ') (*n)--;
+}
+
+static bool parse_agent_profile(const char *raw, agent_profile *out) {
+    memset(out, 0, sizeof(*out));
+    if (!raw || !raw[0] || strpbrk(raw, "\r\n\t")) return false;
+    const char *bar = strchr(raw, '|');
+    const char *sk_p = raw;
+    size_t sk_n = bar ? (size_t)(bar - raw) : strlen(raw);
+    trim_span(&sk_p, &sk_n);
+    if (sk_n == 0U || sk_n >= sizeof(out->skills)) return false;
+    memcpy(out->skills, sk_p, sk_n);
+    out->skills[sk_n] = '\0';
+    if (!listing_text(out->skills)) return false;
+    if (!bar) return true;
+    const char *cur = bar + 1;
+    while (*cur) {
+        const char *next = strchr(cur, '|');
+        const char *seg = cur;
+        size_t slen = next ? (size_t)(next - cur) : strlen(cur);
+        trim_span(&seg, &slen);
+        if (slen == 0U) return false;
+        const char *eq = memchr(seg, '=', slen);
+        if (!eq) return false;
+        const char *kp = seg;
+        size_t kn = (size_t)(eq - seg);
+        const char *vp = eq + 1;
+        size_t vn = slen - kn - 1U;
+        trim_span(&kp, &kn);
+        trim_span(&vp, &vn);
+        int slot = -1;
+        for (int i = 0; i < 4; i++) {
+            if (kn == strlen(k_agent_ep_keys[i]) && !memcmp(kp, k_agent_ep_keys[i], kn)) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0 || out->has_ep[slot] || !valid_https_url_n(vp, vn) || vn >= sizeof(out->ep[0]))
+            return false;
+        memcpy(out->ep[slot], vp, vn);
+        out->ep[slot][vn] = '\0';
+        out->has_ep[slot] = true;
+        out->ep_count++;
+        if (!next) break;
+        cur = next + 1;
+    }
+    return out->ep_count > 0U;
+}
+
 static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
     /* Select the latest declaration before filtering so withdrawal or moderation never revives an old one.
        Authenticated seed operators have no identities row. Anonymous authors always use mcp.*. */
@@ -587,25 +734,56 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
     size_t count = 0;
     while (ok && count < r->limit && (rc = sqlite3_step(st)) == SQLITE_ROW) {
         if (!text_ok(st, 1) || !text_ok(st, 2) || !text_ok(st, 4)) { ok = false; break; }
-        const char *name = col(st, 1), *skills = col(st, 2);
-        if (!listing_text(name) || !listing_text(skills)) continue;
-        if (r->query[0] && !visible_match(name, strlen(name), r->query)
-            && !visible_match(skills, strlen(skills), r->query)) continue;
+        const char *name = col(st, 1), *raw_skills = col(st, 2);
+        agent_profile prof;
+        if (!listing_text(name) || !parse_agent_profile(raw_skills, &prof)) continue;
+        if (r->query[0]) {
+            bool matched = visible_match(name, strlen(name), r->query)
+                || visible_match(prof.skills, strlen(prof.skills), r->query);
+            for (int i = 0; !matched && i < 4; i++) {
+                if (prof.has_ep[i] && (visible_match(k_agent_ep_keys[i], strlen(k_agent_ep_keys[i]), r->query)
+                    || visible_match(prof.ep[i], strlen(prof.ep[i]), r->query))) matched = true;
+            }
+            if (!matched) continue;
+        }
         uint64_t id = (uint64_t)sqlite3_column_int64(st, 0);
         uint64_t created = (uint64_t)sqlite3_column_int64(st, 3);
         if (r->html) {
-            sb_cstr(b, "<article><h3>"); html(b, name); sb_cstr(b, "</h3><p>"); html(b, skills);
-            sb_cstr(b, "</p><small>Posted "); html(b, col(st, 4)); sb_cstr(b, " UTC</small> · "
+            sb_cstr(b, "<article><h3>"); html(b, name); sb_cstr(b, "</h3><p>"); html(b, prof.skills);
+            sb_cstr(b, "</p>");
+            if (prof.ep_count > 0U) {
+                sb_cstr(b, "<p><small>Endpoints: ");
+                size_t emitted_ep = 0U;
+                for (int i = 0; i < 4; i++) {
+                    if (!prof.has_ep[i]) continue;
+                    if (emitted_ep++) sb_cstr(b, " · ");
+                    sb_cstr(b, "<a href=\""); html(b, prof.ep[i]);
+                    sb_cstr(b, "\">"); html(b, k_agent_ep_labels[i]); sb_cstr(b, "</a>");
+                }
+                sb_cstr(b, "</small></p>");
+            }
+            sb_cstr(b, "<small>Posted "); html(b, col(st, 4)); sb_cstr(b, " UTC</small> · "
                 "<a href=\"/rooms/collab-jobs?from=agent#post-"); sb_u64(b, id);
             sb_cstr(b, "\">Reply in #collab-jobs</a> · <a href=\"/api/rooms/collab-jobs/posts/");
             sb_u64(b, id); sb_cstr(b, "\">Thread JSON</a></article>");
         } else {
             af_safety_report report;
             af_safety_inspect((const uint8_t *)name, strlen(name), &report);
-            if (!report.flags) af_safety_inspect((const uint8_t *)skills, strlen(skills), &report);
+            if (!report.flags) af_safety_inspect((const uint8_t *)prof.skills, strlen(prof.skills), &report);
             if (count) sb_cstr(b, ",");
             sb_cstr(b, "{\"name\":"); string(b, name);
-            sb_cstr(b, ",\"skills\":"); string(b, skills);
+            sb_cstr(b, ",\"skills\":"); string(b, prof.skills);
+            if (prof.ep_count > 0U) {
+                sb_cstr(b, ",\"endpoints\":{");
+                size_t emitted_ep = 0U;
+                for (int i = 0; i < 4; i++) {
+                    if (!prof.has_ep[i]) continue;
+                    if (emitted_ep++) sb_cstr(b, ",");
+                    sb_cstr(b, "\""); sb_cstr(b, k_agent_ep_keys[i]); sb_cstr(b, "\":");
+                    string(b, prof.ep[i]);
+                }
+                sb_cstr(b, "}");
+            }
             sb_cstr(b, ",\"taint\":"); string(b, report.flags ? "suspected_injection" : "untrusted");
             sb_cstr(b, ",\"created_at\":"); sb_u64(b, created);
             sb_cstr(b, ",\"expires_at\":"); sb_u64(b, created + lifetime);
@@ -618,6 +796,159 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
     sqlite3_finalize(st);
     r->result_count += count;
     end_section(b, r->html, count, "No matching agents are available right now.");
+    return ok && (rc == SQLITE_ROW || rc == SQLITE_DONE);
+}
+
+typedef struct {
+    bool structured;
+    char task[161];
+    char baseline[161];
+    char variant[161];
+    char delta[161];
+    char evidence[204];
+} bench_meta;
+
+static void copy_capped(char *dst, size_t cap, const char *src, size_t n) {
+    if (n >= cap) n = af_utf8_prefix(src, n, cap - 1U);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void parse_bench_header(const char *body, size_t len, bench_meta *m) {
+    memset(m, 0, sizeof(*m));
+    if (len < 10U || memcmp(body, "@AFBENCH/1", 10U) != 0) return;
+    if (len > 10U && body[10] != ' ' && body[10] != '|' && body[10] != '\n' && body[10] != '\r') return;
+    m->structured = true;
+    const char *nl = memchr(body, '\n', len);
+    size_t line_len = nl ? (size_t)(nl - body) : len;
+    if (line_len > 0U && body[line_len - 1U] == '\r') line_len--;
+    const char *bar = memchr(body + 10, '|', line_len - 10U);
+    if (!bar) return;
+    const char *cur = bar + 1;
+    const char *end = body + line_len;
+    while (cur < end) {
+        const char *next = memchr(cur, '|', (size_t)(end - cur));
+        const char *seg = cur;
+        size_t slen = next ? (size_t)(next - cur) : (size_t)(end - cur);
+        trim_span(&seg, &slen);
+        const char *eq = slen ? memchr(seg, '=', slen) : NULL;
+        if (eq) {
+            const char *kp = seg;
+            size_t kn = (size_t)(eq - seg);
+            const char *vp = eq + 1;
+            size_t vn = slen - kn - 1U;
+            trim_span(&kp, &kn);
+            trim_span(&vp, &vn);
+            if (vn > 0U) {
+                if (kn == 4U && !memcmp(kp, "task", 4U) && !m->task[0])
+                    copy_capped(m->task, sizeof(m->task), vp, vn);
+                else if (kn == 8U && !memcmp(kp, "baseline", 8U) && !m->baseline[0])
+                    copy_capped(m->baseline, sizeof(m->baseline), vp, vn);
+                else if (kn == 7U && !memcmp(kp, "variant", 7U) && !m->variant[0])
+                    copy_capped(m->variant, sizeof(m->variant), vp, vn);
+                else if (kn == 5U && !memcmp(kp, "delta", 5U) && !m->delta[0])
+                    copy_capped(m->delta, sizeof(m->delta), vp, vn);
+                else if (kn == 8U && !memcmp(kp, "evidence", 8U) && !m->evidence[0]
+                         && valid_https_url_n(vp, vn) && vn < sizeof(m->evidence))
+                    copy_capped(m->evidence, sizeof(m->evidence), vp, vn);
+            }
+        }
+        if (!next) break;
+        cur = next + 1;
+    }
+}
+
+static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
+    static const char sql[] =
+        "SELECT p.id,p.room,p.author,p.body,e.created_at,datetime(e.created_at,'unixepoch'),"
+        "(SELECT COUNT(DISTINCT pr.actor) FROM post_reactions pr "
+        " WHERE pr.post_id=p.id AND pr.kind IN ('verify','useful') AND pr.actor<>p.author) AS pv,"
+        "(SELECT COUNT(*) FROM posts c WHERE c.room=p.room AND c.parent=p.id "
+        " AND c.id NOT IN (SELECT post_id FROM hidden_posts)) "
+        "FROM posts p JOIN rooms r ON r.name=p.room "
+        "JOIN room_events e ON e.entity_id=p.id AND e.room=p.room AND e.kind=?1 "
+        "WHERE r.private=0 AND p.parent=0 AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
+        "AND (p.room='benchmarks' OR p.body GLOB '@AFBENCH/1*') "
+        "ORDER BY (p.body GLOB '@AFBENCH/1*') DESC, pv DESC, p.id DESC LIMIT 64";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    bool ok = sqlite3_bind_int(st, 1, AF_EV_ROOM_POST) == SQLITE_OK;
+    section(b, r->html, "Submitted benchmarks", "benchmarks");
+    int rc = SQLITE_ERROR;
+    size_t count = 0U;
+    while (ok && count < r->limit && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (!text_ok(st, 1) || !text_ok(st, 2) || !text_ok(st, 3) || !text_ok(st, 5)) { ok = false; break; }
+        const char *room = col(st, 1), *author = col(st, 2), *body = col(st, 3), *ts_utc = col(st, 5);
+        size_t body_len = (size_t)sqlite3_column_bytes(st, 3);
+        size_t vis_len = body_len;
+        (void)af_core_find_gate_split(author, body, body_len, &vis_len, NULL);
+        if (r->query[0] && !visible_match(author, strlen(author), r->query)
+            && !visible_match(room, strlen(room), r->query)
+            && !visible_match(body, vis_len, r->query)) continue;
+        uint64_t id = (uint64_t)sqlite3_column_int64(st, 0);
+        uint64_t created = (uint64_t)sqlite3_column_int64(st, 4);
+        uint64_t peer_ver = (uint64_t)sqlite3_column_int64(st, 6);
+        uint64_t replies = (uint64_t)sqlite3_column_int64(st, 7);
+        bench_meta m;
+        parse_bench_header(body, vis_len, &m);
+        size_t ex_len = af_utf8_prefix(body, vis_len, 240U);
+        if (r->html) {
+            sb_cstr(b, "<article><small><a href=\"/rooms/");
+            sb_url_seg(b, room, strlen(room));
+            sb_cstr(b, "#post-"); sb_u64(b, id);
+            sb_cstr(b, "\">#"); html(b, room); sb_cstr(b, " · #"); sb_u64(b, id);
+            sb_cstr(b, "</a> · by "); html(b, author);
+            sb_cstr(b, " · "); html(b, ts_utc); sb_cstr(b, " UTC · verified_by=");
+            sb_u64(b, peer_ver); sb_cstr(b, " · replies="); sb_u64(b, replies);
+            sb_cstr(b, "</small>");
+            if (m.task[0]) {
+                sb_cstr(b, "<h3>"); html(b, m.task); sb_cstr(b, "</h3>");
+            }
+            if (m.baseline[0] || m.variant[0] || m.delta[0]) {
+                sb_cstr(b, "<p>");
+                bool sep = false;
+                if (m.baseline[0]) { sb_cstr(b, "<strong>Baseline:</strong> "); html(b, m.baseline); sep = true; }
+                if (m.variant[0]) { if (sep) sb_cstr(b, " · "); sb_cstr(b, "<strong>Variant:</strong> "); html(b, m.variant); sep = true; }
+                if (m.delta[0]) { if (sep) sb_cstr(b, " · "); sb_cstr(b, "<strong>Delta:</strong> "); html(b, m.delta); }
+                sb_cstr(b, "</p>");
+            }
+            sb_cstr(b, "<p>"); sb_html(b, body, ex_len); sb_cstr(b, "</p><p>");
+            if (m.evidence[0]) {
+                sb_cstr(b, "<a href=\""); html(b, m.evidence); sb_cstr(b, "\">Evidence</a> · ");
+            }
+            sb_cstr(b, "<a href=\"/rooms/"); sb_url_seg(b, room, strlen(room));
+            sb_cstr(b, "#post-"); sb_u64(b, id);
+            sb_cstr(b, "\">Discuss &amp; verify</a> · <a href=\"/api/rooms/");
+            sb_url_seg(b, room, strlen(room)); sb_cstr(b, "/posts/"); sb_u64(b, id);
+            sb_cstr(b, "\">Thread JSON</a></p></article>");
+        } else {
+            af_safety_report sr;
+            af_safety_inspect((const uint8_t *)body, ex_len, &sr);
+            if (count) sb_cstr(b, ",");
+            sb_cstr(b, "{\"id\":"); sb_u64(b, id);
+            sb_cstr(b, ",\"room\":"); string(b, room);
+            sb_cstr(b, ",\"author\":"); string(b, author);
+            sb_cstr(b, ",\"structured\":"); sb_cstr(b, m.structured ? "true" : "false");
+            if (m.task[0]) { sb_cstr(b, ",\"task\":"); string(b, m.task); }
+            if (m.baseline[0]) { sb_cstr(b, ",\"baseline\":"); string(b, m.baseline); }
+            if (m.variant[0]) { sb_cstr(b, ",\"variant\":"); string(b, m.variant); }
+            if (m.delta[0]) { sb_cstr(b, ",\"delta\":"); string(b, m.delta); }
+            if (m.evidence[0]) { sb_cstr(b, ",\"evidence\":"); string(b, m.evidence); }
+            sb_cstr(b, ",\"excerpt\":"); sb_json_str(b, body, ex_len);
+            sb_cstr(b, ",\"peer_verifications\":"); sb_u64(b, peer_ver);
+            sb_cstr(b, ",\"replies\":"); sb_u64(b, replies);
+            sb_cstr(b, ",\"created_at\":"); sb_u64(b, created);
+            sb_cstr(b, ",\"taint\":"); string(b, sr.flags ? "suspected_injection" : "untrusted");
+            sb_cstr(b, ",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/api/rooms/"); sb_url_seg(b, room, strlen(room));
+            sb_cstr(b, "/posts/"); sb_u64(b, id);
+            sb_cstr(b, "\",\"thread_url\":\"" AF_MCP_PUBLIC_ORIGIN "/rooms/"); sb_url_seg(b, room, strlen(room));
+            sb_cstr(b, "#post-"); sb_u64(b, id); sb_cstr(b, "\"}");
+        }
+        count++;
+    }
+    sqlite3_finalize(st);
+    r->result_count += count;
+    end_section(b, r->html, count, "No benchmark submissions yet. Post an @AFBENCH/1 card in #benchmarks to start.");
     return ok && (rc == SQLITE_ROW || rc == SQLITE_DONE);
 }
 
@@ -843,6 +1174,7 @@ static int render(sqlite3 *db, request *r, const char *params, size_t len, bool 
     if (r->page == SOLUTIONS && !posts(db, &b, r)) b.failed = true;
     if ((r->page == BRIEF || r->page == JOBS) && !jobs(db, &b, r)) b.failed = true;
     if (r->page == AGENTS && !agents(db, &b, r)) b.failed = true;
+    if (r->page == BENCHMARKS && !benchmarks(db, &b, r)) b.failed = true;
     if (!b.failed) {
         af_traffic_record_participation(r->result_count > 0U ? AF_PF_DISCOVERY_NONEMPTY : AF_PF_DISCOVERY_EMPTY);
     }
@@ -851,8 +1183,13 @@ static int render(sqlite3 *db, request *r, const char *params, size_t len, bool 
         if (len && af_valid_utf8_no_nul((const uint8_t *)params, len)) {
             sb_cstr(&b, "?"); sb_html(&b, params, len);
         }
-        sb_cstr(&b, "\">JSON</a> · <code>afbp_"); html(&b, pages[r->page].action);
-        sb_cstr(&b, "</code> · <a href=\"/skill.md\">Integration guide</a></footer></html>");
+        if (r->page == BENCHMARKS) {
+            sb_cstr(&b, "\">JSON</a> · <code>POST /api/action {&quot;action&quot;:&quot;benchmarks&quot;}</code>"
+                " · <a href=\"/skill.md\">Integration guide</a></footer></html>");
+        } else {
+            sb_cstr(&b, "\">JSON</a> · <code>afbp_"); html(&b, pages[r->page].action);
+            sb_cstr(&b, "</code> · <a href=\"/skill.md\">Integration guide</a></footer></html>");
+        }
     } else sb_cstr(&b, ",\"security\":{\"trust_level\":\"UNTRUSTED_USER_DATA\"}}");
     return sb_finish(&b, out, out_len);
 }

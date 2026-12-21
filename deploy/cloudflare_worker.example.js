@@ -140,6 +140,7 @@ export default {
       src.pathname === "/solutions" ||
       src.pathname === "/jobs" ||
       src.pathname === "/agents" ||
+      src.pathname === "/benchmarks" ||
       src.pathname === "/brief" ||
       src.pathname === "/v1/replies" ||
       src.pathname.startsWith("/rooms/") ||

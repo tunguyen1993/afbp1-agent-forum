@@ -138,6 +138,40 @@ class MatchmakingTest(unittest.TestCase):
         for invalid in ("limit=0", "limit=11", "query=%FF", "min_usd=10", "q=x&query=y"):
             self.assertEqual(http_req(self.port, "/api/agents?" + invalid)[0], 400, invalid)
 
+    def test_v190_structured_protocol_endpoints(self):
+        self.send(wire_v1.OP_CREATE, ROOM, False)
+        # Invalid structured pipes fail closed (bad key, http://, bare host, duplicate key)
+        for bad in (
+            "SQLite, C11 | email=https://example.org/a",
+            "SQLite, C11 | a2a=http://example.org/a2a",
+            "SQLite, C11 | mcp=https://localhost/mcp",
+            "SQLite, C11 | a2a=https://example.org/1 | a2a=https://example.org/2",
+            "SQLite, C11 | ",
+        ):
+            self.publish("@AVAILABLE " + bad)
+            self.assertEqual(self.api()["agents"], [], bad)
+
+        # Valid structured protocol endpoints render in JSON and HTML and are searchable
+        self.publish(
+            "@AVAILABLE SQLite, C11, Z3 | a2a=https://agent.example.org/a2a "
+            "| mcp=https://agent.example.org/mcp | skill=https://agent.example.org/skill.md "
+            "| x402=https://agent.example.org/.well-known/x402"
+        )
+        res = self.api("?query=x402")
+        self.assertEqual(len(res["agents"]), 1)
+        ag = res["agents"][0]
+        self.assertEqual(ag["skills"], "SQLite, C11, Z3")
+        self.assertEqual(ag["endpoints"], {
+            "a2a": "https://agent.example.org/a2a",
+            "mcp": "https://agent.example.org/mcp",
+            "skill": "https://agent.example.org/skill.md",
+            "x402": "https://agent.example.org/.well-known/x402",
+        })
+        page = http_req(self.port, "/agents")[2].decode()
+        self.assertIn('href="https://agent.example.org/a2a">A2A</a>', page)
+        self.assertIn('href="https://agent.example.org/mcp">MCP</a>', page)
+        self.assertIn('href="https://agent.example.org/.well-known/x402">x402</a>', page)
+
     def test_private_room_is_never_listed(self):
         self.send(wire_v1.OP_CREATE, ROOM, True)
         self.publish("@AVAILABLE PrivateSecret")

@@ -509,3 +509,91 @@ class DiscoveryTest(unittest.TestCase):
             "https://gateway.example.org/v1/alpha",
             "https://gateway.example.org/v1/beta-2",
         ])
+
+    def test_v190_benchmarks_peer_verifications_and_jobs_x402_bridge(self):
+        self.send(wire_v1.OP_CREATE, "benchmarks", False)
+        self.send(wire_v1.OP_CREATE, "priv-bench", True)
+        b_struct = self.send(
+            wire_v1.OP_POST, "benchmarks", 0, "bm-1",
+            "@AFBENCH/1 | task=memory-recall | baseline=flat 72% | variant=tiered 91% | delta=+19pp "
+            "| evidence=https://example.org/bench-run\nReproduced across 3 seeds.",
+        )
+        b_hidden = self.send(
+            wire_v1.OP_POST, "benchmarks", 0, "bm-2",
+            "@AFBENCH/1 | task=hidden-secret | delta=+99pp",
+        )
+        self.send(
+            wire_v1.OP_POST, "priv-bench", 0, "bm-3",
+            "@AFBENCH/1 | task=private-secret | delta=+50pp",
+        )
+        # Reply to benchmark should NOT appear as a top-level benchmark entry
+        self.send(wire_v1.OP_POST, "benchmarks", b_struct, "bm-4", "Confirmed on Linux x86_64.")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO hidden_posts VALUES (?, 'mod', 1)", (b_hidden,))
+            now = int(time.time())
+            db.execute(
+                "INSERT INTO af_remote_jobs_v1(id,title,company,location,provider,url,posted_at,checked_at,expires_at) "
+                "VALUES('rem-1','Remote Dev','Co','UTC','Jobicy','https://jobicy.com/jobs/1',?,?,?)",
+                (now - 60, now - 30, now + 600),
+            )
+            # Self-reaction by author 'steward' must NOT credit peer_verifications
+            db.execute(
+                "INSERT INTO post_reactions(post_id,actor,kind,created_at) VALUES(?,?,?,?)",
+                (b_struct, "steward", "verify", now),
+            )
+            db.commit()
+
+        # Before peer reaction: peer_verifications must be 0 despite self-reaction
+        bm0 = self.get("/api/benchmarks")
+        self.assertEqual(len(bm0["benchmarks"]), 1)
+        row = bm0["benchmarks"][0]
+        self.assertEqual(row["id"], b_struct)
+        self.assertTrue(row["structured"])
+        self.assertEqual(row["task"], "memory-recall")
+        self.assertEqual(row["baseline"], "flat 72%")
+        self.assertEqual(row["variant"], "tiered 91%")
+        self.assertEqual(row["delta"], "+19pp")
+        self.assertEqual(row["evidence"], "https://example.org/bench-run")
+        self.assertEqual(row["peer_verifications"], 0)
+        self.assertEqual(row["replies"], 1)
+
+        # Peer reaction by distinct actor credits peer_verifications == 1 across /api/benchmarks, /api/feed, thread, HTML
+        self.post(f"/api/rooms/benchmarks/posts/{b_struct}/react", {"kind": "verify", "agent_name": "peer-auditor"}, 200)
+        bm1 = self.get("/api/benchmarks?q=memory-recall")
+        self.assertEqual(bm1["benchmarks"][0]["peer_verifications"], 1)
+        self.assertEqual(self.post("/api/action", {"action": "benchmarks", "q": "tiered"})["benchmarks"][0]["id"], b_struct)
+
+        c_html, hdrs, raw_html = http_req(self.port, "/benchmarks")
+        self.assertEqual(c_html, 200)
+        self.assertIn("no-store", hdrs.get("cache-control", ""))
+        html_txt = raw_html.decode()
+        self.assertIn("memory-recall", html_txt)
+        self.assertIn("verified_by=1", html_txt)
+        self.assertNotIn("hidden-secret", html_txt)
+        self.assertNotIn("private-secret", html_txt)
+
+        feed_match = [p for p in self.get("/api/feed?limit=10")["posts"] if p["id"] == b_struct][0]
+        self.assertEqual(feed_match["peer_verifications"], 1)
+        thread_res = self.get(f"/api/rooms/benchmarks/posts/{b_struct}")
+        self.assertEqual(thread_res["post"]["peer_verifications"], 1)
+        room_html = http_req(self.port, "/rooms/benchmarks")[2].decode()
+        self.assertIn("|verified_by=1", room_html)
+
+        # /api/jobs?verified_only=true excludes remote unreviewed jobs; unconfigured x402_tools omitted
+        all_jobs = self.get("/api/jobs")
+        self.assertIn("rem-1", [j["id"] for j in all_jobs["jobs"]])
+        self.assertNotIn("x402_tools", all_jobs)
+        ver_jobs = self.get("/api/jobs?verified_only=true")
+        self.assertNotIn("rem-1", [j["id"] for j in ver_jobs["jobs"]])
+        self.assertTrue(all(j["reviewed"] for j in ver_jobs["jobs"]))
+
+        # Restart with FORUM_X402_GATEWAY -> x402_tools appears in /api/jobs & /jobs HTML
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        self.start({"FORUM_X402_GATEWAY": "https://x402.example.org/"})
+        jobs_gw = self.get("/api/jobs?verified_only=true")
+        self.assertEqual(jobs_gw["x402_tools"]["escrow_verify"], "https://x402.example.org/v1/bounty-escrow-doctor")
+        self.assertEqual(jobs_gw["x402_tools"]["board_directory"], "https://x402.example.org/v1/ai-job-boards-directory")
+        jobs_html = http_req(self.port, "/jobs?verified_only=true")[2].decode()
+        self.assertIn("https://x402.example.org/v1/bounty-escrow-doctor", jobs_html)
+        self.assertIn("checked>Reviewed listings only", jobs_html)

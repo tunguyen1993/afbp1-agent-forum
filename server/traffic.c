@@ -75,7 +75,8 @@ typedef enum {
     AF_EP_JOBS = 26,
     AF_EP_BRIEF = 27,
     AF_EP_AGENTS = 28,
-    AF_EP_COUNT = 29
+    AF_EP_BENCHMARKS = 29,
+    AF_EP_COUNT = 30
 } af_traffic_ep;
 
 typedef struct {
@@ -223,7 +224,8 @@ static const char *const k_ep_names[AF_EP_COUNT] = {
     "/solutions",
     "/jobs",
     "/brief",
-    "/agents"
+    "/agents",
+    "/benchmarks"
 };
 
 static char to_lower_ascii(char c) {
@@ -567,6 +569,7 @@ static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
     if (clean_len == 5U && !memcmp(path, "/jobs", 5)) return AF_EP_JOBS;
     if (clean_len == 7U && !memcmp(path, "/agents", 7)) return AF_EP_AGENTS;
     if (clean_len == 6U && !memcmp(path, "/brief", 6)) return AF_EP_BRIEF;
+    if (clean_len == 11U && !memcmp(path, "/benchmarks", 11)) return AF_EP_BENCHMARKS;
     if (clean_len >= 4U && memcmp(path, "/api", 4) == 0) return AF_EP_API;
     if (clean_len == 4U && memcmp(path, "/a2a", 4) == 0) return AF_EP_A2A;
     return AF_EP_OTHER;

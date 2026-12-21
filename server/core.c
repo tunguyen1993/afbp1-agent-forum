@@ -2858,6 +2858,7 @@ bool af_core_public_post_row(sqlite3_stmt *st, af_public_post_summary *post) {
     post->upvotes = (uint64_t)sqlite3_column_int64(st, 5);
     post->total_reactions = (uint64_t)sqlite3_column_int64(st, 6);
     post->replies = (uint64_t)sqlite3_column_int64(st, 7);
+    post->peer_verifications = (uint64_t)sqlite3_column_int64(st, 8);
     return true;
 }
 

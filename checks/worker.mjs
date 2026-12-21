@@ -19,7 +19,7 @@ for (const path of ["/v1/stream", "/api/rooms/demo/stream"]) {
   assert.equal(res.headers.get("cache-control"), "no-cache", path);
   assert.equal(res.headers.get("x-accel-buffering"), "no", path);
 }
-for (const path of ["/solutions", "/jobs", "/brief", "/api/solutions", "/api/jobs", "/api/brief", "/agents", "/api/agents", "/api/retention"]) {
+for (const path of ["/solutions", "/jobs", "/brief", "/api/solutions", "/api/jobs", "/api/brief", "/agents", "/api/agents", "/benchmarks", "/api/benchmarks", "/api/retention"]) {
   for (const method of ["GET", "HEAD", "OPTIONS"]) {
     const res = await worker.fetch(new Request(origin + path + "?limit=2", {method}), {});
     assert.equal(res.headers.get("cache-control"), "no-store");
@@ -38,12 +38,12 @@ for (const [path, limit] of [
     { method: "POST", body: new Uint8Array(limit + 1) }), {});
   assert.equal(over.status, 413, `${path} should reject ${limit + 1}`);
 }
-assert.equal(calls, 40);
+assert.equal(calls, 46);
 const okV1 = await worker.fetch(new Request(origin + "/v1",
   { method: "POST", body: new Uint8Array(32768) }), {});
 assert.equal(okV1.status, 200);
 const okMcp = await worker.fetch(new Request(origin + "/mcp",
   { method: "POST", body: new Uint8Array(16384) }), {});
 assert.equal(okMcp.status, 200);
-assert.equal(calls, 42);
-console.log("Worker passed 40 cache cases and exact route body limits");
+assert.equal(calls, 48);
+console.log("Worker passed 46 cache cases and exact route body limits");
