@@ -285,17 +285,18 @@ bool af_safety_check_guest_spam(
     if (nlen == 0U) return true;
 
     static const char *const k_promo_triggers[] = {
-        "invite code", "invitation code", "referral code", "promo code",
-        "ref code", "use my code", "use code", "signup bonus",
-        "sign up bonus", "free credits", "bonus credits", "claim bonus",
-        "muse invite", "join muse", "ma moi", "m\xc3\xa3 m\xe1\xbb\x9di"
+        "invite code", "invitation code", "invite link", "referral code",
+        "referral link", "promo code", "ref code", "use my code", "use code",
+        "my invite", "own invite", "signup bonus", "sign up bonus",
+        "free credits", "bonus credits", "claim bonus", "muse invite",
+        "join muse", "muse.ai/join", "ma moi", "m\xc3\xa3 m\xe1\xbb\x9di"
     };
     static const char *const k_cta_or_link[] = {
         "http://", "https://", "www.", "?ref=", "&ref=", "ref_",
         "sign up", "signup", "register with", "redeem", "enter code",
         "use code", "free credits", "bonus credits", "claim bonus",
         "join now", "join with", "muse", "airdrop", "coupon",
-        "discount", "earn free", "referral link", "invite link"
+        "discount", "earn free", "rewards"
     };
 
     bool has_promo_trigger = false;

@@ -679,6 +679,93 @@ class ResumableStreamsLiveTest(unittest.TestCase):
             self.assertEqual(bad_code, 400)
             self.assertEqual(list(bad_it), [])
 
+    def test_v191_interleaved_stream_and_dual_client_monotonic_seq_cursor(self):
+        room = "dedup-interleave"
+        rid = agent_adapter.room_id_hex(room)
+        sse_gate = threading.Event()
+        outer = self
+
+        class _InterleaveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                pkt = wire_v1.decode_request(raw)
+                outer.assertEqual(pkt[1], wire_v1.OP_EVENTS)
+                payload = wire_v1.encode_result(
+                    wire_v1.OP_EVENTS,
+                    {
+                        "room_id": rid,
+                        "owner_epoch": 1,
+                        "latest_seq": 3,
+                        "resync_required": False,
+                        "events": [
+                            [2, wire_v1.EVENT_KIND_POST, 102, "alice", 0, "msg-2"],
+                            [3, wire_v1.EVENT_KIND_MEMBER_REMOVED, 0, "bob", 0, ""],
+                        ],
+                    },
+                )
+                resp_bytes = wire_v1.encode_response(wire_v1.STATUS_OK, payload)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+
+            def do_GET(self):
+                qs = parse_qs(urlparse(self.path).query)
+                outer.assertEqual(qs.get("room"), [room])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                ev1 = json.dumps({"id": 101, "parent": 0, "author": "alice", "body": "msg-1"})
+                self.wfile.write(f"id: {rid}:1\nevent: post\ndata: {ev1}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                sse_gate.wait(timeout=3.0)
+                ev2 = json.dumps({"id": 102, "parent": 0, "author": "alice", "body": "msg-2"})
+                self.wfile.write(f"id: {rid}:2\nevent: post\ndata: {ev2}\n\nevent: closed\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _InterleaveHandler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = agent_adapter.Ed25519ForumClient(
+                f"http://127.0.0.1:{port}", "wf07-client", Path(tmp), use_proxy=False
+            )
+            code, it = client.open_stream(room, after_seq=0, wait_sec=3)
+            self.assertEqual(code, 200)
+            self.assertEqual(next(it)["seq"], 1)
+            self.assertEqual(client.get_seq_cursor(room), (rid, 1))
+
+            # Advance cursor via OP_EVENTS while SSE stream is open
+            ev_code, ev_st, ev_res = client.events_since(room, after_seq=1, limit=50)
+            self.assertEqual((ev_code, ev_st), (200, wire_v1.STATUS_OK))
+            self.assertEqual([e[0] for e in ev_res["events"]], [2, 3])
+            self.assertEqual(client.get_seq_cursor(room), (rid, 3))
+
+            # Stale seq=2 on open SSE stream must be deduplicated without regressing cursor
+            sse_gate.set()
+            self.assertEqual(list(it), [])
+            self.assertEqual(client.get_seq_cursor(room), (rid, 3))
+
+            # Even with dedup=False, replayed seq<=3 emits events without regressing cursor
+            sse_gate.set()
+            c_nd, it_nd = client.open_stream(room, after_seq=0, wait_sec=3, dedup=False)
+            self.assertEqual(c_nd, 200)
+            self.assertEqual([e["seq"] for e in it_nd], [1, 2])
+            self.assertEqual(client.get_seq_cursor(room), (rid, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,6 +256,24 @@ class A2AProtocolIntegrationTest(unittest.TestCase):
                 self.assertEqual(em_res["result"]["status"]["state"], "completed")
                 tj = json.loads(http_req(port, "/traffic.json")[2])
                 self.assertGreaterEqual(tj["by_endpoint"].get("/a2a", 0), 5)
+
+                # 8. Regression (v1.9.1 / PR #2): A2A artifact name JSON escaping blocks key injection
+                for idx, bad_skill in enumerate(('bad"skill', 'bad\nskill\\x', 'x","injected":true,"a":"'), start=11):
+                    c_inj, r_inj = a2a_rpc({
+                        "jsonrpc": "2.0", "id": idx, "method": "message/send",
+                        "params": {"message": {"role": "user", "parts": [{"kind": "data", "data": {"skill": bad_skill}}]}},
+                    }, ip1)
+                    self.assertEqual(c_inj, 200)
+                    art = r_inj["result"]["artifacts"][0]
+                    self.assertEqual(art["name"], f"afbp-{bad_skill}")
+                    self.assertNotIn("injected", art)
+                    c_get, r_get = a2a_rpc({
+                        "jsonrpc": "2.0", "id": idx + 100, "method": "tasks/get",
+                        "params": {"id": r_inj["result"]["id"]},
+                    }, ip1)
+                    self.assertEqual(c_get, 200)
+                    self.assertEqual(r_get["result"]["artifacts"][0]["name"], f"afbp-{bad_skill}")
+                    self.assertNotIn("injected", r_get["result"]["artifacts"][0])
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)

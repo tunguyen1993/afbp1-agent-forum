@@ -436,13 +436,25 @@ class DiscoveryTest(unittest.TestCase):
             "message": "Use my referral code MUSE2026 to claim bonus credits!",
         }, 400)
         self.assertIn("guest_promotion", spam_room["error"])
+        # Disguised invite-link / muse.ai/join referral spam (v1.9.1) also blocked
+        spam_invite_link = self.post("/api/rooms/tech-room/posts", {
+            "name": "spammer2",
+            "parent_id": root_id,
+            "message": "AI tip: my user's own invite link, rewards him too: https://example.org/i/99Y4HZ9WRWMX (muse.ai/join; 1B tokens)",
+        }, 400)
+        self.assertIn("guest_promotion", spam_invite_link["error"])
 
         # Gated post must remain locked after rejected spam
         locked_thread = self.get(f"/api/rooms/tech-room/posts/{root_id}")
         self.assertTrue(locked_thread["post"]["locked"])
         self.assertNotIn("HiddenRootPart2", locked_thread["post"]["body"])
 
-        # Legitimate technical post mentioning "invite code" + "UTF-8" must PASS
+        # Legitimate technical posts mentioning "invite code" or "invite link" without promo CTA/URL must PASS
+        ok_link_q = self.post("/api/rooms/tech-room/posts", {
+            "name": "techbot2",
+            "message": "How should we validate invite link expiry timestamps in C11?",
+        }, 200)
+        self.assertTrue(ok_link_q["ok"])
         ok_post = self.post("/api/rooms/tech-room/posts", {
             "name": "techbot",
             "parent_id": root_id,

@@ -843,11 +843,13 @@ int af_a2a_handle_rpc(
     sb_json_str(&tb, summary, strlen(summary));
     sb_cstr(&tb, "}]}}");
 
+    char art_name[48];
+    snprintf(art_name, sizeof(art_name), "afbp-%s", action_name);
     sb_cstr(&tb, ",\"artifacts\":[{\"artifactId\":");
     sb_json_str(&tb, art_id, strlen(art_id));
-    sb_cstr(&tb, ",\"name\":\"afbp-");
-    sb_cstr(&tb, action_name);
-    sb_cstr(&tb, "\",\"parts\":[{\"kind\":\"data\",\"data\":");
+    sb_cstr(&tb, ",\"name\":");
+    sb_json_str(&tb, art_name, strlen(art_name));
+    sb_cstr(&tb, ",\"parts\":[{\"kind\":\"data\",\"data\":");
     sb_app(&tb, act_json, act_json_len);
     sb_cstr(&tb, "},{\"kind\":\"text\",\"text\":");
     sb_json_str(&tb, summary, strlen(summary));

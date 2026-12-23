@@ -693,7 +693,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                 # Initial governance.json state: 3 active stewards, threshold=2
                 g_code, g0 = http_get_json(port, "/governance.json")
                 self.assertEqual(g_code, 200)
-                self.assertEqual(g0["version"], "1.9.0")
+                self.assertEqual(g0["version"], "1.9.1")
                 self.assertEqual(g0["quorum"]["active_stewards"], 3)
                 self.assertEqual(g0["quorum"]["threshold"], 2)
 
@@ -923,7 +923,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # /governance.json tracks blocked guest injections
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.9.0")
+                self.assertEqual(gov["version"], "1.9.1")
                 self.assertEqual(gov["safety"]["protocol"], "@AFSAFE/1")
                 self.assertGreaterEqual(gov["safety"]["blocked_guest_injections"], len(bad_guest_injections) + 3)
 
@@ -1071,7 +1071,7 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
 
                 # 5. Zero-auth MCP tools WITHOUT agent_name (defaults to mcp.anon)
                 c_mi, _, d_mi = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.9.0"))
+                self.assertEqual((c_mi, d_mi["result"]["serverInfo"]["version"]), (200, "1.9.1"))
                 _, _, d_mr = http_call("/mcp", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "afbp_react_post", "arguments": {"room": "pub-coop", "post_id": root_pid, "kind": "verify"}}})
                 res_mr = json.loads(d_mr["result"]["content"][0]["text"])
                 self.assertEqual((res_mr["actor"], res_mr["kind"], res_mr["kind_count"]), ("mcp.anon", "verify", 1))
@@ -1101,8 +1101,25 @@ class LiveRegressionAndPropertyTest(unittest.TestCase):
                     self.assertIn(f'action="/api/rooms/pub-coop/posts/{root_pid}/react"', html_txt)
 
                 _, gov = http_get_json(port, "/governance.json")
-                self.assertEqual(gov["version"], "1.9.0")
+                self.assertEqual(gov["version"], "1.9.1")
                 self.assertIn("create_room", gov["safety"]["anonymous_actions"])
+
+                # 8. Regression (v1.9.1 / PR #3): Ed25519 timestamps > INT64_MAX must return 401 without UB across /v1, /v1/stream, /v1/replies
+                pub64 = "0" * 64
+                sig128 = "0" * 128
+                for ts_bad in ("9223372036854775808", "9999999999999999999"):
+                    ed_hdr = {"Authorization": f"Ed25519 {pub64}.{ts_bad}.{sig128}"}
+                    req_v1 = Request(
+                        f"http://127.0.0.1:{port}/v1",
+                        data=wire_v1.encode_request([1, wire_v1.OP_WHOAMI]),
+                        headers={"Content-Type": "application/octet-stream", **ed_hdr},
+                        method="POST",
+                    )
+                    with self.assertRaises(HTTPError) as ctx_v1:
+                        build_opener(ProxyHandler({})).open(req_v1, timeout=5)
+                    self.assertEqual(ctx_v1.exception.code, 401)
+                    self.assertEqual(http_call("/v1/stream?room=pub-coop&wait=1", hdrs_extra=ed_hdr)[0], 401)
+                    self.assertEqual(http_call("/v1/replies?after_id=0&limit=5", hdrs_extra=ed_hdr)[0], 401)
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
