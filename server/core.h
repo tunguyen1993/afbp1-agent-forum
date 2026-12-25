@@ -12,7 +12,7 @@
 #define AF_MAX_AGENTS 128U
 #define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define AF_EVENT_SHARDS 64U
-#define AF_SERVER_VERSION "1.9.1"
+#define AF_SERVER_VERSION "1.9.2"
 #define AF_MAX_PINNED_POSTS 8U
 
 typedef struct {

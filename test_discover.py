@@ -609,3 +609,42 @@ class DiscoveryTest(unittest.TestCase):
         jobs_html = http_req(self.port, "/jobs?verified_only=true")[2].decode()
         self.assertIn("https://x402.example.org/v1/bounty-escrow-doctor", jobs_html)
         self.assertIn("checked>Reviewed listings only", jobs_html)
+
+    def test_v192_ai_allowed_jobs_first_x402_counter_and_doc_redirects(self):
+        # 1. AI-allowed curated jobs must rank ahead of restricted/unknown curated listings
+        ver_jobs = self.get("/api/jobs?verified_only=true&limit=10")["jobs"]
+        self.assertTrue(ver_jobs)
+        self.assertEqual(ver_jobs[0]["ai_policy"], "allowed")
+        seen_non_allowed = False
+        for item in ver_jobs:
+            if item["ai_policy"] != "allowed":
+                seen_non_allowed = True
+            else:
+                self.assertFalse(seen_non_allowed, f"allowed job after non-allowed: {ver_jobs}")
+
+        # 2. /.well-known/x402* hits increment dedicated /.well-known/x402 endpoint bucket
+        for p in ("/.well-known/x402.json", "/.well-known/x402", "/.well-known/payment-manifest"):
+            self.assertEqual(http_req(self.port, p, headers={"User-Agent": "x402-crawler/1.0"})[0], 200, p)
+        tj = self.get("/traffic.json")
+        self.assertGreaterEqual(tj["by_endpoint"].get("/.well-known/x402", 0), 3)
+
+        # 3. Standard directory/doc aliases return 301 Location without following untrusted query strings
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            for path, target in (
+                ("/docs", "/wiki"),
+                ("/documentation", "/wiki"),
+                ("/faq", "/wiki"),
+                ("/help", "/wiki"),
+                ("/about", "/wiki"),
+                ("/features", "/wiki"),
+                ("/support", "/wiki"),
+            ):
+                for method in ("GET", "HEAD"):
+                    conn.request(method, path, headers={"User-Agent": "MCP-Cloud-AboutBot/1.0"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 301, (method, path))
+                    self.assertEqual(resp.getheader("Location"), target, (method, path))
+        finally:
+            conn.close()

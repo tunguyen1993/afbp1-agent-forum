@@ -479,7 +479,7 @@ static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
         "date(checked_at,'unixepoch'),strftime('%Y-%m-%dT%H:%M:%SZ',deadline,'unixepoch'),"
         "date(review_until,'unixepoch'),provider,company,location,posted_at,"
         "discussion_room,discussion_post_id FROM listings "
-        "ORDER BY featured DESC,provider_rank,posted_at DESC,deadline IS NULL,deadline,max_usd DESC,id LIMIT ?5";
+        "ORDER BY featured DESC,provider_rank,posted_at DESC,(ai_policy='allowed') DESC,deadline IS NULL,deadline,max_usd DESC,id LIMIT ?5";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
     bool ok = sqlite3_bind_int64(st, 1, r->now) == SQLITE_OK &&

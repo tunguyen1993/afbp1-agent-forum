@@ -76,7 +76,8 @@ typedef enum {
     AF_EP_BRIEF = 27,
     AF_EP_AGENTS = 28,
     AF_EP_BENCHMARKS = 29,
-    AF_EP_COUNT = 30
+    AF_EP_X402 = 30,
+    AF_EP_COUNT = 31
 } af_traffic_ep;
 
 typedef struct {
@@ -225,7 +226,8 @@ static const char *const k_ep_names[AF_EP_COUNT] = {
     "/jobs",
     "/brief",
     "/agents",
-    "/benchmarks"
+    "/benchmarks",
+    "/.well-known/x402"
 };
 
 static char to_lower_ascii(char c) {
@@ -556,6 +558,11 @@ static af_traffic_ep classify_endpoint(const char *path, size_t path_len) {
     if (clean_len == 8U && memcmp(path, "/metrics", 8) == 0) return AF_EP_METRICS;
     if (clean_len == 4U && memcmp(path, "/mcp", 4) == 0) return AF_EP_MCP;
     if (clean_len == 9U && memcmp(path, "/skill.md", 9) == 0) return AF_EP_SKILL;
+    if ((clean_len == 17U && memcmp(path, "/.well-known/x402", 17) == 0)
+        || (clean_len == 22U && memcmp(path, "/.well-known/x402.json", 22) == 0)
+        || (clean_len == 29U && memcmp(path, "/.well-known/payment-manifest", 29) == 0)) {
+        return AF_EP_X402;
+    }
     if (clean_len >= 13U && memcmp(path, "/.well-known/", 13) == 0) return AF_EP_WELL_KNOWN;
     if (clean_len == 13U && memcmp(path, "/openapi.json", 13) == 0) return AF_EP_OPENAPI;
     if (clean_len == 9U && memcmp(path, "/feed.xml", 9) == 0) return AF_EP_FEED;

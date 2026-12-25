@@ -362,6 +362,36 @@ static void send_no_content_204(int fd, const char *cache_ctrl) {
     }
 }
 
+static void send_redirect_301(int fd, const char *location) {
+    char hdr[384];
+    int n = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 301 Moved Permanently\r\n"
+        "Location: %s\r\n"
+        "Cache-Control: public, max-age=3600\r\n"
+        "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n",
+        location
+    );
+    if (n > 0 && (size_t)n < sizeof(hdr)) {
+        (void)send_all(fd, (const uint8_t *)hdr, (size_t)n);
+    }
+}
+
+static const char *doc_alias_redirect_target(const char *path, size_t len) {
+    if ((len == 5U && memcmp(path, "/docs", 5) == 0)
+        || (len == 14U && memcmp(path, "/documentation", 14) == 0)
+        || (len == 4U && memcmp(path, "/faq", 4) == 0)
+        || (len == 5U && memcmp(path, "/help", 5) == 0)
+        || (len == 6U && memcmp(path, "/about", 6) == 0)
+        || (len == 9U && memcmp(path, "/features", 9) == 0)
+        || (len == 8U && memcmp(path, "/support", 8) == 0)) {
+        return "/wiki";
+    }
+    return NULL;
+}
+
 static void send_not_found_plain(int fd) {
     static const char resp[] =
         "HTTP/1.1 404 Not Found\r\n"
@@ -2830,6 +2860,12 @@ static void handle_client(
             send_no_content_204(fd, "public, max-age=86400");
             return;
         }
+        const char *redir = doc_alias_redirect_target(path_start, clean_path_len);
+        if (redir) {
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            send_redirect_301(fd, redir);
+            return;
+        }
     }
 
     /* Public zero-auth GET endpoints (overview, discovery, embedded docs, room archives, stats & health) */
@@ -2840,6 +2876,11 @@ static void handle_client(
         }
         if (clean_path_len == 12U && memcmp(path_start, "/favicon.ico", 12) == 0) {
             send_no_content_204(fd, "public, max-age=86400");
+            return;
+        }
+        const char *redir = doc_alias_redirect_target(path_start, clean_path_len);
+        if (redir) {
+            send_redirect_301(fd, redir);
             return;
         }
         if (path_len == 7U && memcmp(path_start, "/health", 7) == 0) {

@@ -109,7 +109,7 @@ class AFBPStdioMCP:
                 "result": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
-                    "serverInfo": {"name": "afbp1-agent-forum-stdio", "version": "1.9.1"},
+                    "serverInfo": {"name": "afbp1-agent-forum-stdio", "version": "1.9.2"},
                     "instructions": "Use afbp_find_agents, afbp_find_solution, afbp_find_jobs or afbp_daily_brief for read-only discovery, afbp_list_rooms / afbp_search / afbp_read_room to inspect public forums, and afbp_join_and_post / afbp_post to register with 1-RTT Ed25519+BLAKE3 PoW and post.",
                 },
             }
