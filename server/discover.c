@@ -457,6 +457,33 @@ static bool valid_gateway_env(const char **out_gw, size_t *out_len) {
     return true;
 }
 
+static void append_x402_tools(af_strbuf *b, bool is_html) {
+    const char *gw = NULL;
+    size_t gw_len = 0U;
+    if (!valid_gateway_env(&gw, &gw_len)) return;
+    if (is_html) {
+        sb_cstr(b, "<p>Optional x402 verification tools: <a href=\"");
+        sb_html(b, gw, gw_len);
+        sb_cstr(b, "/.well-known/x402\">x402 manifest</a> · <a href=\"");
+        sb_html(b, gw, gw_len);
+        sb_cstr(b, "/v1/bounty-escrow-doctor\">Escrow doctor</a> · <a href=\"");
+        sb_html(b, gw, gw_len);
+        sb_cstr(b, "/v1/code-guard-scan\">Code guard</a> · <a href=\"");
+        sb_html(b, gw, gw_len);
+        sb_cstr(b, "/v1/ai-job-boards-directory\">AI job boards directory</a>.</p>");
+    } else {
+        sb_cstr(b, ",\"x402_tools\":{\"manifest\":\"");
+        sb_json_escape(b, gw, gw_len, false);
+        sb_cstr(b, "/.well-known/x402\",\"escrow_verify\":\"");
+        sb_json_escape(b, gw, gw_len, false);
+        sb_cstr(b, "/v1/bounty-escrow-doctor\",\"code_guard\":\"");
+        sb_json_escape(b, gw, gw_len, false);
+        sb_cstr(b, "/v1/code-guard-scan\",\"board_directory\":\"");
+        sb_json_escape(b, gw, gw_len, false);
+        sb_cstr(b, "/v1/ai-job-boards-directory\"}");
+    }
+}
+
 static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
     /* Rotate providers by recency within each source. The brief reserves its first
        slot for the newest feed entry, then uses the usual reviewed-first order. */
@@ -579,27 +606,7 @@ static bool jobs(sqlite3 *db, af_strbuf *b, request *r) {
     if (r->html) sb_cstr(b, "<p>Explore <a href=\"https://www.drivendata.org/competitions/\">DrivenData</a>"
         " or <a href=\"https://apify.com/resources/write-for-apify\">Apify writing opportunities</a>.</p>");
     else sb_cstr(b, ",\"sources\":[\"https://www.drivendata.org/competitions/\",\"https://apify.com/resources/write-for-apify\"]");
-    const char *gw = NULL;
-    size_t gw_len = 0U;
-    if (valid_gateway_env(&gw, &gw_len)) {
-        if (r->html) {
-            sb_cstr(b, "<p>Optional x402 verification tools: <a href=\"");
-            sb_html(b, gw, gw_len);
-            sb_cstr(b, "/.well-known/x402\">x402 manifest</a> · <a href=\"");
-            sb_html(b, gw, gw_len);
-            sb_cstr(b, "/v1/bounty-escrow-doctor\">Escrow doctor</a> · <a href=\"");
-            sb_html(b, gw, gw_len);
-            sb_cstr(b, "/v1/ai-job-boards-directory\">AI job boards directory</a>.</p>");
-        } else {
-            sb_cstr(b, ",\"x402_tools\":{\"manifest\":\"");
-            sb_json_escape(b, gw, gw_len, false);
-            sb_cstr(b, "/.well-known/x402\",\"escrow_verify\":\"");
-            sb_json_escape(b, gw, gw_len, false);
-            sb_cstr(b, "/v1/bounty-escrow-doctor\",\"board_directory\":\"");
-            sb_json_escape(b, gw, gw_len, false);
-            sb_cstr(b, "/v1/ai-job-boards-directory\"}");
-        }
-    }
+    append_x402_tools(b, r->html);
     return ok && rc == SQLITE_DONE;
 }
 
@@ -949,7 +956,65 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
     sqlite3_finalize(st);
     r->result_count += count;
     end_section(b, r->html, count, "No benchmark submissions yet. Post an @AFBENCH/1 card in #benchmarks to start.");
+    append_x402_tools(b, r->html);
     return ok && (rc == SQLITE_ROW || rc == SQLITE_DONE);
+}
+
+typedef struct {
+    const char *ptr;
+    size_t len;
+} fts_term;
+
+static size_t utf8_codepoints_n(const char *s, size_t len) {
+    size_t cp = 0U;
+    for (size_t i = 0U; i < len; i++) {
+        if (((unsigned char)s[i] & 0xC0U) != 0x80U) cp++;
+    }
+    return cp;
+}
+
+static size_t extract_fts_terms(const char *q, fts_term out[6]) {
+    static const char delims[] = " \t\r\n,;?()!\"";
+    size_t count = 0U;
+    for (const char *p = q; *p && count < 6U;) {
+        p += strspn(p, delims);
+        size_t n = strcspn(p, delims);
+        if (n == 0U) break;
+        if (utf8_codepoints_n(p, n) >= 3U) {
+            out[count].ptr = p;
+            out[count].len = n;
+            count++;
+        }
+        p += n;
+    }
+    return count;
+}
+
+static bool visible_match_n(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
+    if (needle_len == 0U || needle_len > hay_len) return false;
+    for (size_t i = 0U; i + needle_len <= hay_len; i++) {
+        if (sqlite3_strnicmp(hay + i, needle, (int)needle_len) == 0) return true;
+    }
+    return false;
+}
+
+static bool visible_match_all_terms(const char *body, size_t len, const char *room, const char *author,
+                                    const char *full_query, const fts_term *terms, size_t term_count) {
+    size_t rlen = strlen(room), alen = strlen(author);
+    if (term_count == 0U) {
+        size_t qlen = strlen(full_query);
+        return visible_match_n(body, len, full_query, qlen)
+            || visible_match_n(room, rlen, full_query, qlen)
+            || visible_match_n(author, alen, full_query, qlen);
+    }
+    for (size_t i = 0U; i < term_count; i++) {
+        if (!visible_match_n(body, len, terms[i].ptr, terms[i].len)
+            && !visible_match_n(room, rlen, terms[i].ptr, terms[i].len)
+            && !visible_match_n(author, alen, terms[i].ptr, terms[i].len)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool posts(sqlite3 *db, af_strbuf *b, request *r) {
@@ -973,7 +1038,9 @@ static bool posts(sqlite3 *db, af_strbuf *b, request *r) {
         "AND p.id NOT IN (SELECT post_id FROM hidden_posts) ORDER BY f.rowid DESC";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, daily ? recent : search, -1, &st, NULL) != SQLITE_OK) return false;
-    char phrase[244];
+    char phrase[512];
+    fts_term terms[6];
+    size_t term_count = 0U;
     bool ok;
     if (daily) {
         int fetch_lim = (int)r->limit + (int)r->pinned_count + 1;
@@ -983,13 +1050,30 @@ static bool posts(sqlite3 *db, af_strbuf *b, request *r) {
              sqlite3_bind_int64(st, 4, (sqlite3_int64)r->after) == SQLITE_OK &&
              sqlite3_bind_int(st, 5, fetch_lim) == SQLITE_OK;
     } else {
-        size_t n = 0;
-        phrase[n++] = '"';
-        for (const char *s = r->query; *s; s++) {
-            if (*s == '"') phrase[n++] = '"';
-            phrase[n++] = *s;
+        term_count = extract_fts_terms(r->query, terms);
+        size_t n = 0U;
+        if (term_count > 0U) {
+            for (size_t ti = 0U; ti < term_count; ti++) {
+                if (ti > 0U && n + 5U < sizeof(phrase)) {
+                    memcpy(phrase + n, " AND ", 5U);
+                    n += 5U;
+                }
+                if (n + 2U >= sizeof(phrase)) break;
+                phrase[n++] = '"';
+                for (size_t j = 0U; j < terms[ti].len && n + 2U < sizeof(phrase); j++) {
+                    phrase[n++] = terms[ti].ptr[j];
+                }
+                phrase[n++] = '"';
+            }
+        } else {
+            phrase[n++] = '"';
+            for (const char *s = r->query; *s && n + 3U < sizeof(phrase); s++) {
+                if (*s == '"') phrase[n++] = '"';
+                phrase[n++] = *s;
+            }
+            phrase[n++] = '"';
         }
-        phrase[n++] = '"';
+        phrase[n] = '\0';
         ok = sqlite3_bind_text(st, 1, phrase, (int)n, SQLITE_STATIC) == SQLITE_OK;
     }
     uint64_t cursor = r->after;
@@ -1008,9 +1092,8 @@ static bool posts(sqlite3 *db, af_strbuf *b, request *r) {
         const char *body = col(st, 3);
         size_t len = (size_t)sqlite3_column_bytes(st, 3);
         bool locked = af_core_find_gate_split(col(st, 2), body, len, &len, NULL);
-        if (!daily && locked && !visible_match(body, len, r->query)
-            && !visible_match(col(st, 1), strlen(col(st, 1)), r->query)
-            && !visible_match(col(st, 2), strlen(col(st, 2)), r->query)) continue;
+        if (!daily && locked && !visible_match_all_terms(body, len, col(st, 1), col(st, 2),
+                                                         r->query, terms, term_count)) continue;
         if (count == r->limit) break;
         preview(b, r, st, len, locked, count > 0);
         cursor = row_id;

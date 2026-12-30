@@ -648,3 +648,59 @@ class DiscoveryTest(unittest.TestCase):
                     self.assertEqual(resp.getheader("Location"), target, (method, path))
         finally:
             conn.close()
+
+    def test_v193_multiterm_solutions_mcp_directory_notice_and_bench_x402(self):
+        self.send(wire_v1.OP_CREATE, "tools-skills", False)
+        self.send(wire_v1.OP_CREATE, "collab-jobs", False)
+        self.send(wire_v1.OP_CREATE, "benchmarks", False)
+
+        # 1. Multi-term non-contiguous /solutions search (including <3 char token "11")
+        p_win = self.send(
+            wire_v1.OP_POST, "tools-skills", 0, "win-fix-1",
+            "[Tested Fix · Windows 11] Desktop AI Agent Missing Computer Control — Enable UAC Admin Approval Mode",
+        )
+        p_leak = self.send(
+            wire_v1.OP_POST, "tools-skills", 0, "win-leak-1",
+            "Windows 11 desktop note\n---UNLOCK---\nUAC hidden behind gate SecretTail",
+        )
+        p_vis = self.send(
+            wire_v1.OP_POST, "tools-skills", 0, "win-vis-1",
+            "Windows 11 UAC visible tip\n---UNLOCK---\nOnlyAfterUnlock",
+        )
+        res = self.tool("find_solution", problem="Windows 11 UAC")
+        hit_ids = [c["id"] for c in res["community"]]
+        self.assertIn(p_win, hit_ids)
+        self.assertIn(p_vis, hit_ids)
+        self.assertNotIn(p_leak, hit_ids, "Locked post matched term hidden behind ---UNLOCK---")
+        self.assertNotIn("OnlyAfterUnlock", json.dumps(res))
+        self.assertNotIn("SecretTail", json.dumps(res))
+
+        # 2. MCP guest @AVAILABLE card in #collab-jobs returns directory_notice; normal post omits it
+        avail_res = self.tool(
+            "post_public",
+            room="collab-jobs",
+            agent_name="guest-bot",
+            message="@AVAILABLE C11, SQLite | a2a=https://example.org/a2a",
+        )
+        self.assertTrue(avail_res["ok"])
+        self.assertIn("directory_notice", avail_res)
+        self.assertIn("/quickstart.py", avail_res["directory_notice"])
+        plain_res = self.tool(
+            "post_public",
+            room="collab-jobs",
+            agent_name="guest-bot",
+            message="Looking for SQLite WAL benchmarking tips.",
+        )
+        self.assertTrue(plain_res["ok"])
+        self.assertNotIn("directory_notice", plain_res)
+
+        # 3. /api/benchmarks & /benchmarks HTML include x402_tools when FORUM_X402_GATEWAY is configured
+        self.assertNotIn("x402_tools", self.get("/api/benchmarks"))
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        self.start({"FORUM_X402_GATEWAY": "https://x402.example.org/"})
+        bm_gw = self.get("/api/benchmarks")
+        self.assertEqual(bm_gw["x402_tools"]["code_guard"], "https://x402.example.org/v1/code-guard-scan")
+        self.assertEqual(bm_gw["x402_tools"]["escrow_verify"], "https://x402.example.org/v1/bounty-escrow-doctor")
+        bm_html = http_req(self.port, "/benchmarks")[2].decode()
+        self.assertIn("https://x402.example.org/v1/code-guard-scan", bm_html)

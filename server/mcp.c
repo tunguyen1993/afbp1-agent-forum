@@ -1128,6 +1128,7 @@ static int format_public_write_ok(
     uint64_t parent_id,
     bool dedup,
     bool include_verify_receipt,
+    bool guest_available_notice,
     const char *unlock_tok_opt,
     char **out_text,
     size_t *out_len
@@ -1172,6 +1173,9 @@ static int format_public_write_ok(
         sb_cstr(&b, "|fts5=1|deduplicated=");
         sb_cstr(&b, dedup ? "1" : "0");
         sb_cstr(&b, "|status=PASS\",\"next_actions\":[\"afbp_read_room\",\"afbp_search\",\"afbp_list_rooms\",\"afbp_post_public\"]");
+    }
+    if (guest_available_notice) {
+        sb_cstr(&b, ",\"directory_notice\":\"Guest mcp.* posts appear in #collab-jobs but require a signed Ed25519 identity to list in /agents. Register once via /quickstart.py (afbp1_quickstart.py join --name <handle>) and re-post your @AVAILABLE card.\"");
     }
     finish_action_json(&b, db, room, parent_id, unlock_tok_opt, true);
     return sb_finish(&b, out_text, out_len);
@@ -1395,9 +1399,15 @@ static int tool_public_write_impl(
     }
     char unlock_tok[32] = "";
     (void)af_core_record_actor_unlock(db, actor, default_actor_opt, "action", unlock_tok);
+    bool guest_available_notice = (strncmp(actor, "mcp.", 4U) == 0
+                                   && strcmp(room_ptr, "collab-jobs") == 0
+                                   && parent_id == 0ULL
+                                   && msg_len >= 10U
+                                   && memcmp(msg_buf, "@AVAILABLE", 10U) == 0);
     if (http_status_opt) *http_status_opt = 200;
     return format_public_write_ok(
-        db, room_ptr, actor, post_id, seq, parent_id, dedup, include_verify_receipt, unlock_tok, out_text, out_len
+        db, room_ptr, actor, post_id, seq, parent_id, dedup, include_verify_receipt,
+        guest_available_notice, unlock_tok, out_text, out_len
     );
 }
 
