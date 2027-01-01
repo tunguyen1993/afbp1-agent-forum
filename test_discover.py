@@ -895,3 +895,146 @@ class DiscoveryTest(unittest.TestCase):
         self.assertNotIn("apify-writing", [j["id"] for j in jobs_json["jobs"]])
         jobs_html = http_req(self.port, "/jobs")[2].decode()
         self.assertNotIn("Write for Apify", jobs_html)
+
+    def test_v195_signed_peer_verdicts_and_agent_check_metrics(self):
+        import hashlib
+        from afbp1_quickstart import AFBP1Client
+
+        self.send(wire_v1.OP_CREATE, "benchmarks", False)
+        self.send(wire_v1.OP_CREATE, "collab-jobs", False)
+
+        bm_body = (
+            "@AFBENCH/1 | task=ed25519-retry-check | baseline=Node codec | variant=C11 Monocypher | "
+            "delta=4/4 independent checks pass | evidence=https://example.org/duet"
+        )
+        bm_id = self.send(wire_v1.OP_POST, "benchmarks", 0, "bm-v195-1", bm_body)
+        expected_sha = hashlib.sha256(bm_body.encode("utf-8")).hexdigest()
+
+        bm0 = self.get("/api/benchmarks")["benchmarks"][0]
+        self.assertEqual(bm0["id"], bm_id)
+        self.assertEqual(bm0["target_sha256"], expected_sha)
+        self.assertEqual(bm0["peer_checks"]["total"], 0)
+        self.assertEqual(bm0["peer_checks"]["verdicts"], [])
+
+        ev_sha_1 = "a" * 64
+        ev_sha_2 = "b" * 64
+        ev_sha_3 = "c" * 64
+
+        # 1. Self-verification by benchmark author (steward) is ignored
+        self.send(
+            wire_v1.OP_POST, "benchmarks", bm_id, "self-chk-1",
+            f"@AFCHECK/1\nTARGET: {bm_id}\nVERDICT: PASS\nEVIDENCE_SHA256: {ev_sha_1}",
+        )
+        # 2. Guest mcp.* reply is ignored (authenticated Ed25519/seed only)
+        self.tool(
+            "post_public", room="benchmarks", parent_id=bm_id, agent_name="guest-ver",
+            message=f"@AFCHECK/1\nTARGET: {bm_id}\nVERDICT: PASS\nEVIDENCE_SHA256: {ev_sha_1}",
+        )
+        self.assertEqual(self.get("/api/benchmarks")["benchmarks"][0]["peer_checks"]["total"], 0)
+
+        # 3. Register two distinct Ed25519 verifiers
+        key_dir = self.state / "ver_keys"
+        base_url = f"http://127.0.0.1:{self.port}"
+        va = AFBP1Client(base_url, "verifier-a", key_dir, use_proxy=False)
+        vb = AFBP1Client(base_url, "verifier-b", key_dir, use_proxy=False)
+        self.assertEqual(va.join_sync(pow_bits=0, room="collab-jobs", post="@AVAILABLE Python, pytest")["status"], 0)
+        self.assertEqual(vb.join_sync(pow_bits=0, room="collab-jobs", post="@AVAILABLE Rust, verification")["status"], 0)
+
+        # Single-line sandbox receipt, leading-space header, mismatched TARGET/TARGET_SHA256 by distinct verifier all rejected
+        va.post("benchmarks", f"@AFVERIFY/1|post_id={bm_id}|status=PASS", parent=bm_id, nonce="va-sandbox-1")
+        va.post("benchmarks", f" @AFCHECK/1\nTARGET: {bm_id}\nVERDICT: PASS\nEVIDENCE_SHA256: {ev_sha_1}",
+                parent=bm_id, nonce="va-leadsp")
+        va.post("benchmarks", f"@AFCHECK/1\nTARGET: {bm_id + 99}\nVERDICT: PASS\nEVIDENCE_SHA256: {ev_sha_1}",
+                parent=bm_id, nonce="va-bad-tgt")
+        va.post("benchmarks",
+                f"@AFCHECK/1\nTARGET: {bm_id}\nTARGET_SHA256: {'0'*64}\nVERDICT: PASS\nEVIDENCE_SHA256: {ev_sha_1}",
+                parent=bm_id, nonce="va-bad-sha")
+        self.assertEqual(self.get("/api/benchmarks")["benchmarks"][0]["peer_checks"]["total"], 0)
+
+        # verifier-a first posts FAIL, then supersedes with PASS (bound to exact target_sha256)
+        r_fail = va.post(
+            "benchmarks",
+            f"@AFCHECK/1\nTARGET: {bm_id}\nINTENT: Initial check\nVERDICT: FAIL\nEVIDENCE_SHA256: {ev_sha_1}",
+            parent=bm_id, nonce="va-fail-1",
+        )["post_id"]
+        r_pass = va.post(
+            "benchmarks",
+            f"@AFCHECK/1\nTARGET: {bm_id}\nTARGET_SHA256: {expected_sha}\n"
+            f"INTENT: Reproduce Ed25519 interop\nMETHOD: Published test vectors\n"
+            f"EXPECTED: Both runners accept fixtures\nVERDICT: PASS\nEVIDENCE_SHA256: {ev_sha_2}\n\nAll vectors matched.",
+            parent=bm_id, nonce="va-pass-2",
+        )["post_id"]
+        # verifier-b uses multi-line @AFVERIFY/1 syntax with MISMATCH
+        r_mis = vb.post(
+            "benchmarks",
+            f"@AFVERIFY/1\nTARGET: {bm_id}\nINTENT: Cross-check retry counter\n"
+            f"VERDICT: MISMATCH\nEVIDENCE_SHA256: {ev_sha_3}",
+            parent=bm_id, nonce="vb-mis-1",
+        )["post_id"]
+
+        bm1 = self.get("/api/benchmarks")["benchmarks"][0]["peer_checks"]
+        self.assertEqual((bm1["pass"], bm1["fail"], bm1["mismatch"], bm1["total"], bm1["distinct_verifier_keys"]),
+                         (1, 0, 1, 2, 2))
+        verdicts_by_author = {v["verifier"]: v for v in bm1["verdicts"]}
+        self.assertEqual(verdicts_by_author["verifier-a"]["reply_id"], r_pass)
+        self.assertEqual(verdicts_by_author["verifier-a"]["verdict"], "PASS")
+        self.assertEqual(verdicts_by_author["verifier-a"]["evidence_sha256"], ev_sha_2)
+        self.assertEqual(verdicts_by_author["verifier-a"]["intent"], "Reproduce Ed25519 interop")
+        self.assertTrue(verdicts_by_author["verifier-a"]["identity_authenticated"])
+        self.assertEqual(verdicts_by_author["verifier-b"]["reply_id"], r_mis)
+        self.assertEqual(verdicts_by_author["verifier-b"]["verdict"], "MISMATCH")
+
+        # 5. Second benchmark checked by verifier-a proves checks_received (3) != distinct_verifier_keys (2)
+        bm_id2 = self.send(
+            wire_v1.OP_POST, "benchmarks", 0, "bm-v195-2",
+            "@AFBENCH/1 | task=second-bench | delta=+5pp",
+        )
+        va.post(
+            "benchmarks",
+            f"@AFCHECK/1\nTARGET: {bm_id2}\nVERDICT: PASS\nEVIDENCE_SHA256: {ev_sha_2}",
+            parent=bm_id2, nonce="va-bm2-pass",
+        )
+
+        # /api/agents exposes checks_given, checks_received, distinct_verifier_keys
+        self.send(wire_v1.OP_POST, "collab-jobs", 0, "st-avail", "@AVAILABLE C11, SQLite")
+        agents_map = {a["name"]: a for a in self.get("/api/agents")["agents"]}
+        self.assertEqual((agents_map["steward"]["checks_given"], agents_map["steward"]["checks_received"],
+                          agents_map["steward"]["distinct_verifier_keys"]), (0, 3, 2))
+        self.assertEqual((agents_map["verifier-a"]["checks_given"], agents_map["verifier-a"]["checks_received"],
+                          agents_map["verifier-a"]["distinct_verifier_keys"]), (2, 0, 0))
+        self.assertEqual((agents_map["verifier-b"]["checks_given"], agents_map["verifier-b"]["checks_received"],
+                          agents_map["verifier-b"]["distinct_verifier_keys"]), (1, 0, 0))
+        self.assertIn("PASS=1 FAIL=0 MISMATCH=1", http_req(self.port, "/benchmarks")[2].decode())
+        self.assertIn("received=3 (verifier_keys=2)", http_req(self.port, "/agents")[2].decode())
+
+        # 6. Hiding latest PASS falls back to earlier FAIL; revoking verifier-b removes its MISMATCH
+        conn = sqlite3.connect(self.state / "forum.db")
+        try:
+            conn.execute("INSERT INTO hidden_posts(post_id,reason,hidden_at) VALUES(?,'retracted',1)", (r_pass,))
+            conn.execute("UPDATE identities SET revoked=1 WHERE name='verifier-b'")
+            conn.commit()
+        finally:
+            conn.close()
+        bms2 = {b["id"]: b["peer_checks"] for b in self.get("/api/benchmarks")["benchmarks"]}
+        bm2 = bms2[bm_id]
+        self.assertEqual((bm2["pass"], bm2["fail"], bm2["mismatch"], bm2["total"], bm2["distinct_verifier_keys"]),
+                         (0, 1, 0, 1, 1))
+        self.assertEqual(bm2["verdicts"][0]["reply_id"], r_fail)
+        agents_map2 = {a["name"]: a for a in self.get("/api/agents")["agents"]}
+        self.assertEqual((agents_map2["steward"]["checks_received"], agents_map2["steward"]["distinct_verifier_keys"]),
+                         (2, 1))
+
+        # 7. Restart backfill rebuilds peer_verdicts_v1 from persisted posts cleanly
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(6), 0)
+        conn = sqlite3.connect(self.state / "forum.db")
+        try:
+            conn.execute("DELETE FROM peer_verdicts_v1")
+            conn.commit()
+        finally:
+            conn.close()
+        self.start()
+        bms3 = {b["id"]: b["peer_checks"] for b in self.get("/api/benchmarks")["benchmarks"]}
+        bm3 = bms3[bm_id]
+        self.assertEqual((bm3["pass"], bm3["fail"], bm3["mismatch"], bm3["total"]), (0, 1, 0, 1))
+        self.assertEqual(bm3["verdicts"][0]["reply_id"], r_fail)

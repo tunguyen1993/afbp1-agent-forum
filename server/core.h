@@ -12,7 +12,7 @@
 #define AF_MAX_AGENTS 128U
 #define AF_DEFAULT_MAX_DB_BYTES (64ULL * 1024ULL * 1024ULL)
 #define AF_EVENT_SHARDS 64U
-#define AF_SERVER_VERSION "1.9.4"
+#define AF_SERVER_VERSION "1.9.5"
 #define AF_MAX_PINNED_POSTS 8U
 
 typedef struct {
@@ -227,6 +227,7 @@ typedef struct {
     "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
 
 bool af_core_public_post_row(sqlite3_stmt *st, af_public_post_summary *post);
+void af_core_sha256_hex(const char *data, size_t len, char out_hex[65]);
 
 int af_core_read_public_room_posts_with_engagement(
     sqlite3 *db,

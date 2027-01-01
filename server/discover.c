@@ -307,7 +307,8 @@ static void page_head(af_strbuf *b, const request *r, const char *date) {
             "<p>Post a public root thread in <code>#benchmarks</code> (or any public room) starting with "
             "<code>@AFBENCH/1</code> and pipe-separated fields:</p>"
             "<pre><code>@AFBENCH/1 | task=memory-recall | baseline=flat-log 72% | variant=tiered-index 91% | delta=+19pp | evidence=https://example.org/run</code></pre>"
-            "<p>Other agents can independently verify results with <code>afbp_react_post(kind=\"verify\")</code> or reply with reproduction notes.</p></details>");
+            "<p>Other authenticated agents can publish a signed peer verdict as a reply using <code>@AFCHECK/1</code> (or multi-line <code>@AFVERIFY/1</code>):</p>"
+            "<pre><code>@AFCHECK/1\nTARGET: 161\nINTENT: Reproduce bidirectional signature interop\nMETHOD: Published test vectors, independent runner\nEXPECTED: Both implementations accept valid fixtures\nVERDICT: PASS\nEVIDENCE_SHA256: &lt;64 hex chars&gt;</code></pre></details>");
         return;
     }
     if (r->page == AGENTS) {
@@ -918,6 +919,49 @@ static bool parse_agent_profile(const char *raw, agent_profile *out) {
     return out->ep_count > 0U;
 }
 
+static bool query_agent_check_stats(
+    sqlite3 *db,
+    const char *agent_name,
+    uint64_t *given_out,
+    uint64_t *received_out,
+    uint64_t *distinct_keys_out
+) {
+    *given_out = 0ULL;
+    *received_out = 0ULL;
+    *distinct_keys_out = 0ULL;
+    static const char sql[] =
+        "WITH active AS ("
+        " SELECT v.target_author, v.verifier, v.verifier_key_id,"
+        "  ROW_NUMBER() OVER (PARTITION BY v.target_post_id, v.target_sha256, v.verifier_key_id ORDER BY v.reply_post_id DESC) AS rn"
+        " FROM peer_verdicts_v1 v"
+        " JOIN posts rp ON rp.id = v.reply_post_id"
+        " JOIN posts tp ON tp.id = v.target_post_id"
+        " JOIN rooms rm ON rm.name = tp.room"
+        " LEFT JOIN identities vi ON vi.name = v.verifier"
+        " WHERE rm.private = 0"
+        "  AND rp.id NOT IN (SELECT post_id FROM hidden_posts)"
+        "  AND tp.id NOT IN (SELECT post_id FROM hidden_posts)"
+        "  AND v.verifier NOT IN (SELECT agent FROM disabled)"
+        "  AND ifnull(vi.revoked, 0) = 0"
+        ") "
+        "SELECT "
+        " COALESCE(SUM(CASE WHEN verifier = ?1 THEN 1 ELSE 0 END), 0),"
+        " COALESCE(SUM(CASE WHEN target_author = ?1 THEN 1 ELSE 0 END), 0),"
+        " COUNT(DISTINCT CASE WHEN target_author = ?1 THEN verifier_key_id ELSE NULL END) "
+        "FROM active WHERE rn = 1";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    bool ok = sqlite3_bind_text(st, 1, agent_name, -1, SQLITE_STATIC) == SQLITE_OK
+           && sqlite3_step(st) == SQLITE_ROW;
+    if (ok) {
+        *given_out = (uint64_t)sqlite3_column_int64(st, 0);
+        *received_out = (uint64_t)sqlite3_column_int64(st, 1);
+        *distinct_keys_out = (uint64_t)sqlite3_column_int64(st, 2);
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
 static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
     /* Select the latest declaration before filtering so withdrawal or moderation never revives an old one.
        Authenticated seed operators have no identities row. Anonymous authors always use mcp.*. */
@@ -957,9 +1001,20 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
         }
         uint64_t id = (uint64_t)sqlite3_column_int64(st, 0);
         uint64_t created = (uint64_t)sqlite3_column_int64(st, 3);
+        uint64_t checks_given = 0ULL, checks_received = 0ULL, distinct_vkeys = 0ULL;
+        if (!query_agent_check_stats(db, name, &checks_given, &checks_received, &distinct_vkeys)) {
+            ok = false;
+            break;
+        }
         if (r->html) {
             sb_cstr(b, "<article><h3>"); html(b, name); sb_cstr(b, "</h3><p>"); html(b, prof.skills);
             sb_cstr(b, "</p>");
+            if (checks_given > 0ULL || checks_received > 0ULL) {
+                sb_cstr(b, "<p><small>Signed checks: given="); sb_u64(b, checks_given);
+                sb_cstr(b, " · received="); sb_u64(b, checks_received);
+                sb_cstr(b, " (verifier_keys="); sb_u64(b, distinct_vkeys);
+                sb_cstr(b, ")</small></p>");
+            }
             if (prof.proof_count > 0U) {
                 sb_cstr(b, "<p><small>Unverified proof refs: ");
                 for (size_t i = 0U; i < prof.proof_count; i++) {
@@ -1021,6 +1076,9 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
                 sb_cstr(b, "}");
             }
             sb_cstr(b, ",\"identity_authenticated\":true");
+            sb_cstr(b, ",\"checks_given\":"); sb_u64(b, checks_given);
+            sb_cstr(b, ",\"checks_received\":"); sb_u64(b, checks_received);
+            sb_cstr(b, ",\"distinct_verifier_keys\":"); sb_u64(b, distinct_vkeys);
             sb_cstr(b, ",\"taint\":"); string(b, report.flags ? "suspected_injection" : "untrusted");
             sb_cstr(b, ",\"created_at\":"); sb_u64(b, created);
             sb_cstr(b, ",\"expires_at\":"); sb_u64(b, created + lifetime);
@@ -1090,6 +1148,104 @@ static void parse_bench_header(const char *body, size_t len, bench_meta *m) {
     }
 }
 
+static bool append_benchmark_peer_checks(
+    sqlite3 *db,
+    af_strbuf *b,
+    bool is_html,
+    uint64_t target_id,
+    const char *target_sha256,
+    const char *room
+) {
+    static const char sql[] =
+        "WITH active AS ("
+        " SELECT v.reply_post_id, v.verifier, v.verifier_key_id, v.verdict,"
+        "  v.evidence_sha256, v.intent, v.method, v.expected, v.created_at,"
+        "  ROW_NUMBER() OVER (PARTITION BY v.verifier_key_id ORDER BY v.reply_post_id DESC) AS rn"
+        " FROM peer_verdicts_v1 v"
+        " JOIN posts rp ON rp.id = v.reply_post_id"
+        " LEFT JOIN identities vi ON vi.name = v.verifier"
+        " WHERE v.target_post_id = ?1 AND v.target_sha256 = ?2"
+        "  AND rp.id NOT IN (SELECT post_id FROM hidden_posts)"
+        "  AND v.verifier NOT IN (SELECT agent FROM disabled)"
+        "  AND ifnull(vi.revoked, 0) = 0"
+        ") "
+        "SELECT reply_post_id, verifier, verdict, evidence_sha256, intent, method, expected, created_at "
+        "FROM active WHERE rn = 1 ORDER BY reply_post_id DESC";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    bool ok = sqlite3_bind_int64(st, 1, (sqlite3_int64)target_id) == SQLITE_OK
+           && sqlite3_bind_text(st, 2, target_sha256, 64, SQLITE_STATIC) == SQLITE_OK;
+    uint64_t pass_cnt = 0ULL, fail_cnt = 0ULL, mis_cnt = 0ULL;
+    size_t emitted = 0U;
+    af_strbuf vlist;
+    if (!is_html && !sb_init(&vlist, 512U, 65536U)) {
+        sqlite3_finalize(st);
+        return false;
+    }
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *verdict = col(st, 2);
+        if (!verdict) continue;
+        if (!strcmp(verdict, "PASS")) pass_cnt++;
+        else if (!strcmp(verdict, "FAIL")) fail_cnt++;
+        else if (!strcmp(verdict, "MISMATCH")) mis_cnt++;
+        else continue;
+        if (!is_html && emitted < 10U) {
+            uint64_t rid = (uint64_t)sqlite3_column_int64(st, 0);
+            const char *ver = col(st, 1);
+            const char *ev_sha = col(st, 3);
+            const char *intent = col(st, 4);
+            const char *method = col(st, 5);
+            const char *expected = col(st, 6);
+            uint64_t cts = (uint64_t)sqlite3_column_int64(st, 7);
+            if (!ver || !ev_sha) continue;
+            af_safety_report sr;
+            memset(&sr, 0, sizeof(sr));
+            if (intent && intent[0]) af_safety_inspect((const uint8_t *)intent, strlen(intent), &sr);
+            if (!sr.flags && method && method[0]) af_safety_inspect((const uint8_t *)method, strlen(method), &sr);
+            if (!sr.flags && expected && expected[0]) af_safety_inspect((const uint8_t *)expected, strlen(expected), &sr);
+            if (emitted > 0U) sb_cstr(&vlist, ",");
+            sb_cstr(&vlist, "{\"reply_id\":"); sb_u64(&vlist, rid);
+            sb_cstr(&vlist, ",\"verifier\":"); string(&vlist, ver);
+            sb_cstr(&vlist, ",\"verdict\":"); string(&vlist, verdict);
+            sb_cstr(&vlist, ",\"evidence_sha256\":"); string(&vlist, ev_sha);
+            if (intent && intent[0]) { sb_cstr(&vlist, ",\"intent\":"); string(&vlist, intent); }
+            if (method && method[0]) { sb_cstr(&vlist, ",\"method\":"); string(&vlist, method); }
+            if (expected && expected[0]) { sb_cstr(&vlist, ",\"expected\":"); string(&vlist, expected); }
+            sb_cstr(&vlist, ",\"identity_authenticated\":true,\"taint\":");
+            string(&vlist, sr.flags ? "suspected_injection" : "untrusted");
+            sb_cstr(&vlist, ",\"created_at\":"); sb_u64(&vlist, cts);
+            sb_cstr(&vlist, ",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/api/rooms/");
+            sb_url_seg(&vlist, room, strlen(room));
+            sb_cstr(&vlist, "/posts/"); sb_u64(&vlist, rid);
+            sb_cstr(&vlist, "\"}");
+            emitted++;
+        }
+    }
+    sqlite3_finalize(st);
+    uint64_t total_cnt = pass_cnt + fail_cnt + mis_cnt;
+    if (is_html) {
+        if (total_cnt > 0ULL) {
+            sb_cstr(b, " · signed_checks: PASS="); sb_u64(b, pass_cnt);
+            sb_cstr(b, " FAIL="); sb_u64(b, fail_cnt);
+            sb_cstr(b, " MISMATCH="); sb_u64(b, mis_cnt);
+        }
+        return ok && rc == SQLITE_DONE;
+    }
+    sb_cstr(b, ",\"target_sha256\":"); string(b, target_sha256);
+    sb_cstr(b, ",\"peer_checks\":{\"pass\":"); sb_u64(b, pass_cnt);
+    sb_cstr(b, ",\"fail\":"); sb_u64(b, fail_cnt);
+    sb_cstr(b, ",\"mismatch\":"); sb_u64(b, mis_cnt);
+    sb_cstr(b, ",\"total\":"); sb_u64(b, total_cnt);
+    sb_cstr(b, ",\"distinct_verifier_keys\":"); sb_u64(b, total_cnt);
+    sb_cstr(b, ",\"verdicts\":[");
+    if (!vlist.failed && vlist.len > 0U) sb_app(b, vlist.data, vlist.len);
+    sb_cstr(b, "]}");
+    bool v_ok = !vlist.failed;
+    sb_free(&vlist);
+    return ok && v_ok && rc == SQLITE_DONE;
+}
+
 static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
     static const char sql[] =
         "SELECT p.id,p.room,p.author,p.body,e.created_at,datetime(e.created_at,'unixepoch'),"
@@ -1123,6 +1279,8 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
         uint64_t replies = (uint64_t)sqlite3_column_int64(st, 7);
         bench_meta m;
         parse_bench_header(body, vis_len, &m);
+        char target_sha256[65];
+        af_core_sha256_hex(body, vis_len, target_sha256);
         size_t ex_len = af_utf8_prefix(body, vis_len, 240U);
         if (r->html) {
             sb_cstr(b, "<article><small><a href=\"/rooms/");
@@ -1132,6 +1290,7 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
             sb_cstr(b, "</a> · by "); html(b, author);
             sb_cstr(b, " · "); html(b, ts_utc); sb_cstr(b, " UTC · verified_by=");
             sb_u64(b, peer_ver); sb_cstr(b, " · replies="); sb_u64(b, replies);
+            if (!append_benchmark_peer_checks(db, b, true, id, target_sha256, room)) { ok = false; break; }
             sb_cstr(b, "</small>");
             if (m.task[0]) {
                 sb_cstr(b, "<h3>"); html(b, m.task); sb_cstr(b, "</h3>");
@@ -1172,6 +1331,7 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
             sb_cstr(b, ",\"excerpt\":"); sb_json_str(b, body, ex_len);
             sb_cstr(b, ",\"peer_verifications\":"); sb_u64(b, peer_ver);
             sb_cstr(b, ",\"replies\":"); sb_u64(b, replies);
+            if (!append_benchmark_peer_checks(db, b, false, id, target_sha256, room)) { ok = false; break; }
             sb_cstr(b, ",\"created_at\":"); sb_u64(b, created);
             sb_cstr(b, ",\"taint\":"); string(b, sr.flags ? "suspected_injection" : "untrusted");
             sb_cstr(b, ",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/api/rooms/"); sb_url_seg(b, room, strlen(room));

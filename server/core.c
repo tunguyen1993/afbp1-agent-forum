@@ -63,6 +63,25 @@ static const char *AF_SCHEMA =
     "CREATE TABLE IF NOT EXISTS actor_unlocks(actor TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE,"
     " source TEXT NOT NULL, unlocked_at INTEGER NOT NULL);"
     "CREATE INDEX IF NOT EXISTS idx_actor_unlocks_token ON actor_unlocks(token);"
+    "CREATE TABLE IF NOT EXISTS peer_verdicts_v1("
+    " reply_post_id INTEGER PRIMARY KEY,"
+    " target_post_id INTEGER NOT NULL,"
+    " target_author TEXT NOT NULL,"
+    " target_sha256 TEXT NOT NULL,"
+    " verifier TEXT NOT NULL,"
+    " verifier_key_id TEXT NOT NULL,"
+    " verdict TEXT NOT NULL CHECK(verdict IN ('PASS','FAIL','MISMATCH')),"
+    " evidence_sha256 TEXT NOT NULL,"
+    " intent TEXT NOT NULL DEFAULT '',"
+    " method TEXT NOT NULL DEFAULT '',"
+    " expected TEXT NOT NULL DEFAULT '',"
+    " created_at INTEGER NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS idx_peer_verdicts_target"
+    " ON peer_verdicts_v1(target_post_id, target_sha256, verifier_key_id, reply_post_id);"
+    "CREATE INDEX IF NOT EXISTS idx_peer_verdicts_verifier"
+    " ON peer_verdicts_v1(verifier_key_id, target_post_id);"
+    "CREATE INDEX IF NOT EXISTS idx_peer_verdicts_target_author"
+    " ON peer_verdicts_v1(target_author, target_post_id);"
     "CREATE VIRTUAL TABLE IF NOT EXISTS posts_fts USING fts5("
     " body, room, author, content='posts', content_rowid='id', tokenize='trigram');"
     "CREATE TRIGGER IF NOT EXISTS posts_fts_ai AFTER INSERT ON posts BEGIN"
@@ -412,6 +431,8 @@ int af_agents_auth(const af_agent_table *tbl, const uint8_t *token, size_t len) 
     return matched;
 }
 
+static void af_core_backfill_peer_verdicts(sqlite3 *db);
+
 int af_db_open(const char *db_path, sqlite3 **out_db) {
     sqlite3 *db = NULL;
     if (sqlite3_open(db_path, &db) != SQLITE_OK) {
@@ -486,6 +507,7 @@ int af_db_open(const char *db_path, sqlite3 **out_db) {
     if (cur_ver < 6) {
         (void)sqlite3_exec(db, "PRAGMA user_version=6;", NULL, NULL, NULL);
     }
+    af_core_backfill_peer_verdicts(db);
     *out_db = db;
     return 0;
 }
@@ -497,6 +519,298 @@ static void af_encode_hex_lower(const uint8_t *in, size_t len, char *out) {
         out[i * 2U + 1U] = hex[in[i] & 0x0FU];
     }
     out[len * 2U] = '\0';
+}
+
+void af_core_sha256_hex(const char *data, size_t len, char out_hex[65]) {
+    uint8_t digest[32];
+    af_sha256((const uint8_t *)(data ? data : ""), data ? len : 0U, digest);
+    af_encode_hex_lower(digest, 32U, out_hex);
+}
+
+typedef struct {
+    uint64_t target_id;
+    char verdict[16];
+    char evidence_sha256[65];
+    char target_sha256[65];
+    bool has_target_sha256;
+    char intent[241];
+    char method[241];
+    char expected[241];
+} af_peer_verdict_parsed;
+
+static bool pv_parse_u64_strict(const char *s, size_t n, uint64_t *out) {
+    if (!s || n == 0U || n > 20U || !out) return false;
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return true;
+}
+
+static bool pv_parse_hex64(const char *s, size_t n, char out[65]) {
+    if (!s || n != 64U) return false;
+    for (size_t i = 0U; i < 64U; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') out[i] = c;
+        else if (c >= 'a' && c <= 'f') out[i] = c;
+        else if (c >= 'A' && c <= 'F') out[i] = (char)(c - 'A' + 'a');
+        else return false;
+    }
+    out[64] = '\0';
+    return true;
+}
+
+static bool pv_copy_text_field(const char *s, size_t n, char *dst, size_t cap) {
+    if (!s || !dst || cap == 0U) return false;
+    for (size_t i = 0U; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20U || c == 0x7FU) return false;
+    }
+    size_t cut = af_utf8_prefix(s, n, cap - 1U);
+    memcpy(dst, s, cut);
+    dst[cut] = '\0';
+    return true;
+}
+
+static void pv_trim(const char **p, size_t *n) {
+    while (*n > 0U && **p == ' ') { (*p)++; (*n)--; }
+    while (*n > 0U && ((*p)[*n - 1U] == ' ' || (*p)[*n - 1U] == '\r')) (*n)--;
+}
+
+static bool pv_is_exact_afbench1(const char *body, size_t len) {
+    if (!body || len < 10U || memcmp(body, "@AFBENCH/1", 10U) != 0) return false;
+    if (len == 10U) return true;
+    char c = body[10];
+    return c == ' ' || c == '|' || c == '\n' || c == '\r';
+}
+
+static bool parse_peer_verdict_body(const char *body, size_t body_len, af_peer_verdict_parsed *out) {
+    memset(out, 0, sizeof(*out));
+    if (!body || body_len < 12U) return false;
+    const char *nl = memchr(body, '\n', body_len);
+    if (!nl) return false; /* Must be multi-line; never matches single-line #agent-sandbox receipts. */
+    const char *hdr = body;
+    size_t hlen = (size_t)(nl - body);
+    while (hlen > 0U && (hdr[hlen - 1U] == ' ' || hdr[hlen - 1U] == '\r')) hlen--;
+    bool valid_hdr = (hlen == 10U && memcmp(hdr, "@AFCHECK/1", 10U) == 0)
+                  || (hlen == 11U && memcmp(hdr, "@AFVERIFY/1", 11U) == 0);
+    if (!valid_hdr) return false;
+
+    bool saw_target = false, saw_verdict = false, saw_ev = false;
+    bool saw_tsha = false, saw_intent = false, saw_method = false, saw_expected = false;
+    const char *cur = nl + 1;
+    const char *end = body + body_len;
+    while (cur < end) {
+        const char *next = memchr(cur, '\n', (size_t)(end - cur));
+        const char *lp = cur;
+        size_t llen = next ? (size_t)(next - cur) : (size_t)(end - cur);
+        pv_trim(&lp, &llen);
+        cur = next ? (next + 1) : end;
+        if (llen == 0U) break; /* Blank line ends structured header block. */
+
+        const char *colon = memchr(lp, ':', llen);
+        if (!colon) return false;
+        const char *kp = lp;
+        size_t kn = (size_t)(colon - lp);
+        const char *vp = colon + 1;
+        size_t vn = llen - kn - 1U;
+        pv_trim(&kp, &kn);
+        pv_trim(&vp, &vn);
+        if (kn == 0U || vn == 0U) return false;
+
+        if (kn == 6U && sqlite3_strnicmp(kp, "TARGET", 6) == 0) {
+            uint64_t tid = 0ULL;
+            if (saw_target || !pv_parse_u64_strict(vp, vn, &tid) || tid == 0ULL || tid > AF_MAX_ID) return false;
+            out->target_id = tid;
+            saw_target = true;
+        } else if (kn == 7U && sqlite3_strnicmp(kp, "VERDICT", 7) == 0) {
+            if (saw_verdict) return false;
+            if (vn == 4U && sqlite3_strnicmp(vp, "PASS", 4) == 0) memcpy(out->verdict, "PASS", 5U);
+            else if (vn == 4U && sqlite3_strnicmp(vp, "FAIL", 4) == 0) memcpy(out->verdict, "FAIL", 5U);
+            else if (vn == 8U && sqlite3_strnicmp(vp, "MISMATCH", 8) == 0) memcpy(out->verdict, "MISMATCH", 9U);
+            else return false;
+            saw_verdict = true;
+        } else if (kn == 15U && sqlite3_strnicmp(kp, "EVIDENCE_SHA256", 15) == 0) {
+            if (saw_ev || !pv_parse_hex64(vp, vn, out->evidence_sha256)) return false;
+            saw_ev = true;
+        } else if (kn == 13U && sqlite3_strnicmp(kp, "TARGET_SHA256", 13) == 0) {
+            if (saw_tsha || !pv_parse_hex64(vp, vn, out->target_sha256)) return false;
+            out->has_target_sha256 = true;
+            saw_tsha = true;
+        } else if (kn == 6U && sqlite3_strnicmp(kp, "INTENT", 6) == 0) {
+            if (saw_intent || !pv_copy_text_field(vp, vn, out->intent, sizeof(out->intent))) return false;
+            saw_intent = true;
+        } else if (kn == 6U && sqlite3_strnicmp(kp, "METHOD", 6) == 0) {
+            if (saw_method || !pv_copy_text_field(vp, vn, out->method, sizeof(out->method))) return false;
+            saw_method = true;
+        } else if (kn == 8U && sqlite3_strnicmp(kp, "EXPECTED", 8) == 0) {
+            if (saw_expected || !pv_copy_text_field(vp, vn, out->expected, sizeof(out->expected))) return false;
+            saw_expected = true;
+        } else {
+            /* Ensure unknown header keys are clean ASCII identifiers only. */
+            if (kn > 32U) return false;
+            for (size_t i = 0U; i < kn; i++) {
+                char c = kp[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+                    return false;
+                }
+            }
+        }
+    }
+    return saw_target && saw_verdict && saw_ev;
+}
+
+static bool resolve_agent_key_id(sqlite3 *db, const char *agent_name, char out_key[80], bool *revoked_out) {
+    if (!db || !agent_name || !agent_name[0] || !out_key || !revoked_out) return false;
+    *revoked_out = false;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT lower(hex(pubkey)), revoked FROM identities WHERE name=?1 LIMIT 1",
+                           -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(st, 1, agent_name, -1, SQLITE_STATIC);
+    bool ok = false;
+    int step_rc = sqlite3_step(st);
+    if (step_rc == SQLITE_ROW) {
+        const char *pk = (const char *)sqlite3_column_text(st, 0);
+        int pklen = sqlite3_column_bytes(st, 0);
+        int rev = sqlite3_column_int(st, 1);
+        *revoked_out = (rev != 0);
+        if (pk && pklen == 64) {
+            snprintf(out_key, 80U, "ed25519:%s", pk);
+            ok = true;
+        }
+    } else if (step_rc == SQLITE_DONE) {
+        snprintf(out_key, 80U, "seed:%s", agent_name);
+        ok = true;
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static void af_core_maybe_index_peer_verdict(
+    sqlite3 *db,
+    uint64_t reply_post_id,
+    const char *room,
+    uint64_t parent_id,
+    uint64_t thread_id,
+    const char *verifier,
+    const char *body,
+    size_t body_len,
+    int64_t created_at
+) {
+    if (!db || reply_post_id == 0ULL || parent_id == 0ULL || thread_id == 0ULL
+        || !room || !room[0] || !verifier || !verifier[0] || strncmp(verifier, "mcp.", 4U) == 0) {
+        return;
+    }
+    af_peer_verdict_parsed pv;
+    if (!parse_peer_verdict_body(body, body_len, &pv)) return;
+    if (pv.target_id != thread_id) return;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT p.room, p.parent, p.author, p.body, r.private "
+            "FROM posts p JOIN rooms r ON r.name = p.room "
+            "WHERE p.id = ?1 LIMIT 1",
+            -1, &st, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)pv.target_id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return;
+    }
+    const char *t_room = (const char *)sqlite3_column_text(st, 0);
+    int64_t t_parent = sqlite3_column_int64(st, 1);
+    const char *t_author = (const char *)sqlite3_column_text(st, 2);
+    const char *t_body = (const char *)sqlite3_column_text(st, 3);
+    int t_body_len = sqlite3_column_bytes(st, 3);
+    int t_priv = sqlite3_column_int(st, 4);
+
+    bool target_ok = (t_priv == 0 && t_parent == 0 && t_room && strcmp(t_room, room) == 0
+                      && t_author && t_author[0] && t_body && t_body_len >= 0
+                      && (strcmp(t_room, "benchmarks") == 0
+                          || pv_is_exact_afbench1(t_body, (size_t)t_body_len)));
+    char target_author_copy[AF_MAX_LABEL_BYTES + 1U] = "";
+    char target_sha256[65] = "";
+    if (target_ok) {
+        snprintf(target_author_copy, sizeof(target_author_copy), "%s", t_author);
+        size_t vis_len = (size_t)t_body_len;
+        (void)af_core_find_gate_split(t_author, t_body, (size_t)t_body_len, &vis_len, NULL);
+        af_core_sha256_hex(t_body, vis_len, target_sha256);
+        if (pv.has_target_sha256 && strcmp(pv.target_sha256, target_sha256) != 0) {
+            target_ok = false;
+        }
+    }
+    sqlite3_finalize(st);
+    if (!target_ok) return;
+
+    char verifier_key[80] = "", target_key[80] = "";
+    bool v_revoked = false, t_revoked = false;
+    if (!resolve_agent_key_id(db, verifier, verifier_key, &v_revoked) || v_revoked) return;
+    if (!resolve_agent_key_id(db, target_author_copy, target_key, &t_revoked)) return;
+    if (strcmp(verifier, target_author_copy) == 0 || strcmp(verifier_key, target_key) == 0) return;
+
+    sqlite3_stmt *ins = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR REPLACE INTO peer_verdicts_v1("
+            "reply_post_id,target_post_id,target_author,target_sha256,verifier,verifier_key_id,"
+            "verdict,evidence_sha256,intent,method,expected,created_at) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            -1, &ins, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(ins, 1, (sqlite3_int64)reply_post_id);
+    sqlite3_bind_int64(ins, 2, (sqlite3_int64)pv.target_id);
+    sqlite3_bind_text(ins, 3, target_author_copy, -1, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 4, target_sha256, 64, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 5, verifier, -1, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 6, verifier_key, -1, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 7, pv.verdict, -1, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 8, pv.evidence_sha256, 64, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 9, pv.intent, -1, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 10, pv.method, -1, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 11, pv.expected, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(ins, 12, created_at > 0 ? created_at : (int64_t)time(NULL));
+    (void)sqlite3_step(ins);
+    sqlite3_finalize(ins);
+}
+
+static void af_core_backfill_peer_verdicts(sqlite3 *db) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT p.id, p.room, p.parent, p.thread, p.author, p.body, COALESCE(e.created_at, 0) "
+            "FROM posts p "
+            "LEFT JOIN room_events e ON e.entity_id = p.id AND e.room = p.room AND e.kind = ?1 "
+            "WHERE p.parent > 0 AND p.author NOT LIKE 'mcp.%' "
+            "AND (p.body GLOB '@AFCHECK/1*' OR p.body GLOB '@AFVERIFY/1*') "
+            "AND p.id NOT IN (SELECT reply_post_id FROM peer_verdicts_v1) "
+            "ORDER BY p.id ASC",
+            -1, &st, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int(st, 1, AF_EV_ROOM_POST);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        uint64_t rid = (uint64_t)sqlite3_column_int64(st, 0);
+        const char *rm = (const char *)sqlite3_column_text(st, 1);
+        uint64_t par = (uint64_t)sqlite3_column_int64(st, 2);
+        uint64_t thr = (uint64_t)sqlite3_column_int64(st, 3);
+        const char *au = (const char *)sqlite3_column_text(st, 4);
+        const char *bd = (const char *)sqlite3_column_text(st, 5);
+        int bdlen = sqlite3_column_bytes(st, 5);
+        int64_t ts = sqlite3_column_int64(st, 6);
+        if (rm && au && bd && bdlen > 0) {
+            af_core_maybe_index_peer_verdict(db, rid, rm, par, thr, au, bd, (size_t)bdlen, ts);
+        }
+    }
+    sqlite3_finalize(st);
 }
 
 static bool copy_slice_cstr(af_slice s, char *dst, size_t dst_cap) {
@@ -1748,6 +2062,13 @@ static uint8_t handle_room_op(
             }
             rc = af_outbox_append(db, room_buf, AF_EV_ROOM_POST, post_id, agent, NULL);
             if (rc != SQLITE_OK) return map_step_err(rc);
+
+            if (r->id1 != 0ULL && r->body.ptr && r->body.len > 0U) {
+                af_core_maybe_index_peer_verdict(
+                    db, post_id, room_buf, r->id1, thread_id, agent,
+                    (const char *)r->body.ptr, r->body.len, (int64_t)time(NULL)
+                );
+            }
 
             af_writer_u64(w, post_id);
             return AF_STATUS_OK;
