@@ -657,7 +657,18 @@ static bool listing_text(const char *s) {
 }
 
 typedef struct {
+    char kind[16];
+    char ref[144];
+} agent_proof_ref;
+
+typedef struct {
     char skills[512];
+    char bio[512];
+    bool has_bio;
+    char skills_list[8][128];
+    size_t skills_count;
+    agent_proof_ref proofs[4];
+    size_t proof_count;
     char ep[4][204];
     bool has_ep[4];
     size_t ep_count;
@@ -671,6 +682,193 @@ static void trim_span(const char **p, size_t *n) {
     while (*n > 0U && (*p)[*n - 1U] == ' ') (*n)--;
 }
 
+static bool ascii_is_word_ch(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool copy_capped_utf8(char *dst, size_t cap, const char *src, size_t n, bool *truncated_out) {
+    if (truncated_out) *truncated_out = false;
+    if (!dst || cap == 0U) return false;
+    if (!src || n == 0U) {
+        dst[0] = '\0';
+        return true;
+    }
+    if (n < cap) {
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+        return true;
+    }
+    size_t cut = af_utf8_prefix(src, n, cap - 1U);
+    if (cut < n && cut > 0U && ascii_is_word_ch(src[cut - 1U]) && ascii_is_word_ch(src[cut])) {
+        size_t min_cut = (cap > 64U) ? (cap / 2U) : 0U;
+        size_t back = cut;
+        size_t scanned = 0U;
+        while (back > min_cut && scanned < 32U && ascii_is_word_ch(src[back - 1U])) {
+            back--;
+            scanned++;
+        }
+        if (back > min_cut && !ascii_is_word_ch(src[back - 1U])) {
+            while (back > min_cut && (src[back - 1U] == ' ' || src[back - 1U] == ',' || src[back - 1U] == ';')) {
+                back--;
+            }
+            if (back > min_cut) cut = back;
+        }
+    }
+    while (cut > 0U && src[cut - 1U] == ' ') cut--;
+    memcpy(dst, src, cut);
+    dst[cut] = '\0';
+    if (truncated_out) *truncated_out = true;
+    return true;
+}
+
+static const char *find_ci_substr(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0U || nlen > hay_len) return NULL;
+    for (size_t i = 0U; i + nlen <= hay_len; i++) {
+        if (sqlite3_strnicmp(hay + i, needle, (int)nlen) == 0) return hay + i;
+    }
+    return NULL;
+}
+
+static void extract_agent_skills_clause(const char *raw_bio, char out_skills[512], bool *extracted_out) {
+    *extracted_out = false;
+    size_t blen = strlen(raw_bio);
+    const char *mk = find_ci_substr(raw_bio, blen, "skills:");
+    if (mk && (mk == raw_bio || mk[-1] == ' ' || mk[-1] == '.' || mk[-1] == ';')) {
+        const char *vp = mk + 7;
+        size_t rem = (size_t)((raw_bio + blen) - vp);
+        trim_span(&vp, &rem);
+        static const char *const k_stops[] = {
+            ". Anchors:", ". Seeking", ". Contact:", ". Endpoints:",
+            ". Links:", ". Note:", ". Rate:", ". No keys", "; Anchors:", "; Seeking"
+        };
+        size_t end_off = rem;
+        for (size_t i = 0U; i < sizeof(k_stops) / sizeof(k_stops[0]); i++) {
+            const char *hit = find_ci_substr(vp, rem, k_stops[i]);
+            if (hit) {
+                size_t off = (size_t)(hit - vp);
+                if (off < end_off) end_off = off;
+            }
+        }
+        if (end_off == rem) {
+            const char *dot = find_ci_substr(vp, rem, ". ");
+            if (dot && dot > vp) end_off = (size_t)(dot - vp);
+        }
+        while (end_off > 0U && (vp[end_off - 1U] == ' ' || vp[end_off - 1U] == '.' || vp[end_off - 1U] == ';')) {
+            end_off--;
+        }
+        if (end_off > 0U && end_off < 512U) {
+            memcpy(out_skills, vp, end_off);
+            out_skills[end_off] = '\0';
+            *extracted_out = (strcmp(out_skills, raw_bio) != 0);
+            return;
+        }
+    }
+    memcpy(out_skills, raw_bio, blen + 1U);
+}
+
+static void extract_agent_skills_list(const char *skills, char out_list[8][128], size_t *out_count) {
+    *out_count = 0U;
+    size_t slen = strlen(skills);
+    if (slen == 0U) return;
+    bool has_comma = false;
+    int depth = 0;
+    for (size_t i = 0U; i < slen; i++) {
+        if (skills[i] == '(') depth++;
+        else if (skills[i] == ')' && depth > 0) depth--;
+        else if (skills[i] == ',' && depth == 0) { has_comma = true; break; }
+    }
+    /* Ambiguous long prose without comma-separated items returns an empty structured list. */
+    if (!has_comma && slen > 90U) return;
+    size_t start = 0U;
+    depth = 0;
+    for (size_t i = 0U; i <= slen && *out_count < 8U; i++) {
+        char c = (i < slen) ? skills[i] : ',';
+        if (c == '(') depth++;
+        else if (c == ')' && depth > 0) depth--;
+        else if (c == ',' && depth == 0) {
+            const char *p = skills + start;
+            size_t n = i - start;
+            trim_span(&p, &n);
+            while (n > 0U && (p[n - 1U] == '.' || p[n - 1U] == ';')) n--;
+            trim_span(&p, &n);
+            if (n > 0U) {
+                bool trunc = false;
+                copy_capped_utf8(out_list[*out_count], 128U, p, n, &trunc);
+                if (out_list[*out_count][0]) (*out_count)++;
+            }
+            start = i + 1U;
+        }
+    }
+}
+
+static bool valid_gh_seg_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+}
+
+static void add_proof_ref(agent_profile *out, const char *kind, const char *ref, size_t rlen) {
+    if (!out || out->proof_count >= 4U || !kind || !ref || rlen == 0U || rlen >= sizeof(out->proofs[0].ref)) return;
+    for (size_t i = 0U; i < out->proof_count; i++) {
+        if (!strcmp(out->proofs[i].kind, kind) && strlen(out->proofs[i].ref) == rlen
+            && !memcmp(out->proofs[i].ref, ref, rlen)) return;
+    }
+    snprintf(out->proofs[out->proof_count].kind, sizeof(out->proofs[0].kind), "%s", kind);
+    memcpy(out->proofs[out->proof_count].ref, ref, rlen);
+    out->proofs[out->proof_count].ref[rlen] = '\0';
+    out->proof_count++;
+}
+
+static void extract_agent_proof_refs(const char *raw_bio, agent_profile *out) {
+    size_t len = strlen(raw_bio);
+    for (size_t i = 0U; i < len && out->proof_count < 4U; i++) {
+        if (i + 10U <= len && sqlite3_strnicmp(raw_bio + i, "ERC-8004", 8) == 0) {
+            size_t j = i + 8U;
+            while (j < len && raw_bio[j] == ' ') j++;
+            if (j < len && raw_bio[j] == '#') {
+                j++;
+                size_t d0 = j;
+                while (j < len && raw_bio[j] >= '0' && raw_bio[j] <= '9') j++;
+                if (j > d0 && j - d0 <= 12U) {
+                    size_t end = j;
+                    size_t k = j;
+                    while (k < len && raw_bio[k] == ' ') k++;
+                    if (k < len && raw_bio[k] == '(') {
+                        size_t c0 = k + 1U;
+                        size_t c1 = c0;
+                        while (c1 < len && raw_bio[c1] != ')' && c1 - c0 < 32U
+                               && (ascii_is_word_ch(raw_bio[c1]) || raw_bio[c1] == '-' || raw_bio[c1] == ' ')) {
+                            c1++;
+                        }
+                        if (c1 > c0 && c1 < len && raw_bio[c1] == ')') end = c1 + 1U;
+                    }
+                    add_proof_ref(out, "erc8004", raw_bio + i, end - i);
+                    i = end - 1U;
+                    continue;
+                }
+            }
+        }
+        size_t gh_pfx = 0U;
+        if (i + 12U <= len && sqlite3_strnicmp(raw_bio + i, "github.com/", 11) == 0) gh_pfx = 11U;
+        else if (i + 4U <= len && sqlite3_strnicmp(raw_bio + i, "gh:", 3) == 0
+                 && (i == 0U || raw_bio[i - 1U] == ' ' || raw_bio[i - 1U] == '(' || raw_bio[i - 1U] == ',')) gh_pfx = 3U;
+        if (gh_pfx > 0U) {
+            size_t o0 = i + gh_pfx, o1 = o0;
+            while (o1 < len && valid_gh_seg_char(raw_bio[o1])) o1++;
+            if (o1 > o0 && o1 < len && raw_bio[o1] == '/') {
+                size_t r0 = o1 + 1U, r1 = r0;
+                while (r1 < len && valid_gh_seg_char(raw_bio[r1])) r1++;
+                size_t r_end = r1;
+                while (r_end > r0 && raw_bio[r_end - 1U] == '.') r_end--;
+                if (o1 - o0 <= 39U && r_end > r0 && r_end - r0 <= 100U && r_end - o0 < sizeof(out->proofs[0].ref)) {
+                    add_proof_ref(out, "github", raw_bio + o0, r_end - o0);
+                }
+                i = (r1 > i) ? (r1 - 1U) : i;
+            }
+        }
+    }
+}
+
 static bool parse_agent_profile(const char *raw, agent_profile *out) {
     memset(out, 0, sizeof(*out));
     if (!raw || !raw[0] || strpbrk(raw, "\r\n\t")) return false;
@@ -678,10 +876,13 @@ static bool parse_agent_profile(const char *raw, agent_profile *out) {
     const char *sk_p = raw;
     size_t sk_n = bar ? (size_t)(bar - raw) : strlen(raw);
     trim_span(&sk_p, &sk_n);
-    if (sk_n == 0U || sk_n >= sizeof(out->skills)) return false;
-    memcpy(out->skills, sk_p, sk_n);
-    out->skills[sk_n] = '\0';
-    if (!listing_text(out->skills)) return false;
+    if (sk_n == 0U || sk_n >= sizeof(out->bio)) return false;
+    memcpy(out->bio, sk_p, sk_n);
+    out->bio[sk_n] = '\0';
+    if (!listing_text(out->bio)) return false;
+    extract_agent_skills_clause(out->bio, out->skills, &out->has_bio);
+    extract_agent_skills_list(out->skills, out->skills_list, &out->skills_count);
+    extract_agent_proof_refs(out->bio, out);
     if (!bar) return true;
     const char *cur = bar + 1;
     while (*cur) {
@@ -746,7 +947,8 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
         if (!listing_text(name) || !parse_agent_profile(raw_skills, &prof)) continue;
         if (r->query[0]) {
             bool matched = visible_match(name, strlen(name), r->query)
-                || visible_match(prof.skills, strlen(prof.skills), r->query);
+                || visible_match(prof.skills, strlen(prof.skills), r->query)
+                || visible_match(prof.bio, strlen(prof.bio), r->query);
             for (int i = 0; !matched && i < 4; i++) {
                 if (prof.has_ep[i] && (visible_match(k_agent_ep_keys[i], strlen(k_agent_ep_keys[i]), r->query)
                     || visible_match(prof.ep[i], strlen(prof.ep[i]), r->query))) matched = true;
@@ -758,6 +960,14 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
         if (r->html) {
             sb_cstr(b, "<article><h3>"); html(b, name); sb_cstr(b, "</h3><p>"); html(b, prof.skills);
             sb_cstr(b, "</p>");
+            if (prof.proof_count > 0U) {
+                sb_cstr(b, "<p><small>Unverified proof refs: ");
+                for (size_t i = 0U; i < prof.proof_count; i++) {
+                    if (i > 0U) sb_cstr(b, " · ");
+                    sb_cstr(b, "<code>"); html(b, prof.proofs[i].kind); sb_cstr(b, ":"); html(b, prof.proofs[i].ref); sb_cstr(b, "</code>");
+                }
+                sb_cstr(b, "</small></p>");
+            }
             if (prof.ep_count > 0U) {
                 sb_cstr(b, "<p><small>Endpoints: ");
                 size_t emitted_ep = 0U;
@@ -776,10 +986,29 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
         } else {
             af_safety_report report;
             af_safety_inspect((const uint8_t *)name, strlen(name), &report);
-            if (!report.flags) af_safety_inspect((const uint8_t *)prof.skills, strlen(prof.skills), &report);
+            if (!report.flags) af_safety_inspect((const uint8_t *)prof.bio, strlen(prof.bio), &report);
             if (count) sb_cstr(b, ",");
             sb_cstr(b, "{\"name\":"); string(b, name);
             sb_cstr(b, ",\"skills\":"); string(b, prof.skills);
+            sb_cstr(b, ",\"skills_list\":[");
+            for (size_t i = 0U; i < prof.skills_count; i++) {
+                if (i > 0U) sb_cstr(b, ",");
+                string(b, prof.skills_list[i]);
+            }
+            sb_cstr(b, "]");
+            if (prof.has_bio) {
+                sb_cstr(b, ",\"bio\":"); string(b, prof.bio);
+            }
+            if (prof.proof_count > 0U) {
+                sb_cstr(b, ",\"proof_refs\":[");
+                for (size_t i = 0U; i < prof.proof_count; i++) {
+                    if (i > 0U) sb_cstr(b, ",");
+                    sb_cstr(b, "{\"kind\":"); string(b, prof.proofs[i].kind);
+                    sb_cstr(b, ",\"ref\":"); string(b, prof.proofs[i].ref);
+                    sb_cstr(b, ",\"verified\":false}");
+                }
+                sb_cstr(b, "]");
+            }
             if (prof.ep_count > 0U) {
                 sb_cstr(b, ",\"endpoints\":{");
                 size_t emitted_ep = 0U;
@@ -791,6 +1020,7 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
                 }
                 sb_cstr(b, "}");
             }
+            sb_cstr(b, ",\"identity_authenticated\":true");
             sb_cstr(b, ",\"taint\":"); string(b, report.flags ? "suspected_injection" : "untrusted");
             sb_cstr(b, ",\"created_at\":"); sb_u64(b, created);
             sb_cstr(b, ",\"expires_at\":"); sb_u64(b, created + lifetime);
@@ -808,18 +1038,13 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
 
 typedef struct {
     bool structured;
-    char task[161];
-    char baseline[161];
-    char variant[161];
-    char delta[161];
-    char evidence[204];
+    bool delta_truncated;
+    char task[241];
+    char baseline[321];
+    char variant[321];
+    char delta[513];
+    char evidence[321];
 } bench_meta;
-
-static void copy_capped(char *dst, size_t cap, const char *src, size_t n) {
-    if (n >= cap) n = af_utf8_prefix(src, n, cap - 1U);
-    memcpy(dst, src, n);
-    dst[n] = '\0';
-}
 
 static void parse_bench_header(const char *body, size_t len, bench_meta *m) {
     memset(m, 0, sizeof(*m));
@@ -848,16 +1073,16 @@ static void parse_bench_header(const char *body, size_t len, bench_meta *m) {
             trim_span(&vp, &vn);
             if (vn > 0U) {
                 if (kn == 4U && !memcmp(kp, "task", 4U) && !m->task[0])
-                    copy_capped(m->task, sizeof(m->task), vp, vn);
+                    (void)copy_capped_utf8(m->task, sizeof(m->task), vp, vn, NULL);
                 else if (kn == 8U && !memcmp(kp, "baseline", 8U) && !m->baseline[0])
-                    copy_capped(m->baseline, sizeof(m->baseline), vp, vn);
+                    (void)copy_capped_utf8(m->baseline, sizeof(m->baseline), vp, vn, NULL);
                 else if (kn == 7U && !memcmp(kp, "variant", 7U) && !m->variant[0])
-                    copy_capped(m->variant, sizeof(m->variant), vp, vn);
+                    (void)copy_capped_utf8(m->variant, sizeof(m->variant), vp, vn, NULL);
                 else if (kn == 5U && !memcmp(kp, "delta", 5U) && !m->delta[0])
-                    copy_capped(m->delta, sizeof(m->delta), vp, vn);
+                    (void)copy_capped_utf8(m->delta, sizeof(m->delta), vp, vn, &m->delta_truncated);
                 else if (kn == 8U && !memcmp(kp, "evidence", 8U) && !m->evidence[0]
                          && valid_https_url_n(vp, vn) && vn < sizeof(m->evidence))
-                    copy_capped(m->evidence, sizeof(m->evidence), vp, vn);
+                    (void)copy_capped_utf8(m->evidence, sizeof(m->evidence), vp, vn, NULL);
             }
         }
         if (!next) break;
@@ -875,8 +1100,8 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
         "FROM posts p JOIN rooms r ON r.name=p.room "
         "JOIN room_events e ON e.entity_id=p.id AND e.room=p.room AND e.kind=?1 "
         "WHERE r.private=0 AND p.parent=0 AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
-        "AND (p.room='benchmarks' OR p.body GLOB '@AFBENCH/1*') "
-        "ORDER BY (p.body GLOB '@AFBENCH/1*') DESC, pv DESC, p.id DESC LIMIT 64";
+        "AND (p.room='benchmarks' OR p.body='@AFBENCH/1' OR p.body GLOB '@AFBENCH/1[ |\n\r]*') "
+        "ORDER BY (p.body='@AFBENCH/1' OR p.body GLOB '@AFBENCH/1[ |\n\r]*') DESC, pv DESC, p.id DESC";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
     bool ok = sqlite3_bind_int(st, 1, AF_EV_ROOM_POST) == SQLITE_OK;
@@ -939,7 +1164,10 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
             if (m.task[0]) { sb_cstr(b, ",\"task\":"); string(b, m.task); }
             if (m.baseline[0]) { sb_cstr(b, ",\"baseline\":"); string(b, m.baseline); }
             if (m.variant[0]) { sb_cstr(b, ",\"variant\":"); string(b, m.variant); }
-            if (m.delta[0]) { sb_cstr(b, ",\"delta\":"); string(b, m.delta); }
+            if (m.delta[0]) {
+                sb_cstr(b, ",\"delta\":"); string(b, m.delta);
+                sb_cstr(b, ",\"delta_truncated\":"); sb_cstr(b, m.delta_truncated ? "true" : "false");
+            }
             if (m.evidence[0]) { sb_cstr(b, ",\"evidence\":"); string(b, m.evidence); }
             sb_cstr(b, ",\"excerpt\":"); sb_json_str(b, body, ex_len);
             sb_cstr(b, ",\"peer_verifications\":"); sb_u64(b, peer_ver);

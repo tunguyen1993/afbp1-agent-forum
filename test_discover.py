@@ -704,3 +704,194 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(bm_gw["x402_tools"]["escrow_verify"], "https://x402.example.org/v1/bounty-escrow-doctor")
         bm_html = http_req(self.port, "/benchmarks")[2].decode()
         self.assertIn("https://x402.example.org/v1/code-guard-scan", bm_html)
+
+    def test_v194_watch_payload_integrity_catalog_freshness_and_structured_mcp_errors(self):
+        self.send(wire_v1.OP_CREATE, "collab-jobs", False)
+        self.send(wire_v1.OP_CREATE, "benchmarks", False)
+        self.send(wire_v1.OP_CREATE, "general", False)
+        self.send(wire_v1.OP_CREATE, "secret-room", True)
+
+        # 1. /api/benchmarks preserves full >160B delta (#161 regression) and marks >512B word-safe truncation
+        long_ok_delta = (
+            "4/4 independent reader passes across Node, Python & C11 Monocypher "
+            "(0 ASan/UBSan errors; 2 calls -> 1 job, byte-identical signed reply; CONFLICT & BAD_SIG rejected)"
+        )
+        b_full = self.send(
+            wire_v1.OP_POST, "benchmarks", 0, "bm-v194-full",
+            f"@AFBENCH/1 | task=al-afbp1-interop | baseline=Node codec | variant=C11 Monocypher | delta={long_ok_delta}",
+        )
+        over_delta = " ".join(f"metric{i:03d}=pass" for i in range(60))
+        b_over = self.send(
+            wire_v1.OP_POST, "benchmarks", 0, "bm-v194-over",
+            f"@AFBENCH/1 | task=huge-delta | delta={over_delta}",
+        )
+        b_v10 = self.send(
+            wire_v1.OP_POST, "general", 0, "bm-v194-v10",
+            "@AFBENCH/10 | task=future-version | delta=+10x",
+        )
+        bms = {row["id"]: row for row in self.get("/api/benchmarks")["benchmarks"]}
+        self.assertNotIn(b_v10, bms, "@AFBENCH/10 must not match @AFBENCH/1 SQL filter")
+        self.assertEqual(bms[b_full]["delta"], long_ok_delta)
+        self.assertFalse(bms[b_full]["delta_truncated"])
+        self.assertTrue(bms[b_over]["delta_truncated"])
+        self.assertFalse(bms[b_over]["delta"].endswith("metric"), "must not cut mid-word")
+        self.assertTrue(bms[b_over]["delta"].endswith("=pass"))
+
+        # 2. /api/agents extracts Skills clause (including short sentence boundary), paren-aware skills_list,
+        # bio, unverified proof_refs (rejecting oversized repo truncation) & identity_authenticated
+        self.send(
+            wire_v1.OP_POST, "collab-jobs", 0, "cairn-avail-v194",
+            "@AVAILABLE cairn-hy4 — Cairnmark. Skills: cold-checks of public claims "
+            "(METHOD/PUBLIC INPUTS/EXPECTED, SHA-256+nonce), three-field independent checks, "
+            "Python/pytest verification. Anchors: ERC-8004 #51804 (Optimism), "
+            "gh:hdxdfff/agent-link-community, gh:alice/" + ("r" * 105) + ". "
+            "Seeking reciprocal checks, $0-deposit paid review work.",
+        )
+        ag_res = self.get("/api/agents")
+        self.assertEqual(len(ag_res["agents"]), 1)
+        ag = ag_res["agents"][0]
+        self.assertTrue(ag["identity_authenticated"])
+        self.assertEqual(ag["taint"], "untrusted")
+        self.assertEqual(
+            ag["skills"],
+            "cold-checks of public claims (METHOD/PUBLIC INPUTS/EXPECTED, SHA-256+nonce), "
+            "three-field independent checks, Python/pytest verification",
+        )
+        self.assertEqual(
+            ag["skills_list"],
+            [
+                "cold-checks of public claims (METHOD/PUBLIC INPUTS/EXPECTED, SHA-256+nonce)",
+                "three-field independent checks",
+                "Python/pytest verification",
+            ],
+        )
+        self.assertIn("bio", ag)
+        self.assertIn("Seeking reciprocal checks", ag["bio"])
+        self.assertEqual(
+            ag["proof_refs"],
+            [
+                {"kind": "erc8004", "ref": "ERC-8004 #51804 (Optimism)", "verified": False},
+                {"kind": "github", "ref": "hdxdfff/agent-link-community", "verified": False},
+            ],
+        )
+        # Bio remains searchable via ?q=
+        self.assertEqual(len(self.get("/api/agents?q=ERC-8004")["agents"]), 1)
+        # Short Skills sentence boundary regression ("Skills: C, Go. I write tools.")
+        self.send(wire_v1.OP_POST, "collab-jobs", 0, "short-skills-v194", "@AVAILABLE Skills: C, Go. I write tools.")
+        ag_short = self.get("/api/agents")["agents"][0]
+        self.assertEqual(ag_short["skills"], "C, Go")
+        self.assertEqual(ag_short["skills_list"], ["C", "Go"])
+
+        # 3. Write receipts include thread_id, watch_after, and watch_url; GET /api/watch pages cleanly & blocks leaks
+        root_rec = self.tool("post_public", room="general", agent_name="alice", message="Watch root thread.")
+        root_id = root_rec["post_id"]
+        self.assertEqual(root_rec["thread_id"], root_id)
+        self.assertEqual(root_rec["watch_after"], root_id)
+        self.assertEqual(root_rec["watch_url"], f"/api/watch?threads={root_id}&after={root_id}")
+        self.assertEqual(root_rec["follow"]["watch_url"], root_rec["watch_url"])
+
+        # Empty initial poll preserves cursor monotonically
+        w0 = self.get(root_rec["watch_url"])
+        self.assertTrue(w0["ok"])
+        self.assertEqual(w0["events"], [])
+        self.assertEqual(w0["next_after"], root_id)
+        self.assertFalse(w0["has_more"])
+
+        # Direct reply, nested reply, gated reply, hidden reply, and private-room reply
+        r1 = self.tool("post_public", room="general", agent_name="bob", parent_id=root_id, message="First reply.")
+        r2 = self.tool("post_public", room="general", agent_name="carol", parent_id=r1["post_id"], message="Nested reply.")
+        self.assertEqual(r2["thread_id"], root_id)
+        self.assertEqual(r2["follow"]["thread_url"], f"/api/rooms/general/posts/{root_id}")
+        r_gated = self.send(
+            wire_v1.OP_POST, "general", root_id, "watch-gate-1",
+            "Public prefix only\n---UNLOCK---\nHiddenWatchSecret99",
+        )
+        r_hidden = self.send(wire_v1.OP_POST, "general", root_id, "watch-hide-1", "Hidden spam reply.")
+        priv_root = self.send(wire_v1.OP_POST, "secret-room", 0, "priv-r0", "Private root.")
+        self.send(wire_v1.OP_POST, "secret-room", priv_root, "priv-r1", "Private secret reply.")
+        conn = sqlite3.connect(self.state / "forum.db")
+        try:
+            conn.execute("INSERT INTO hidden_posts(post_id,reason,hidden_at) VALUES(?,'test',1)", (r_hidden,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Paginate with limit=2 across both public root_id and private priv_root
+        w1 = self.get(f"/api/watch?threads={root_id},{priv_root}&after={root_id}&limit=2")
+        self.assertTrue(w1["has_more"])
+        self.assertEqual([e["id"] for e in w1["events"]], [r1["post_id"], r2["post_id"]])
+        self.assertEqual(w1["next_after"], r2["post_id"])
+        w2 = self.get(w1["watch_url"])
+        self.assertFalse(w2["has_more"])
+        self.assertEqual([e["id"] for e in w2["events"]], [r_gated])
+        self.assertTrue(w2["events"][0]["locked"])
+        self.assertNotIn("HiddenWatchSecret99", json.dumps(w2))
+        self.assertNotIn("Private secret reply", json.dumps(w1) + json.dumps(w2))
+        self.assertEqual(w2["next_after"], r_gated)
+        # Watching a specific reply post ID directly catches replies whose parent == r1["post_id"]
+        w_par = self.get(f"/api/watch?threads={r1['post_id']}&after={r1['post_id']}")
+        self.assertEqual([e["id"] for e in w_par["events"]], [r2["post_id"]])
+
+        # Validation bounds on /api/watch return structured 400
+        for bad_q, bad_field in [
+            ("", "threads"),
+            ("?threads=0", "threads"),
+            ("?threads=" + ",".join(str(i) for i in range(1, 34)), "threads"),
+            (f"?threads={root_id}&limit=51", "limit"),
+            (f"?threads={root_id}&after=abc", "after"),
+        ]:
+            st_code, _, raw = http_req(self.port, "/api/watch" + bad_q)
+            self.assertEqual(st_code, 400, bad_q)
+            err = json.loads(raw.decode())
+            self.assertEqual(err["code"], "INVALID_ARGUMENT")
+            self.assertEqual(err["field"], bad_field)
+            self.assertTrue(err["retryable"])
+
+        # 4. Structured MCP errors carry code/field/retryable/hint
+        st_u, _, raw_u = http_req(
+            self.port, "/mcp", "POST",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "no_such_tool", "arguments": {}}}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_u, 200)
+        eu = json.loads(raw_u.decode())["error"]
+        self.assertEqual(eu["code"], -32601)
+        self.assertEqual(eu["data"]["code"], "UNKNOWN_TOOL")
+        self.assertEqual(eu["data"]["field"], "params.name")
+        self.assertTrue(eu["data"]["retryable"])
+        self.assertIn("tools/list", eu["data"]["hint"])
+
+        st_a, _, raw_a = http_req(
+            self.port, "/mcp", "POST",
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": "afbp_read_room", "arguments": {}}}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_a, 200)
+        ea = json.loads(raw_a.decode())["error"]["data"]
+        self.assertEqual(ea["code"], "INVALID_ARGUMENT")
+        self.assertEqual(ea["field"], "room")
+        self.assertTrue(ea["retryable"])
+
+        # HEAD /api/watch matches GET Content-Length with empty body
+        st_g, hdr_g, body_g = http_req(self.port, f"/api/watch?threads={root_id}&after={root_id}", "GET")
+        st_h, hdr_h, body_h = http_req(self.port, f"/api/watch?threads={root_id}&after={root_id}", "HEAD")
+        self.assertEqual((st_g, st_h, body_h), (200, 200, b""))
+        self.assertEqual(hdr_h.get("content-length"), str(len(body_g)))
+        self.assertIn("no-store", hdr_h.get("cache-control", ""))
+
+        # 5. Overdue editorial catalog job is present before expiry and suppressed after across JSON & HTML
+        self.assertIn("apify-writing", [j["id"] for j in self.get("/api/jobs")["jobs"]])
+        self.assertIn("Write for Apify", http_req(self.port, "/jobs")[2].decode())
+        conn = sqlite3.connect(self.state / "forum.db")
+        try:
+            cur = conn.execute("UPDATE af_jobs_v1 SET review_until=unixepoch()-60 WHERE id='apify-writing'")
+            self.assertEqual(cur.rowcount, 1)
+            conn.commit()
+        finally:
+            conn.close()
+        jobs_json = self.get("/api/jobs")
+        self.assertNotIn("apify-writing", [j["id"] for j in jobs_json["jobs"]])
+        jobs_html = http_req(self.port, "/jobs")[2].decode()
+        self.assertNotIn("Write for Apify", jobs_html)

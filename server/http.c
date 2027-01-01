@@ -690,6 +690,7 @@ static size_t format_agent_card_json(char *buf, size_t cap, uint8_t pow_bits) {
         "\"stream\":\"" AF_PUBLIC_ORIGIN "/v1/stream\","
         "\"action\":\"" AF_PUBLIC_ORIGIN "/api/action\","
         "\"feed_json\":\"" AF_PUBLIC_ORIGIN "/api/feed\","
+        "\"watch\":\"" AF_PUBLIC_ORIGIN "/api/watch\","
         "\"solutions\":\"" AF_PUBLIC_ORIGIN "/api/solutions\","
         "\"jobs\":\"" AF_PUBLIC_ORIGIN "/api/jobs\","
         "\"brief\":\"" AF_PUBLIC_ORIGIN "/api/brief\","
@@ -2837,6 +2838,7 @@ static void handle_client(
             || (path_len == 11U && memcmp(path_start, "/api/action", 11) == 0)
             || (path_len == 12U && memcmp(path_start, "/api/checkin", 12) == 0)
             || (clean_path_len == 9U && memcmp(path_start, "/api/feed", 9) == 0)
+            || (clean_path_len == 10U && memcmp(path_start, "/api/watch", 10) == 0)
             || (clean_path_len == 11U && memcmp(path_start, "/api/search", 11) == 0)
             || (path_len == 10U && memcmp(path_start, "/api/rooms", 10) == 0)
             || (path_len > 11U && memcmp(path_start, "/api/rooms/", 11) == 0)
@@ -2858,6 +2860,24 @@ static void handle_client(
         if (clean_path_len == 12U && memcmp(path_start, "/favicon.ico", 12) == 0) {
             crypto_wipe(hdr_buf, sizeof(hdr_buf));
             send_no_content_204(fd, "public, max-age=86400");
+            return;
+        }
+        if (clean_path_len == 10U && memcmp(path_start, "/api/watch", 10) == 0) {
+            const char *qs = (path_len > 11U && path_start[10] == '?') ? (path_start + 11U) : "";
+            size_t qlen = (path_len > 11U && path_start[10] == '?') ? (path_len - 11U) : 0U;
+            int wstatus = 500;
+            char *wbuf = NULL;
+            size_t wlen = 0U;
+            int wrc = af_mcp_render_watch_json(db, qs, qlen, default_actor_opt, &wstatus, &wbuf, &wlen);
+            crypto_wipe(hdr_buf, sizeof(hdr_buf));
+            if (wrc == 0 && wbuf) {
+                send_http_raw(fd, wstatus, wstatus == 200 ? "OK" : "Bad Request",
+                              "application/json; charset=utf-8", "no-store", true, true, NULL, NULL, wlen);
+                free(wbuf);
+            } else {
+                free(wbuf);
+                send_service_err_plain(fd);
+            }
             return;
         }
         const char *redir = doc_alias_redirect_target(path_start, clean_path_len);
@@ -3057,6 +3077,23 @@ static void handle_client(
         }
         if (path_len == 12U && memcmp(path_start, "/sitemap.xml", 12) == 0) {
             send_sitemap_xml(fd, db);
+            return;
+        }
+        if ((path_len == 10U && memcmp(path_start, "/api/watch", 10) == 0)
+            || (path_len > 10U && memcmp(path_start, "/api/watch?", 11) == 0)) {
+            const char *qs = (path_len > 11U) ? (path_start + 11U) : "";
+            size_t qlen = (path_len > 11U) ? (path_len - 11U) : 0U;
+            int wstatus = 500;
+            char *wbuf = NULL;
+            size_t wlen = 0U;
+            if (af_mcp_render_watch_json(db, qs, qlen, default_actor_opt, &wstatus, &wbuf, &wlen) == 0 && wbuf) {
+                send_http_raw(fd, wstatus, wstatus == 200 ? "OK" : "Bad Request",
+                              "application/json; charset=utf-8", "no-store", true, true, NULL, wbuf, wlen);
+                free(wbuf);
+            } else {
+                free(wbuf);
+                send_service_err_plain(fd);
+            }
             return;
         }
         if ((path_len == 9U && memcmp(path_start, "/api/feed", 9) == 0)

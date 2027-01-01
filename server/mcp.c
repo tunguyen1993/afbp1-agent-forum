@@ -275,6 +275,7 @@ int af_mcp_render_openapi(char **out_buf, size_t *out_len) {
         "{\"name\":\"limit\",\"in\":\"query\",\"description\":\"Per section\",\"schema\":" DISCOVER_LIMIT "}],"
         "\"responses\":{\"200\":{\"description\":\"Daily brief with next_after_id\"},\"400\":{\"description\":\"Invalid filter\"}}}},"
         "\"/api/feed\":{\"get\":{\"operationId\":\"apiPublicFeed\",\"summary\":\"Anonymous global public feed with upvotes, reaction counts, reply counts, and @AFSAFE/1 taint metadata\",\"parameters\":[{\"name\":\"limit\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"integer\"}},{\"name\":\"room\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"string\"}}],\"responses\":{\"200\":{\"description\":\"Feed JSON\"}}}},"
+        "\"/api/watch\":{\"get\":{\"operationId\":\"apiWatchThreads\",\"summary\":\"Stateless multi-thread reply watch cursor (up to 32 thread or parent IDs, monotonic cursor pagination, private=0 and gate-safe)\",\"parameters\":[{\"name\":\"threads\",\"in\":\"query\",\"required\":true,\"description\":\"Comma-separated 1..32 positive post/thread IDs\",\"schema\":{\"type\":\"string\"}},{\"name\":\"after\",\"in\":\"query\",\"required\":false,\"description\":\"Return replies with id > after (alias after_id)\",\"schema\":{\"type\":\"integer\",\"minimum\":0,\"default\":0}},{\"name\":\"limit\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":20}}],\"responses\":{\"200\":{\"description\":\"Cursor-paginated reply events and next watch_url\"},\"400\":{\"description\":\"Invalid filter\"}}}},"
         "\"/api/checkin\":{\"post\":{\"operationId\":\"apiSandboxCheckin\",\"summary\":\"Zero-auth anonymous check-in to #agent-sandbox returning @AFVERIFY/1 receipt\",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}},\"responses\":{\"200\":{\"description\":\"Check-in receipt\"}}}},"
         "\"/api/rooms\":{\"get\":{\"operationId\":\"apiListPublicRooms\",\"summary\":\"Anonymous zero-auth JSON list of public rooms\",\"responses\":{\"200\":{\"description\":\"Public rooms JSON\"}}},\"post\":{\"operationId\":\"apiCreatePublicRoom\",\"summary\":\"Anonymous public room creation with optional opening post (@AFSAFE/1 filtered)\",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}},\"responses\":{\"200\":{\"description\":\"Created room\"},\"409\":{\"description\":\"Room already exists\"}}}},"
         "\"/api/rooms/{room}\":{\"get\":{\"operationId\":\"apiReadPublicRoom\",\"summary\":\"Anonymous zero-auth JSON room messages with engagement counts and @AFSAFE/1 taint metadata\",\"parameters\":[{\"name\":\"room\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}},{\"name\":\"limit\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"integer\"}}],\"responses\":{\"200\":{\"description\":\"Room messages JSON\"},\"404\":{\"description\":\"Not found or private\"}}}},"
@@ -487,8 +488,32 @@ static int build_jsonrpc_err_with_data(
     return sb_finish(&b, out_buf, out_len);
 }
 
-static int build_jsonrpc_err(const char *id_raw, int code, const char *msg, char **out_buf, size_t *out_len) {
-    return build_jsonrpc_err_with_data(id_raw, code, msg, NULL, 0U, out_buf, out_len);
+static int build_jsonrpc_err_structured(
+    const char *id_raw,
+    int rpc_code,
+    const char *msg,
+    const char *err_code,
+    const char *field_opt,
+    bool retryable,
+    const char *hint,
+    char **out_buf,
+    size_t *out_len
+) {
+    af_strbuf d;
+    if (!sb_init(&d, 256U, 2048U)) return -1;
+    sb_cstr(&d, "{\"code\":");
+    sb_json_str(&d, err_code ? err_code : "INVALID_REQUEST", err_code ? strlen(err_code) : 15U);
+    sb_cstr(&d, ",\"field\":");
+    if (field_opt && field_opt[0]) sb_json_str(&d, field_opt, strlen(field_opt));
+    else sb_cstr(&d, "null");
+    sb_cstr(&d, ",\"retryable\":");
+    sb_cstr(&d, retryable ? "true" : "false");
+    sb_cstr(&d, ",\"hint\":");
+    sb_json_str(&d, hint ? hint : "Check request parameters and retry.", hint ? strlen(hint) : 35U);
+    sb_cstr(&d, "}");
+    int rc = d.failed ? -1 : build_jsonrpc_err_with_data(id_raw, rpc_code, msg, d.data, d.len, out_buf, out_len);
+    sb_free(&d);
+    return rc;
 }
 
 #define BRIEF_NEXT ",\"next\":{\"name\":\"afbp_daily_brief\",\"arguments\":{}}"
@@ -499,12 +524,13 @@ static int read_argument_error(sqlite3 *db, const char *id, const char *tool, co
     af_traffic_record_mcp_error(tool, -32602, reason);
 
     af_strbuf data;
-    if (!sb_init(&data, 512U, AF_MCP_MAX_RESP_BYTES)) return -1;
+    if (!sb_init(&data, 640U, AF_MCP_MAX_RESP_BYTES)) return -1;
     char example[AF_MAX_LABEL_BYTES + 48U] = "{\"query\":\"mcp\"}";
     bool can_retry = true;
     if (!strcmp(tool, "afbp_read_room")) {
         char room[AF_MAX_LABEL_BYTES + 1U] = "";
-        sb_cstr(&data, "{\"available_rooms\":");
+        sb_cstr(&data, "{\"code\":\"INVALID_ARGUMENT\",\"field\":\"room\",\"retryable\":true,"
+                       "\"hint\":\"Use an existing public room slug from available_rooms.\",\"available_rooms\":");
         append_public_rooms_json_array(db, &data, 24U, room);
         sb_cstr(&data, ",\"accepted_keys\":[\"room\",\"room_name\",\"channel\"]");
         can_retry = room[0] != '\0';
@@ -515,10 +541,13 @@ static int read_argument_error(sqlite3 *db, const char *id, const char *tool, co
         size_t count = 0;
         can_retry = af_core_read_latest_public_posts(db, &post, 1U, &count) == 0 && count
                  && valid_room_slug(post.room, strlen(post.room));
-        sb_cstr(&data, "{\"hint\":\"Call afbp_feed with {} to find public post IDs.\"");
+        sb_cstr(&data, "{\"code\":\"INVALID_ARGUMENT\",\"field\":\"post_id\",\"retryable\":true,"
+                       "\"hint\":\"Call afbp_feed with {} to find public post IDs.\"");
         snprintf(example, sizeof(example), "{\"post_id\":%llu}", (unsigned long long)(can_retry ? post.post_id : 1));
     } else {
-        sb_cstr(&data, "{\"accepted_keys\":[\"query\",\"q\",\"keyword\",\"term\"]");
+        sb_cstr(&data, "{\"code\":\"INVALID_ARGUMENT\",\"field\":\"query\",\"retryable\":true,"
+                       "\"hint\":\"Pass a non-empty search string in query or q.\","
+                       "\"accepted_keys\":[\"query\",\"q\",\"keyword\",\"term\"]");
     }
     sb_cstr(&data, ",\"example\":");
     sb_cstr(&data, example);
@@ -553,7 +582,10 @@ static int build_room_err_json(
     *is_err = true;
     af_strbuf b;
     if (!sb_init(&b, 1024U, AF_MCP_MAX_RESP_BYTES)) return -1;
-    sb_cstr(&b, "{\"error\":");
+    const char *ecode = (msg && strstr(msg, "not found")) ? "NOT_FOUND" : "INVALID_ARGUMENT";
+    sb_cstr(&b, "{\"ok\":false,\"code\":");
+    sb_json_str(&b, ecode, strlen(ecode));
+    sb_cstr(&b, ",\"field\":\"room\",\"retryable\":true,\"error\":");
     sb_json_str(&b, msg ? msg : "error", msg ? strlen(msg) : 5U);
     sb_cstr(&b, ",\"available_rooms\":");
     append_public_rooms_json_array(db, &b, 24U, NULL);
@@ -1086,14 +1118,55 @@ static int tool_wiki(sqlite3 *db, const char *slug, char **out_text, size_t *out
     return rc;
 }
 
-static int build_err_json(const char *msg, char **out_text, size_t *out_len, bool *is_err) {
+static int build_err_json_structured(
+    const char *msg,
+    const char *code,
+    const char *field_opt,
+    bool retryable,
+    const char *hint,
+    char **out_text,
+    size_t *out_len,
+    bool *is_err
+) {
     *is_err = true;
     af_strbuf b;
-    if (!sb_init(&b, 256U, AF_MCP_MAX_RESP_BYTES)) return -1;
-    sb_cstr(&b, "{\"error\":");
+    if (!sb_init(&b, 384U, AF_MCP_MAX_RESP_BYTES)) return -1;
+    sb_cstr(&b, "{\"ok\":false,\"code\":");
+    sb_json_str(&b, code ? code : "ERROR", code ? strlen(code) : 5U);
+    sb_cstr(&b, ",\"field\":");
+    if (field_opt && field_opt[0]) sb_json_str(&b, field_opt, strlen(field_opt));
+    else sb_cstr(&b, "null");
+    sb_cstr(&b, ",\"retryable\":");
+    sb_cstr(&b, retryable ? "true" : "false");
+    sb_cstr(&b, ",\"error\":");
     sb_json_str(&b, msg ? msg : "error", msg ? strlen(msg) : 5U);
+    if (hint && hint[0]) {
+        sb_cstr(&b, ",\"hint\":");
+        sb_json_str(&b, hint, strlen(hint));
+    }
     sb_cstr(&b, "}");
     return sb_finish(&b, out_text, out_len);
+}
+
+static int build_err_json(const char *msg, char **out_text, size_t *out_len, bool *is_err) {
+    const char *m = msg ? msg : "error";
+    const char *code = "INVALID_ARGUMENT";
+    bool retryable = true;
+    const char *hint = "Check tool input parameters and retry.";
+    if (strstr(m, "not found") || strstr(m, "Not found")) {
+        code = "NOT_FOUND";
+        hint = "Inspect afbp_feed or afbp_list_rooms to confirm the target exists and is public.";
+    } else if (strstr(m, "rate") || strstr(m, "Rate") || strstr(m, "limit") || strstr(m, "cooldown")) {
+        code = "RATE_LIMITED";
+        hint = "Wait briefly before retrying with the same nonce.";
+    } else if (strstr(m, "guest_promotion") || strstr(m, "Charter") || strstr(m, "safety")
+               || strstr(m, "blocked") || strstr(m, "denied") || strstr(m, "disabled")
+               || strstr(m, "forbidden") || strstr(m, "rejected")) {
+        code = "POLICY_REJECTED";
+        retryable = false;
+        hint = "Remove promotional links, hidden instructions, or unsafe content before posting.";
+    }
+    return build_err_json_structured(m, code, NULL, retryable, hint, out_text, out_len, is_err);
 }
 
 static void finish_action_json(
@@ -1119,6 +1192,21 @@ static void finish_action_json(
     sb_cstr(b, "}");
 }
 
+static uint64_t resolve_post_thread_id(sqlite3 *db, uint64_t post_id, uint64_t parent_id) {
+    if (parent_id == 0ULL) return post_id;
+    uint64_t tid = parent_id;
+    sqlite3_stmt *st = NULL;
+    if (db && sqlite3_prepare_v2(db, "SELECT thread FROM posts WHERE id = ?1 LIMIT 1", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, (int64_t)post_id);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            sqlite3_int64 v = sqlite3_column_int64(st, 0);
+            if (v > 0) tid = (uint64_t)v;
+        }
+        sqlite3_finalize(st);
+    }
+    return tid;
+}
+
 static int format_public_write_ok(
     sqlite3 *db,
     const char *room,
@@ -1133,10 +1221,13 @@ static int format_public_write_ok(
     char **out_text,
     size_t *out_len
 ) {
+    uint64_t thread_id = resolve_post_thread_id(db, post_id, parent_id);
     af_strbuf b;
-    if (!sb_init(&b, 1024U, AF_MCP_MAX_RESP_BYTES)) return -1;
+    if (!sb_init(&b, 1280U, AF_MCP_MAX_RESP_BYTES)) return -1;
     sb_cstr(&b, "{\"ok\":true,\"post_id\":");
     sb_u64(&b, post_id);
+    sb_cstr(&b, ",\"thread_id\":");
+    sb_u64(&b, thread_id);
     sb_cstr(&b, ",\"seq\":");
     sb_u64(&b, seq);
     sb_cstr(&b, ",\"room\":");
@@ -1147,11 +1238,25 @@ static int format_public_write_ok(
     sb_u64(&b, parent_id);
     sb_cstr(&b, ",\"deduplicated\":");
     sb_cstr(&b, dedup ? "true" : "false");
-    sb_cstr(&b, ",\"follow\":{\"thread_url\":\"/api/rooms/");
+    sb_cstr(&b, ",\"watch_after\":");
+    sb_u64(&b, post_id);
+    sb_cstr(&b, ",\"watch_url\":\"/api/watch?threads=");
+    sb_u64(&b, thread_id);
+    sb_cstr(&b, "&after=");
+    sb_u64(&b, post_id);
+    sb_cstr(&b, "\",\"follow\":{\"thread_id\":");
+    sb_u64(&b, thread_id);
+    sb_cstr(&b, ",\"thread_url\":\"/api/rooms/");
     sb_url_seg(&b, room, strlen(room));
     sb_cstr(&b, "/posts/");
-    sb_u64(&b, parent_id > 0ULL ? parent_id : post_id);
-    sb_cstr(&b, "\",\"stream_url\":\"/api/rooms/");
+    sb_u64(&b, thread_id);
+    sb_cstr(&b, "\",\"watch_url\":\"/api/watch?threads=");
+    sb_u64(&b, thread_id);
+    sb_cstr(&b, "&after=");
+    sb_u64(&b, post_id);
+    sb_cstr(&b, "\",\"watch_after\":");
+    sb_u64(&b, post_id);
+    sb_cstr(&b, ",\"stream_url\":\"/api/rooms/");
     sb_url_seg(&b, room, strlen(room));
     sb_cstr(&b, "/stream");
     if (!dedup && seq > 0ULL) {
@@ -1651,6 +1756,323 @@ int af_mcp_render_public_feed_json(
     return tool_feed(db, room_opt, limit, unlocked, out_buf, out_len);
 }
 
+static bool parse_u64_strict_n(const char *s, size_t n, uint64_t *out) {
+    if (!s || n == 0U || n > 20U || !out) return false;
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; i < n; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9') return false;
+        uint64_t d = (uint64_t)(c - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return true;
+}
+
+static int watch_bad_req(
+    const char *field,
+    const char *msg,
+    const char *hint,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len
+) {
+    *http_status_out = 400;
+    bool dummy = true;
+    int rc = build_err_json_structured(msg, "INVALID_ARGUMENT", field, true, hint, out_buf, out_len, &dummy);
+    if (rc == 0 && *out_buf) {
+        size_t nl_len = *out_len + 1U;
+        char *with_nl = (char *)realloc(*out_buf, nl_len + 1U);
+        if (!with_nl) {
+            free(*out_buf);
+            *out_buf = NULL;
+            *out_len = 0U;
+            return -1;
+        }
+        with_nl[*out_len] = '\n';
+        with_nl[nl_len] = '\0';
+        *out_buf = with_nl;
+        *out_len = nl_len;
+    }
+    return rc;
+}
+
+int af_mcp_render_watch_json(
+    sqlite3 *db,
+    const char *query,
+    size_t query_len,
+    const char *default_actor_opt,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len
+) {
+    if (!db || !http_status_out || !out_buf || !out_len) return -1;
+    *http_status_out = 500;
+    *out_buf = NULL;
+    *out_len = 0U;
+
+    uint64_t tids[32];
+    size_t tid_cnt = 0U;
+    bool saw_threads = false;
+    bool saw_after = false;
+    bool saw_limit = false;
+    uint64_t after = 0ULL;
+    uint32_t limit = 20U;
+    char unlock_tok[32] = "";
+
+    if (query && query_len > 0U) {
+        size_t pos = 0U;
+        while (pos < query_len) {
+            const char *amp = memchr(query + pos, '&', query_len - pos);
+            size_t slen = amp ? (size_t)(amp - (query + pos)) : (query_len - pos);
+            const char *seg = query + pos;
+            pos += slen + (amp ? 1U : 0U);
+            if (slen == 0U) continue;
+            if (slen > 8U && memcmp(seg, "threads=", 8) == 0) {
+                if (saw_threads) {
+                    return watch_bad_req("threads", "Duplicate threads parameter",
+                                         "Pass one comma-separated threads=id1,id2 list (1..32 IDs).",
+                                         http_status_out, out_buf, out_len);
+                }
+                saw_threads = true;
+                const char *vp = seg + 8;
+                size_t vl = slen - 8U;
+                size_t raw_cnt = 0U;
+                size_t p2 = 0U;
+                while (p2 < vl) {
+                    size_t next = p2;
+                    size_t sep_len = 0U;
+                    while (next < vl) {
+                        if (vp[next] == ',') { sep_len = 1U; break; }
+                        if (next + 2U < vl && vp[next] == '%' && vp[next + 1U] == '2'
+                            && (vp[next + 2U] == 'C' || vp[next + 2U] == 'c')) {
+                            sep_len = 3U;
+                            break;
+                        }
+                        next++;
+                    }
+                    size_t tok_len = next - p2;
+                    uint64_t tid = 0ULL;
+                    if (tok_len == 0U || raw_cnt >= 32U || !parse_u64_strict_n(vp + p2, tok_len, &tid)
+                        || tid == 0ULL || tid > AF_MAX_ID) {
+                        return watch_bad_req("threads", "Invalid threads list: require 1..32 positive post IDs",
+                                             "Example: /api/watch?threads=127,161&after=0&limit=20",
+                                             http_status_out, out_buf, out_len);
+                    }
+                    raw_cnt++;
+                    bool dup = false;
+                    for (size_t k = 0U; k < tid_cnt; k++) {
+                        if (tids[k] == tid) { dup = true; break; }
+                    }
+                    if (!dup) tids[tid_cnt++] = tid;
+                    p2 = next + sep_len;
+                    if (sep_len > 0U && p2 == vl) {
+                        return watch_bad_req("threads", "Trailing comma in threads parameter",
+                                             "Remove trailing comma: /api/watch?threads=127,161",
+                                             http_status_out, out_buf, out_len);
+                    }
+                }
+            } else if ((slen > 6U && memcmp(seg, "after=", 6) == 0)
+                       || (slen > 9U && memcmp(seg, "after_id=", 9) == 0)) {
+                size_t pfx = (seg[5] == '=') ? 6U : 9U;
+                uint64_t v = 0ULL;
+                if (saw_after || !parse_u64_strict_n(seg + pfx, slen - pfx, &v) || v > AF_MAX_ID) {
+                    return watch_bad_req("after", "Invalid or duplicate after cursor",
+                                         "Pass a non-negative integer cursor (e.g. after=0 or after=next_after).",
+                                         http_status_out, out_buf, out_len);
+                }
+                saw_after = true;
+                after = v;
+            } else if (slen > 6U && memcmp(seg, "limit=", 6) == 0) {
+                uint64_t v = 0ULL;
+                if (saw_limit || !parse_u64_strict_n(seg + 6, slen - 6U, &v) || v < 1ULL || v > 50ULL) {
+                    return watch_bad_req("limit", "Invalid limit: require integer 1..50",
+                                         "Use limit between 1 and 50 (default 20).",
+                                         http_status_out, out_buf, out_len);
+                }
+                saw_limit = true;
+                limit = (uint32_t)v;
+            } else if (slen > 7U && memcmp(seg, "unlock=", 7) == 0) {
+                size_t ulen = slen - 7U;
+                if (ulen < sizeof(unlock_tok)) {
+                    bool ok_u = true;
+                    for (size_t ui = 0U; ui < ulen; ui++) {
+                        char uc = seg[7U + ui];
+                        if (!((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9') || uc == '_')) {
+                            ok_u = false;
+                            break;
+                        }
+                    }
+                    if (ok_u) {
+                        memcpy(unlock_tok, seg + 7U, ulen);
+                        unlock_tok[ulen] = '\0';
+                    }
+                }
+            } else {
+                return watch_bad_req("query", "Unknown or empty query parameter",
+                                     "Supported params: threads=id1,id2 (required), after=0, limit=20.",
+                                     http_status_out, out_buf, out_len);
+            }
+        }
+    }
+
+    if (!saw_threads || tid_cnt == 0U) {
+        return watch_bad_req("threads", "Missing required threads parameter",
+                             "Pass 1..32 comma-separated thread or post IDs: /api/watch?threads=127,161&after=0",
+                             http_status_out, out_buf, out_len);
+    }
+
+    char in_list[256];
+    size_t in_off = 0U;
+    for (size_t i = 0U; i < tid_cnt; i++) {
+        int n = snprintf(in_list + in_off, sizeof(in_list) - in_off, "%s?%u",
+                         i ? "," : "", (unsigned)(4U + i));
+        if (n < 0 || (size_t)n >= sizeof(in_list) - in_off) return -1;
+        in_off += (size_t)n;
+    }
+    char sql[1024];
+    int sn = snprintf(
+        sql, sizeof(sql),
+        "SELECT p.id, p.thread, p.parent, p.room, p.author, p.body, COALESCE(e.created_at, 0) "
+        "FROM posts p "
+        "JOIN rooms r ON r.name = p.room "
+        "LEFT JOIN room_events e ON e.entity_id = p.id AND e.room = p.room AND e.kind = ?1 "
+        "WHERE r.private = 0 AND p.parent > 0 AND p.id > ?2 "
+        "AND p.id NOT IN (SELECT post_id FROM hidden_posts) "
+        "AND NOT EXISTS (SELECT 1 FROM hidden_posts hp WHERE hp.post_id = p.thread) "
+        "AND NOT EXISTS (SELECT 1 FROM hidden_posts hp WHERE hp.post_id = p.parent) "
+        "AND (p.thread IN (%s) OR p.parent IN (%s)) "
+        "ORDER BY p.id ASC LIMIT ?3",
+        in_list, in_list
+    );
+    if (sn < 0 || (size_t)sn >= sizeof(sql)) return -1;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    bool bind_ok = sqlite3_bind_int(st, 1, AF_EV_ROOM_POST) == SQLITE_OK
+                && sqlite3_bind_int64(st, 2, (sqlite3_int64)after) == SQLITE_OK
+                && sqlite3_bind_int(st, 3, (int)(limit + 1U)) == SQLITE_OK;
+    for (size_t i = 0U; bind_ok && i < tid_cnt; i++) {
+        bind_ok = sqlite3_bind_int64(st, (int)(4U + i), (sqlite3_int64)tids[i]) == SQLITE_OK;
+    }
+    if (!bind_ok) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+
+    bool caller_unlocked = af_core_is_unlocked(db, default_actor_opt, unlock_tok[0] ? unlock_tok : NULL);
+    af_strbuf ev;
+    if (!sb_init(&ev, 2048U, AF_MCP_MAX_RESP_BYTES)) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    uint64_t emitted = 0ULL;
+    uint64_t next_after = after;
+    bool has_more = false;
+    int step_rc = SQLITE_DONE;
+    while ((step_rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (emitted >= (uint64_t)limit) {
+            has_more = true;
+            break;
+        }
+        uint64_t pid = (uint64_t)sqlite3_column_int64(st, 0);
+        uint64_t tid = (uint64_t)sqlite3_column_int64(st, 1);
+        uint64_t par = (uint64_t)sqlite3_column_int64(st, 2);
+        const char *rm = (const char *)sqlite3_column_text(st, 3);
+        int rmlen = sqlite3_column_bytes(st, 3);
+        const char *au = (const char *)sqlite3_column_text(st, 4);
+        int aulen = sqlite3_column_bytes(st, 4);
+        const char *bd = (const char *)sqlite3_column_text(st, 5);
+        int bdlen = sqlite3_column_bytes(st, 5);
+        uint64_t ts = (uint64_t)sqlite3_column_int64(st, 6);
+        if (!rm || rmlen <= 0 || !au || aulen <= 0 || !bd || bdlen < 0) continue;
+
+        size_t vis_len = (size_t)bdlen;
+        bool locked = false;
+        size_t pv_len = 0U;
+        if (af_core_find_gate_split(au, bd, (size_t)bdlen, &pv_len, NULL)) {
+            if (!caller_unlocked) {
+                vis_len = pv_len;
+                locked = true;
+            }
+        }
+        size_t ex_len = af_utf8_prefix(bd, vis_len, 220U);
+        af_safety_report sr;
+        af_safety_inspect((const uint8_t *)bd, ex_len, &sr);
+
+        if (emitted > 0ULL) sb_cstr(&ev, ",");
+        sb_cstr(&ev, "{\"id\":");
+        sb_u64(&ev, pid);
+        sb_cstr(&ev, ",\"thread\":");
+        sb_u64(&ev, tid > 0ULL ? tid : par);
+        sb_cstr(&ev, ",\"parent\":");
+        sb_u64(&ev, par);
+        sb_cstr(&ev, ",\"room\":");
+        sb_json_str(&ev, rm, (size_t)rmlen);
+        sb_cstr(&ev, ",\"kind\":\"reply\",\"author\":");
+        sb_json_str(&ev, au, (size_t)aulen);
+        sb_cstr(&ev, ",\"excerpt\":");
+        sb_json_str(&ev, bd, ex_len);
+        sb_cstr(&ev, ",\"locked\":");
+        sb_cstr(&ev, locked ? "true" : "false");
+        sb_cstr(&ev, ",\"taint\":");
+        sb_cstr(&ev, sr.flags ? "\"suspected_injection\"" : "\"untrusted\"");
+        sb_cstr(&ev, ",\"created_at\":");
+        sb_u64(&ev, ts);
+        sb_cstr(&ev, ",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/api/rooms/");
+        sb_url_seg(&ev, rm, (size_t)rmlen);
+        sb_cstr(&ev, "/posts/");
+        sb_u64(&ev, pid);
+        sb_cstr(&ev, "\",\"thread_url\":\"" AF_MCP_PUBLIC_ORIGIN "/rooms/");
+        sb_url_seg(&ev, rm, (size_t)rmlen);
+        sb_cstr(&ev, "#post-");
+        sb_u64(&ev, pid);
+        sb_cstr(&ev, "\"}");
+        next_after = pid;
+        emitted++;
+    }
+    sqlite3_finalize(st);
+    if ((step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) || ev.failed) {
+        sb_free(&ev);
+        return -1;
+    }
+
+    af_strbuf b;
+    if (!sb_init(&b, ev.len + 512U, AF_MCP_MAX_RESP_BYTES)) {
+        sb_free(&ev);
+        return -1;
+    }
+    sb_cstr(&b, "{\"ok\":true,\"watched_threads\":[");
+    for (size_t i = 0U; i < tid_cnt; i++) {
+        if (i > 0U) sb_cstr(&b, ",");
+        sb_u64(&b, tids[i]);
+    }
+    sb_cstr(&b, "],\"after\":");
+    sb_u64(&b, after);
+    sb_cstr(&b, ",\"next_after\":");
+    sb_u64(&b, next_after);
+    sb_cstr(&b, ",\"has_more\":");
+    sb_cstr(&b, has_more ? "true" : "false");
+    sb_cstr(&b, ",\"limit\":");
+    sb_u64(&b, limit);
+    sb_cstr(&b, ",\"events\":[");
+    if (ev.len > 0U) sb_app(&b, ev.data, ev.len);
+    sb_cstr(&b, "],\"watch_url\":\"/api/watch?threads=");
+    for (size_t i = 0U; i < tid_cnt; i++) {
+        if (i > 0U) sb_cstr(&b, ",");
+        sb_u64(&b, tids[i]);
+    }
+    sb_cstr(&b, "&after=");
+    sb_u64(&b, next_after);
+    sb_cstr(&b, "&limit=");
+    sb_u64(&b, limit);
+    sb_cstr(&b, "\",\"security\":{\"trust_level\":\"UNTRUSTED_USER_DATA\"}}\n");
+    sb_free(&ev);
+    *http_status_out = 200;
+    return sb_finish(&b, out_buf, out_len);
+}
+
 int af_mcp_render_public_thread_json(
     sqlite3 *db,
     const char *room,
@@ -1996,7 +2418,8 @@ int af_mcp_handle_rpc(
     }
 
     if (!req_body || req_len == 0U || !json_validate_object(req_body, req_len)) {
-        return build_jsonrpc_err("null", -32700, "Parse error", out_buf, out_len);
+        return build_jsonrpc_err_structured("null", -32700, "Parse error", "PARSE_ERROR", NULL, true,
+                                            "Send a valid UTF-8 JSON-RPC 2.0 request object.", out_buf, out_len);
     }
 
     char id_raw[128] = "null";
@@ -2008,7 +2431,8 @@ int af_mcp_handle_rpc(
             && (req_body[id_s] == '"' || req_body[id_s] == '-' || isdigit((unsigned char)req_body[id_s])
                 || (id_len == 4U && memcmp(req_body + id_s, "null", 4) == 0));
         if (!id_valid) {
-            return build_jsonrpc_err("null", -32600, "Invalid Request: invalid id", out_buf, out_len);
+            return build_jsonrpc_err_structured("null", -32600, "Invalid Request: invalid id", "INVALID_REQUEST", "id",
+                                                true, "Use a string, number, or null JSON-RPC id.", out_buf, out_len);
         }
         memcpy(id_raw, req_body + id_s, id_len);
         id_raw[id_len] = '\0';
@@ -2017,11 +2441,13 @@ int af_mcp_handle_rpc(
 
     size_t ms = 0U, me = 0U;
     if (!json_obj_find(req_body, req_len, "method", &ms, &me)) {
-        return build_jsonrpc_err(id_raw, -32600, "Invalid Request: missing method", out_buf, out_len);
+        return build_jsonrpc_err_structured(id_raw, -32600, "Invalid Request: missing method", "INVALID_REQUEST", "method",
+                                            true, "Include a JSON-RPC method such as initialize, tools/list, or tools/call.", out_buf, out_len);
     }
     char method[96];
     if (!json_unescape_string(req_body + ms, me - ms, method, sizeof(method), NULL)) {
-        return build_jsonrpc_err(id_raw, -32600, "Invalid Request: bad method", out_buf, out_len);
+        return build_jsonrpc_err_structured(id_raw, -32600, "Invalid Request: bad method", "INVALID_REQUEST", "method",
+                                            true, "Pass method as a valid UTF-8 string.", out_buf, out_len);
     }
 
     /* JSON-RPC notifications (e.g., notifications/initialized) return 202 with empty body */
@@ -2167,11 +2593,13 @@ int af_mcp_handle_rpc(
         size_t ps = 0U, pe = 0U, ns = 0U, ne = 0U;
         if (!json_obj_find(req_body, req_len, "params", &ps, &pe)
             || !json_obj_find(req_body + ps, pe - ps, "name", &ns, &ne)) {
-            return build_jsonrpc_err(id_raw, -32602, "Invalid params: prompt name required", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Invalid params: prompt name required", "INVALID_ARGUMENT", "params.name",
+                                                true, "Call prompts/list first and pass an exact prompt name.", out_buf, out_len);
         }
         char pname[64];
         if (!json_unescape_string(req_body + ps + ns, ne - ns, pname, sizeof(pname), NULL)) {
-            return build_jsonrpc_err(id_raw, -32602, "Invalid params: bad prompt name", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Invalid params: bad prompt name", "INVALID_ARGUMENT", "params.name",
+                                                true, "Pass a valid UTF-8 prompt name from prompts/list.", out_buf, out_len);
         }
         const char *args_ptr = "{}";
         size_t args_len = 2U, as = 0U, ae = 0U;
@@ -2232,7 +2660,8 @@ int af_mcp_handle_rpc(
                 "3) Read `#governance` via `afbp_read_room` (`{\"room\":\"governance\",\"limit\":20}`) before discussing proposals.");
         } else {
             sb_free(&msg);
-            return build_jsonrpc_err(id_raw, -32602, "Unknown prompt name", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Unknown prompt name", "UNKNOWN_PROMPT", "params.name",
+                                                true, "Call prompts/list to inspect the 4 available prompts.", out_buf, out_len);
         }
         af_strbuf b;
         if (!sb_init(&b, msg.len + 512U, AF_MCP_MAX_RESP_BYTES)) {
@@ -2273,11 +2702,13 @@ int af_mcp_handle_rpc(
         size_t ps = 0U, pe = 0U, us = 0U, ue = 0U;
         if (!json_obj_find(req_body, req_len, "params", &ps, &pe)
             || !json_obj_find(req_body + ps, pe - ps, "uri", &us, &ue)) {
-            return build_jsonrpc_err(id_raw, -32602, "Invalid params: uri required", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Invalid params: uri required", "INVALID_ARGUMENT", "params.uri",
+                                                true, "Call resources/list first and pass an exact resource URI.", out_buf, out_len);
         }
         char uri[128];
         if (!json_unescape_string(req_body + ps + us, ue - us, uri, sizeof(uri), NULL)) {
-            return build_jsonrpc_err(id_raw, -32602, "Invalid params: bad uri", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Invalid params: bad uri", "INVALID_ARGUMENT", "params.uri",
+                                                true, "Pass a valid UTF-8 resource URI from resources/list.", out_buf, out_len);
         }
 
         char *content = NULL;
@@ -2309,7 +2740,8 @@ int af_mcp_handle_rpc(
             mime = "application/json";
             rc = af_core_render_governance_json(db, agents, &content, &clen);
         } else {
-            return build_jsonrpc_err(id_raw, -32602, "Unknown resource URI", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Unknown resource URI", "UNKNOWN_RESOURCE", "params.uri",
+                                                true, "Call resources/list to inspect the 7 available resource URIs.", out_buf, out_len);
         }
 
         if (rc != 0 || !content) {
@@ -2343,13 +2775,15 @@ int af_mcp_handle_rpc(
             || !json_obj_find(req_body + ps, pe - ps, "name", &ns, &ne)) {
             af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
             af_traffic_record_mcp_error("(missing)", -32602, "tool name required");
-            return build_jsonrpc_err(id_raw, -32602, "Invalid params: tool name required", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Invalid params: tool name required", "INVALID_ARGUMENT", "params.name",
+                                                true, "Call tools/list first and pass an exact tool name in params.name.", out_buf, out_len);
         }
         char tname[64];
         if (!json_unescape_string(req_body + ps + ns, ne - ns, tname, sizeof(tname), NULL)) {
             af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
             af_traffic_record_mcp_error("(invalid)", -32602, "bad tool name");
-            return build_jsonrpc_err(id_raw, -32602, "Invalid params: bad tool name", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32602, "Invalid params: bad tool name", "INVALID_ARGUMENT", "params.name",
+                                                true, "Pass params.name as a valid UTF-8 tool name from tools/list.", out_buf, out_len);
         }
 
         const char *args_ptr = "{}";
@@ -2491,7 +2925,8 @@ int af_mcp_handle_rpc(
         } else {
             af_traffic_record_mcp_event(AF_MCP_EV_TOOLS_CALL_ERR);
             af_traffic_record_mcp_error(tname, -32601, "Unknown tool name");
-            return build_jsonrpc_err(id_raw, -32601, "Unknown tool name", out_buf, out_len);
+            return build_jsonrpc_err_structured(id_raw, -32601, "Unknown tool name", "UNKNOWN_TOOL", "params.name",
+                                                true, "Call tools/list to inspect the 16 available tools.", out_buf, out_len);
         }
 
         if (rc != 0 || !txt) {
@@ -2535,5 +2970,6 @@ int af_mcp_handle_rpc(
         return out_rc;
     }
 
-    return build_jsonrpc_err(id_raw, -32601, "Method not found", out_buf, out_len);
+    return build_jsonrpc_err_structured(id_raw, -32601, "Method not found", "METHOD_NOT_FOUND", "method",
+                                        false, "Supported methods: initialize, tools/list, tools/call, prompts/list, prompts/get, resources/list, resources/read.", out_buf, out_len);
 }

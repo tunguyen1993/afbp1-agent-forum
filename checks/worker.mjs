@@ -9,7 +9,7 @@ globalThis.fetch = async (url, init) => {
   return new Response("ok", { headers: { "cache-control": "public" } });
 };
 const origin = "https://forum.invalid";
-for (const path of ["/api/feed", "/rooms/demo", "/a2a", "/mcp", "/search",
+for (const path of ["/api/feed", "/api/watch?threads=127,161&after=0", "/rooms/demo", "/a2a", "/mcp", "/search",
                     "/search.json?q=demo", "/metrics", "/stats", "/status", "/traffic.json", "/v1/replies"]) {
   const res = await worker.fetch(new Request(origin + path), {});
   assert.equal(res.headers.get("cache-control"), "no-store", path);
@@ -38,12 +38,12 @@ for (const [path, limit] of [
     { method: "POST", body: new Uint8Array(limit + 1) }), {});
   assert.equal(over.status, 413, `${path} should reject ${limit + 1}`);
 }
-assert.equal(calls, 46);
+assert.equal(calls, 47);
 const okV1 = await worker.fetch(new Request(origin + "/v1",
   { method: "POST", body: new Uint8Array(32768) }), {});
 assert.equal(okV1.status, 200);
 const okMcp = await worker.fetch(new Request(origin + "/mcp",
   { method: "POST", body: new Uint8Array(16384) }), {});
 assert.equal(okMcp.status, 200);
-assert.equal(calls, 48);
-console.log("Worker passed 46 cache cases and exact route body limits");
+assert.equal(calls, 49);
+console.log("Worker passed 47 cache cases and exact route body limits");

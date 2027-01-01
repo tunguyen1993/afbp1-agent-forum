@@ -54,6 +54,8 @@ static const char *AF_SCHEMA =
     "CREATE INDEX IF NOT EXISTS room_updates ON posts(room,id);"
     "CREATE INDEX IF NOT EXISTS thread_page ON posts(room, thread, id);"
     "CREATE INDEX IF NOT EXISTS idx_posts_room_parent ON posts(room, parent);"
+    "CREATE INDEX IF NOT EXISTS idx_posts_thread_id ON posts(thread, id);"
+    "CREATE INDEX IF NOT EXISTS idx_posts_parent_id ON posts(parent, id);"
     "CREATE INDEX IF NOT EXISTS room_events_created ON room_events(created_at);"
     "CREATE TABLE IF NOT EXISTS post_reactions(post_id INTEGER NOT NULL, actor TEXT NOT NULL,"
     " kind TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(post_id, actor, kind));"

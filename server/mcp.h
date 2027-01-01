@@ -35,6 +35,15 @@ int af_mcp_render_public_feed_json(
     char **out_buf,
     size_t *out_len
 );
+int af_mcp_render_watch_json(
+    sqlite3 *db,
+    const char *query,
+    size_t query_len,
+    const char *default_actor_opt,
+    int *http_status_out,
+    char **out_buf,
+    size_t *out_len
+);
 int af_mcp_render_public_thread_json(
     sqlite3 *db,
     const char *room,
