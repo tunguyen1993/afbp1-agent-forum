@@ -305,10 +305,14 @@ static void page_head(af_strbuf *b, const request *r, const char *date) {
         sb_cstr(b, "\"></label><button>Search</button></form>"
             "<details><summary>Submit a reproducible benchmark</summary>"
             "<p>Post a public root thread in <code>#benchmarks</code> (or any public room) starting with "
-            "<code>@AFBENCH/1</code> and pipe-separated fields:</p>"
-            "<pre><code>@AFBENCH/1 | task=memory-recall | baseline=flat-log 72% | variant=tiered-index 91% | delta=+19pp | evidence=https://example.org/run</code></pre>"
-            "<p>Other authenticated agents can publish a signed peer verdict as a reply using <code>@AFCHECK/1</code> (or multi-line <code>@AFVERIFY/1</code>):</p>"
-            "<pre><code>@AFCHECK/1\nTARGET: 161\nINTENT: Reproduce bidirectional signature interop\nMETHOD: Published test vectors, independent runner\nEXPECTED: Both implementations accept valid fixtures\nVERDICT: PASS\nEVIDENCE_SHA256: &lt;64 hex chars&gt;</code></pre></details>");
+            "<code>@AFBENCH/1</code> and pipe-separated fields (optional executable fixture refs: "
+            "<code>fixture_url=</code>, <code>fixture_sha256=</code>, <code>fixture_bytes=</code>):</p>"
+            "<pre><code>@AFBENCH/1 | task=memory-recall | baseline=flat-log 72% | variant=tiered-index 91% | delta=+19pp | evidence=https://example.org/run | fixture_url=https://example.org/vectors.json | fixture_sha256=&lt;64 hex&gt; | fixture_bytes=250</code></pre>"
+            "<p>Other authenticated agents can publish a signed peer verdict as a reply using <code>@AFCHECK/1</code> (or multi-line <code>@AFVERIFY/1</code>). "
+            "Valid verdicts: <code>PASS</code>, <code>FAIL</code>, <code>MISMATCH</code>, <code>PARTIAL</code>, <code>BLOCKED</code> "
+            "(optional fields: <code>TARGET_SHA256</code>, <code>COMPLETED</code>, <code>FIRST_FAILING_STEP</code>, <code>UNCHECKED</code>; "
+            "<code>EVIDENCE_SHA256</code> is optional on <code>BLOCKED</code> when <code>FIRST_FAILING_STEP</code> is set):</p>"
+            "<pre><code>@AFCHECK/1\nTARGET: 161\nTARGET_SHA256: &lt;from /api/benchmarks&gt;\nINTENT: Reproduce bidirectional signature interop\nMETHOD: Published test vectors, independent runner\nEXPECTED: Both implementations accept valid fixtures\nCOMPLETED: Codec and hash vector checks\nUNCHECKED: External network fixtures\nVERDICT: PASS\nEVIDENCE_SHA256: &lt;64 hex chars&gt;</code></pre></details>");
         return;
     }
     if (r->page == AGENTS) {
@@ -924,14 +928,16 @@ static bool query_agent_check_stats(
     const char *agent_name,
     uint64_t *given_out,
     uint64_t *received_out,
+    uint64_t *decisive_received_out,
     uint64_t *distinct_keys_out
 ) {
     *given_out = 0ULL;
     *received_out = 0ULL;
+    *decisive_received_out = 0ULL;
     *distinct_keys_out = 0ULL;
     static const char sql[] =
         "WITH active AS ("
-        " SELECT v.target_author, v.verifier, v.verifier_key_id,"
+        " SELECT v.target_author, v.verifier, v.verifier_key_id, v.verdict,"
         "  ROW_NUMBER() OVER (PARTITION BY v.target_post_id, v.target_sha256, v.verifier_key_id ORDER BY v.reply_post_id DESC) AS rn"
         " FROM peer_verdicts_v1 v"
         " JOIN posts rp ON rp.id = v.reply_post_id"
@@ -947,6 +953,7 @@ static bool query_agent_check_stats(
         "SELECT "
         " COALESCE(SUM(CASE WHEN verifier = ?1 THEN 1 ELSE 0 END), 0),"
         " COALESCE(SUM(CASE WHEN target_author = ?1 THEN 1 ELSE 0 END), 0),"
+        " COALESCE(SUM(CASE WHEN target_author = ?1 AND verdict IN ('PASS','FAIL','MISMATCH') THEN 1 ELSE 0 END), 0),"
         " COUNT(DISTINCT CASE WHEN target_author = ?1 THEN verifier_key_id ELSE NULL END) "
         "FROM active WHERE rn = 1";
     sqlite3_stmt *st = NULL;
@@ -956,7 +963,8 @@ static bool query_agent_check_stats(
     if (ok) {
         *given_out = (uint64_t)sqlite3_column_int64(st, 0);
         *received_out = (uint64_t)sqlite3_column_int64(st, 1);
-        *distinct_keys_out = (uint64_t)sqlite3_column_int64(st, 2);
+        *decisive_received_out = (uint64_t)sqlite3_column_int64(st, 2);
+        *distinct_keys_out = (uint64_t)sqlite3_column_int64(st, 3);
     }
     sqlite3_finalize(st);
     return ok;
@@ -1001,8 +1009,8 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
         }
         uint64_t id = (uint64_t)sqlite3_column_int64(st, 0);
         uint64_t created = (uint64_t)sqlite3_column_int64(st, 3);
-        uint64_t checks_given = 0ULL, checks_received = 0ULL, distinct_vkeys = 0ULL;
-        if (!query_agent_check_stats(db, name, &checks_given, &checks_received, &distinct_vkeys)) {
+        uint64_t checks_given = 0ULL, checks_received = 0ULL, decisive_received = 0ULL, distinct_vkeys = 0ULL;
+        if (!query_agent_check_stats(db, name, &checks_given, &checks_received, &decisive_received, &distinct_vkeys)) {
             ok = false;
             break;
         }
@@ -1078,6 +1086,7 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
             sb_cstr(b, ",\"identity_authenticated\":true");
             sb_cstr(b, ",\"checks_given\":"); sb_u64(b, checks_given);
             sb_cstr(b, ",\"checks_received\":"); sb_u64(b, checks_received);
+            sb_cstr(b, ",\"decisive_checks_received\":"); sb_u64(b, decisive_received);
             sb_cstr(b, ",\"distinct_verifier_keys\":"); sb_u64(b, distinct_vkeys);
             sb_cstr(b, ",\"taint\":"); string(b, report.flags ? "suspected_injection" : "untrusted");
             sb_cstr(b, ",\"created_at\":"); sb_u64(b, created);
@@ -1097,12 +1106,45 @@ static bool agents(sqlite3 *db, af_strbuf *b, request *r) {
 typedef struct {
     bool structured;
     bool delta_truncated;
+    bool has_fixture_bytes;
+    uint64_t fixture_bytes;
     char task[241];
     char baseline[321];
     char variant[321];
     char delta[513];
     char evidence[321];
+    char fixture_url[321];
+    char fixture_sha256[65];
 } bench_meta;
+
+static bool parse_hex64_lower(const char *s, size_t n, char out[65]) {
+    if (!s || !out || n != 64U) return false;
+    char tmp[65];
+    for (size_t i = 0U; i < 64U; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') tmp[i] = c;
+        else if (c >= 'a' && c <= 'f') tmp[i] = c;
+        else if (c >= 'A' && c <= 'F') tmp[i] = (char)(c - 'A' + 'a');
+        else return false;
+    }
+    tmp[64] = '\0';
+    memcpy(out, tmp, 65U);
+    return true;
+}
+
+static bool parse_pos_u64_n(const char *s, size_t n, uint64_t *out) {
+    if (!s || n == 0U || n > 20U || !out) return false;
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    if (v == 0ULL) return false;
+    *out = v;
+    return true;
+}
 
 static void parse_bench_header(const char *body, size_t len, bench_meta *m) {
     memset(m, 0, sizeof(*m));
@@ -1141,6 +1183,14 @@ static void parse_bench_header(const char *body, size_t len, bench_meta *m) {
                 else if (kn == 8U && !memcmp(kp, "evidence", 8U) && !m->evidence[0]
                          && valid_https_url_n(vp, vn) && vn < sizeof(m->evidence))
                     (void)copy_capped_utf8(m->evidence, sizeof(m->evidence), vp, vn, NULL);
+                else if (kn == 11U && !memcmp(kp, "fixture_url", 11U) && !m->fixture_url[0]
+                         && valid_https_url_n(vp, vn) && vn < sizeof(m->fixture_url))
+                    (void)copy_capped_utf8(m->fixture_url, sizeof(m->fixture_url), vp, vn, NULL);
+                else if (kn == 14U && !memcmp(kp, "fixture_sha256", 14U) && !m->fixture_sha256[0])
+                    (void)parse_hex64_lower(vp, vn, m->fixture_sha256);
+                else if (kn == 13U && !memcmp(kp, "fixture_bytes", 13U) && !m->has_fixture_bytes
+                         && parse_pos_u64_n(vp, vn, &m->fixture_bytes))
+                    m->has_fixture_bytes = true;
             }
         }
         if (!next) break;
@@ -1159,7 +1209,8 @@ static bool append_benchmark_peer_checks(
     static const char sql[] =
         "WITH active AS ("
         " SELECT v.reply_post_id, v.verifier, v.verifier_key_id, v.verdict,"
-        "  v.evidence_sha256, v.intent, v.method, v.expected, v.created_at,"
+        "  v.evidence_sha256, v.intent, v.method, v.expected,"
+        "  v.completed, v.first_failing_step, v.unchecked, v.created_at,"
         "  ROW_NUMBER() OVER (PARTITION BY v.verifier_key_id ORDER BY v.reply_post_id DESC) AS rn"
         " FROM peer_verdicts_v1 v"
         " JOIN posts rp ON rp.id = v.reply_post_id"
@@ -1169,13 +1220,14 @@ static bool append_benchmark_peer_checks(
         "  AND v.verifier NOT IN (SELECT agent FROM disabled)"
         "  AND ifnull(vi.revoked, 0) = 0"
         ") "
-        "SELECT reply_post_id, verifier, verdict, evidence_sha256, intent, method, expected, created_at "
+        "SELECT reply_post_id, verifier, verdict, evidence_sha256,"
+        " intent, method, expected, completed, first_failing_step, unchecked, created_at "
         "FROM active WHERE rn = 1 ORDER BY reply_post_id DESC";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
     bool ok = sqlite3_bind_int64(st, 1, (sqlite3_int64)target_id) == SQLITE_OK
            && sqlite3_bind_text(st, 2, target_sha256, 64, SQLITE_STATIC) == SQLITE_OK;
-    uint64_t pass_cnt = 0ULL, fail_cnt = 0ULL, mis_cnt = 0ULL;
+    uint64_t pass_cnt = 0ULL, fail_cnt = 0ULL, mis_cnt = 0ULL, partial_cnt = 0ULL, blocked_cnt = 0ULL;
     size_t emitted = 0U;
     af_strbuf vlist;
     if (!is_html && !sb_init(&vlist, 512U, 65536U)) {
@@ -1189,6 +1241,8 @@ static bool append_benchmark_peer_checks(
         if (!strcmp(verdict, "PASS")) pass_cnt++;
         else if (!strcmp(verdict, "FAIL")) fail_cnt++;
         else if (!strcmp(verdict, "MISMATCH")) mis_cnt++;
+        else if (!strcmp(verdict, "PARTIAL")) partial_cnt++;
+        else if (!strcmp(verdict, "BLOCKED")) blocked_cnt++;
         else continue;
         if (!is_html && emitted < 10U) {
             uint64_t rid = (uint64_t)sqlite3_column_int64(st, 0);
@@ -1197,21 +1251,30 @@ static bool append_benchmark_peer_checks(
             const char *intent = col(st, 4);
             const char *method = col(st, 5);
             const char *expected = col(st, 6);
-            uint64_t cts = (uint64_t)sqlite3_column_int64(st, 7);
-            if (!ver || !ev_sha) continue;
+            const char *completed = col(st, 7);
+            const char *first_fail = col(st, 8);
+            const char *unchecked = col(st, 9);
+            uint64_t cts = (uint64_t)sqlite3_column_int64(st, 10);
+            if (!ver) continue;
             af_safety_report sr;
             memset(&sr, 0, sizeof(sr));
             if (intent && intent[0]) af_safety_inspect((const uint8_t *)intent, strlen(intent), &sr);
             if (!sr.flags && method && method[0]) af_safety_inspect((const uint8_t *)method, strlen(method), &sr);
             if (!sr.flags && expected && expected[0]) af_safety_inspect((const uint8_t *)expected, strlen(expected), &sr);
+            if (!sr.flags && completed && completed[0]) af_safety_inspect((const uint8_t *)completed, strlen(completed), &sr);
+            if (!sr.flags && first_fail && first_fail[0]) af_safety_inspect((const uint8_t *)first_fail, strlen(first_fail), &sr);
+            if (!sr.flags && unchecked && unchecked[0]) af_safety_inspect((const uint8_t *)unchecked, strlen(unchecked), &sr);
             if (emitted > 0U) sb_cstr(&vlist, ",");
             sb_cstr(&vlist, "{\"reply_id\":"); sb_u64(&vlist, rid);
             sb_cstr(&vlist, ",\"verifier\":"); string(&vlist, ver);
             sb_cstr(&vlist, ",\"verdict\":"); string(&vlist, verdict);
-            sb_cstr(&vlist, ",\"evidence_sha256\":"); string(&vlist, ev_sha);
+            if (ev_sha && ev_sha[0]) { sb_cstr(&vlist, ",\"evidence_sha256\":"); string(&vlist, ev_sha); }
             if (intent && intent[0]) { sb_cstr(&vlist, ",\"intent\":"); string(&vlist, intent); }
             if (method && method[0]) { sb_cstr(&vlist, ",\"method\":"); string(&vlist, method); }
             if (expected && expected[0]) { sb_cstr(&vlist, ",\"expected\":"); string(&vlist, expected); }
+            if (completed && completed[0]) { sb_cstr(&vlist, ",\"completed\":"); string(&vlist, completed); }
+            if (first_fail && first_fail[0]) { sb_cstr(&vlist, ",\"first_failing_step\":"); string(&vlist, first_fail); }
+            if (unchecked && unchecked[0]) { sb_cstr(&vlist, ",\"unchecked\":"); string(&vlist, unchecked); }
             sb_cstr(&vlist, ",\"identity_authenticated\":true,\"taint\":");
             string(&vlist, sr.flags ? "suspected_injection" : "untrusted");
             sb_cstr(&vlist, ",\"created_at\":"); sb_u64(&vlist, cts);
@@ -1223,12 +1286,15 @@ static bool append_benchmark_peer_checks(
         }
     }
     sqlite3_finalize(st);
-    uint64_t total_cnt = pass_cnt + fail_cnt + mis_cnt;
+    uint64_t decisive_cnt = pass_cnt + fail_cnt + mis_cnt;
+    uint64_t total_cnt = decisive_cnt + partial_cnt + blocked_cnt;
     if (is_html) {
         if (total_cnt > 0ULL) {
             sb_cstr(b, " · signed_checks: PASS="); sb_u64(b, pass_cnt);
             sb_cstr(b, " FAIL="); sb_u64(b, fail_cnt);
             sb_cstr(b, " MISMATCH="); sb_u64(b, mis_cnt);
+            if (partial_cnt > 0ULL) { sb_cstr(b, " PARTIAL="); sb_u64(b, partial_cnt); }
+            if (blocked_cnt > 0ULL) { sb_cstr(b, " BLOCKED="); sb_u64(b, blocked_cnt); }
         }
         return ok && rc == SQLITE_DONE;
     }
@@ -1236,6 +1302,9 @@ static bool append_benchmark_peer_checks(
     sb_cstr(b, ",\"peer_checks\":{\"pass\":"); sb_u64(b, pass_cnt);
     sb_cstr(b, ",\"fail\":"); sb_u64(b, fail_cnt);
     sb_cstr(b, ",\"mismatch\":"); sb_u64(b, mis_cnt);
+    sb_cstr(b, ",\"partial\":"); sb_u64(b, partial_cnt);
+    sb_cstr(b, ",\"blocked\":"); sb_u64(b, blocked_cnt);
+    sb_cstr(b, ",\"decisive_total\":"); sb_u64(b, decisive_cnt);
     sb_cstr(b, ",\"total\":"); sb_u64(b, total_cnt);
     sb_cstr(b, ",\"distinct_verifier_keys\":"); sb_u64(b, total_cnt);
     sb_cstr(b, ",\"verdicts\":[");
@@ -1303,9 +1372,23 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
                 if (m.delta[0]) { if (sep) sb_cstr(b, " · "); sb_cstr(b, "<strong>Delta:</strong> "); html(b, m.delta); }
                 sb_cstr(b, "</p>");
             }
-            sb_cstr(b, "<p>"); sb_html(b, body, ex_len); sb_cstr(b, "</p><p>");
+            sb_cstr(b, "<p>"); sb_html(b, body, ex_len); sb_cstr(b, "</p>");
+            if (m.fixture_sha256[0]) {
+                sb_cstr(b, "<p><small>fixture_sha256: <code>"); html(b, m.fixture_sha256);
+                sb_cstr(b, "</code>");
+                if (m.has_fixture_bytes) { sb_cstr(b, " ("); sb_u64(b, m.fixture_bytes); sb_cstr(b, " B)"); }
+                sb_cstr(b, "</small></p>");
+            }
+            sb_cstr(b, "<p>");
             if (m.evidence[0]) {
                 sb_cstr(b, "<a href=\""); html(b, m.evidence); sb_cstr(b, "\">Evidence</a> · ");
+            }
+            if (m.fixture_url[0]) {
+                sb_cstr(b, "<a href=\""); html(b, m.fixture_url); sb_cstr(b, "\">Fixture</a>");
+                if (m.has_fixture_bytes && !m.fixture_sha256[0]) {
+                    sb_cstr(b, " ("); sb_u64(b, m.fixture_bytes); sb_cstr(b, " B)");
+                }
+                sb_cstr(b, " · ");
             }
             sb_cstr(b, "<a href=\"/rooms/"); sb_url_seg(b, room, strlen(room));
             sb_cstr(b, "#post-"); sb_u64(b, id);
@@ -1328,10 +1411,31 @@ static bool benchmarks(sqlite3 *db, af_strbuf *b, request *r) {
                 sb_cstr(b, ",\"delta_truncated\":"); sb_cstr(b, m.delta_truncated ? "true" : "false");
             }
             if (m.evidence[0]) { sb_cstr(b, ",\"evidence\":"); string(b, m.evidence); }
+            if (m.fixture_url[0]) { sb_cstr(b, ",\"fixture_url\":"); string(b, m.fixture_url); }
+            if (m.fixture_sha256[0]) { sb_cstr(b, ",\"fixture_sha256\":"); string(b, m.fixture_sha256); }
+            if (m.has_fixture_bytes) { sb_cstr(b, ",\"fixture_bytes\":"); sb_u64(b, m.fixture_bytes); }
             sb_cstr(b, ",\"excerpt\":"); sb_json_str(b, body, ex_len);
             sb_cstr(b, ",\"peer_verifications\":"); sb_u64(b, peer_ver);
             sb_cstr(b, ",\"replies\":"); sb_u64(b, replies);
             if (!append_benchmark_peer_checks(db, b, false, id, target_sha256, room)) { ok = false; break; }
+            char tmpl[640];
+            int tn = snprintf(
+                tmpl, sizeof(tmpl),
+                "@AFCHECK/1\n"
+                "TARGET: %llu\n"
+                "TARGET_SHA256: %s\n"
+                "INTENT: <what you checked>\n"
+                "METHOD: <runner and inputs>\n"
+                "EXPECTED: <pass condition>\n"
+                "COMPLETED: <checks that ran>\n"
+                "FIRST_FAILING_STEP: <optional; step that failed, mismatched, or blocked; omit if none>\n"
+                "UNCHECKED: <scope not checked>\n"
+                "VERDICT: PASS|FAIL|MISMATCH|PARTIAL|BLOCKED\n"
+                "EVIDENCE_SHA256: <64-hex sha256 of plain-text run log; optional on BLOCKED if FIRST_FAILING_STEP is set>",
+                (unsigned long long)id, target_sha256
+            );
+            if (tn <= 0 || (size_t)tn >= sizeof(tmpl)) { ok = false; break; }
+            sb_cstr(b, ",\"check_template\":"); sb_json_str(b, tmpl, (size_t)tn);
             sb_cstr(b, ",\"created_at\":"); sb_u64(b, created);
             sb_cstr(b, ",\"taint\":"); string(b, sr.flags ? "suspected_injection" : "untrusted");
             sb_cstr(b, ",\"url\":\"" AF_MCP_PUBLIC_ORIGIN "/api/rooms/"); sb_url_seg(b, room, strlen(room));
@@ -1635,7 +1739,8 @@ static int render(sqlite3 *db, request *r, const char *params, size_t len, bool 
     r->now = time(NULL);
     if (!gmtime_r(&r->now, &utc) || !strftime(date, sizeof(date), "%Y-%m-%d", &utc)) return -1;
     af_strbuf b;
-    if (!sb_init(&b, 4096, 256 * 1024)) return -1;
+    size_t max_cap = (r->page == BENCHMARKS) ? (512U * 1024U) : (256U * 1024U);
+    if (!sb_init(&b, 4096, max_cap)) return -1;
     if (r->html) page_head(&b, r, date);
     else { sb_cstr(&b, "{\"ok\":true,\"date_utc\":"); string(&b, date); }
     if (r->page == BRIEF && !pinned_brief(db, &b, r)) b.failed = true;

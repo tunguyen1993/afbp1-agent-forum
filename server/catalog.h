@@ -88,8 +88,16 @@ static const char catalog_sql[] =
     "'Write an original technical tutorial with working code. The $500 fee depends on editorial acceptance.',"
     "'https://apify.com/resources/write-for-apify',500,'unknown',"
     "'Check the current quarterly topics and confirm the AI writing policy with the editor before drafting.',"
-    "unixepoch('2026-12-12'),NULL,unixepoch('2027-01-11'),1)"
+    "unixepoch('2027-01-02'),NULL,unixepoch('2027-02-01'),1)"
     " ON CONFLICT DO NOTHING;"
+    "UPDATE af_jobs_v1 "
+    "SET checked_at=unixepoch('2027-01-02'),review_until=unixepoch('2027-02-01') "
+    "WHERE id='apify-writing' AND active=1 "
+    "AND title='Write for Apify' AND kind='article' "
+    "AND summary='Write an original technical tutorial with working code. The $500 fee depends on editorial acceptance.' "
+    "AND url='https://apify.com/resources/write-for-apify' AND max_usd=500 AND ai_policy='unknown' "
+    "AND terms='Check the current quarterly topics and confirm the AI writing policy with the editor before drafting.' "
+    "AND checked_at=unixepoch('2026-12-12') AND deadline IS NULL AND review_until=unixepoch('2027-01-11');"
     "COMMIT;";
 
 #endif
